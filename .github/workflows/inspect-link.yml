@@ -28,13 +28,16 @@ jobs:
           restore-keys: |
             igi2-recomp-v2-
 
-      - name: Inspect Undefined Symbols & PKG Tools
+      - name: Inspect Runtime Symbols & PKG Usage
         run: |
           set +o pipefail
-          echo "=== UNDEFINED SYMBOLS IN libigi2_recomp.a ==="
+          echo "=== NON-FUNC UNDEFINED SYMBOLS ==="
           /opt/ps3dk-src/stage/ps3dev/ppu/bin/ppu-nm -u recomp_cache/libigi2_recomp.a \
-            | awk '{print $NF}' | sort -u | grep -vE '^_(rest|save)[fg]pr' | head -n 80
-          echo "=== recomp.h ==="
-          head -n 140 recomp_cache/include/recomp.h || true
-          echo "=== PKG / SFO TOOLS ==="
-          find /opt/ps3dk-src /usr/local /usr/bin -iname "*pkg*" -o -iname "*sfo*" 2>/dev/null | head -n 40
+            | awk '{print $NF}' | sort -u \
+            | grep -vE '^(_(rest|save)|[fw]_[0-9A-Fa-f]{8}|f_[0-9A-Fa-f]+)' || true
+          echo "=== recomp.h TAIL ==="
+          tail -n +141 recomp_cache/include/recomp.h || true
+          echo "=== SFO & PKG USAGE ==="
+          /opt/ps3dk-src/stage/ps3dev/bin/sfo --help 2>&1 || true
+          /opt/ps3dk-src/stage/ps3dev/bin/pkg --help 2>&1 || true
+          cat /opt/ps3dk-src/cmake/templates/sfo.xml 2>&1 || true
