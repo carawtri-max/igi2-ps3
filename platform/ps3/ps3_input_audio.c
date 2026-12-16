@@ -161,10 +161,10 @@ void ps3_poll_input(void) {
     }
 
     /* USB Keyboard */
-    kbInfo kinfo;
+    KbInfo kinfo;
     if (ioKbGetInfo(&kinfo) == 0 && kinfo.status[0]) {
         ioKbSetCodeType(0, KB_CODETYPE_RAW);
-        kbData kd;
+        KbData kd;
         if (ioKbRead(0, &kd) == 0 && kd.nb_keycode >= 0) {
             uint8_t cur_hid[256];
             memset(cur_hid, 0, sizeof(cur_hid));
@@ -172,12 +172,14 @@ void ps3_poll_input(void) {
                 u16 kc = kd.keycode[i] & 0xFFu;
                 if (kc < 128u && g_hid_to_dik[kc]) cur_hid[g_hid_to_dik[kc]] = 1;
             }
-            cur_hid[0x1D] = (kd.mkey & KB_MKEY_L_CTRL)  ? 1 : 0;
-            cur_hid[0x2A] = (kd.mkey & KB_MKEY_L_SHIFT) ? 1 : 0;
-            cur_hid[0x38] = (kd.mkey & KB_MKEY_L_ALT)   ? 1 : 0;
-            cur_hid[0x9D] = (kd.mkey & KB_MKEY_R_CTRL)  ? 1 : 0;
-            cur_hid[0x36] = (kd.mkey & KB_MKEY_R_SHIFT) ? 1 : 0;
-            cur_hid[0xB8] = (kd.mkey & KB_MKEY_R_ALT)   ? 1 : 0;
+            uint32_t mkey_bits = 0;
+            memcpy(&mkey_bits, &kd.mkey, sizeof(mkey_bits) < sizeof(kd.mkey) ? sizeof(mkey_bits) : sizeof(kd.mkey));
+            cur_hid[0x1D] = (mkey_bits & 0x01u) ? 1 : 0; /* L_CTRL */
+            cur_hid[0x2A] = (mkey_bits & 0x02u) ? 1 : 0; /* L_SHIFT */
+            cur_hid[0x38] = (mkey_bits & 0x04u) ? 1 : 0; /* L_ALT */
+            cur_hid[0x9D] = (mkey_bits & 0x10u) ? 1 : 0; /* R_CTRL */
+            cur_hid[0x36] = (mkey_bits & 0x20u) ? 1 : 0; /* R_SHIFT */
+            cur_hid[0xB8] = (mkey_bits & 0x40u) ? 1 : 0; /* R_ALT */
             for (int d = 1; d < 256; d++) {
                 if (cur_hid[d] != g_prev_hid[d]) {
                     dinput8_set_key((uint8_t)d, cur_hid[d]);
