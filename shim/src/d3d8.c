@@ -1,0 +1,1427 @@
+/*
+ * shim/src/d3d8.c - Direct3D 8.1 COM Shim for I.G.I.-2: Covert Strike (PS3)
+ *
+ * Day-1 anti-glitch guarantees (lessons from IGI 1 v89):
+ *   1. Explicit D3DFMT -> big-endian 0xAARRGGBB conversion (no purple/green menus)
+ *   2. Explicit D3DCOLOR (0xAARRGGBB) unpack via RD32 (endian-safe on Cell PPU)
+ *   3. Row-major World * View * Proj matrix stack with D3D [0,1] Z-range
+ *   4. Full FVF decoder including D3DFVF_XYZRHW (exact 1280x720 HUD/cutscenes)
+ *   5. BaseVertexIndex honored in SetIndices/DrawIndexedPrimitive (no missing gun/world)
+ *   6. Fixed-function Caps (VS/PS 0.0) + full RenderState/TextureStageState/StateBlocks
+ */
+
+#include "recomp.h"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+/* ---- External guest allocator (runtime/src/guest_mem.c) ---- */
+extern uint32_t guest_virt_alloc(uint32_t size);
+
+/* ---- Synthetic COM Thunk VA Range (0x7F100000 .. 0x7F1FFFFF) ---- */
+#define D3D8_THUNK_BASE   0x7F100000u
+#define D3D8_THUNK_END    0x7F1FFFFFu
+#define D3D8_MAKE_THUNK(iface, slot) \
+    (D3D8_THUNK_BASE | (((uint32_t)(iface) & 0xFu) << 12) | (((uint32_t)(slot) & 0xFFu) << 2))
+
+enum {
+    D3D8_IFACE_D3D     = 1,
+    D3D8_IFACE_DEVICE  = 2,
+    D3D8_IFACE_VB      = 3,
+    D3D8_IFACE_IB      = 4,
+    D3D8_IFACE_TEX     = 5,
+    D3D8_IFACE_SURF    = 6
+};
+
+/* ---- D3D8 Constants ---- */
+#define D3D_OK                      0x00000000u
+#define D3DERR_INVALIDCALL          0x8876086Cu
+#define D3DERR_OUTOFVIDEOMEMORY     0x8876017Cu
+#define D3DERR_NOTAVAILABLE         0x8876086Au
+
+#define D3DFMT_UNKNOWN              0u
+#define D3DFMT_R8G8B8               20u
+#define D3DFMT_A8R8G8B8             21u
+#define D3DFMT_X8R8G8B8             22u
+#define D3DFMT_R5G6B5               23u
+#define D3DFMT_X1R5G5B5             24u
+#define D3DFMT_A1R5G5B5             25u
+#define D3DFMT_A4R4G4B4             26u
+#define D3DFMT_A8                   28u
+#define D3DFMT_X4R4G4B4             30u
+#define D3DFMT_L8                   50u
+#define D3DFMT_A8L8                 51u
+#define D3DFMT_D16                  80u
+#define D3DFMT_D24S8                75u
+#define D3DFMT_D24X8                77u
+#define D3DFMT_INDEX16              101u
+#define D3DFMT_INDEX32              102u
+#define D3DFMT_DXT1                 0x31545844u
+#define D3DFMT_DXT3                 0x33545844u
+#define D3DFMT_DXT5                 0x35545844u
+
+#define D3DFVF_POSITION_MASK        0x00Eu
+#define D3DFVF_XYZ                  0x002u
+#define D3DFVF_XYZRHW               0x004u
+#define D3DFVF_XYZB1                0x006u
+#define D3DFVF_XYZB2                0x008u
+#define D3DFVF_XYZB3                0x00Au
+#define D3DFVF_XYZB4                0x00Cu
+#define D3DFVF_XYZB5                0x00Eu
+#define D3DFVF_NORMAL               0x010u
+#define D3DFVF_PSIZE                0x020u
+#define D3DFVF_DIFFUSE              0x040u
+#define D3DFVF_SPECULAR             0x080u
+#define D3DFVF_TEXCOUNT_MASK        0xF00u
+#define D3DFVF_TEXCOUNT_SHIFT       8u
+
+#define D3DTS_VIEW                  2u
+#define D3DTS_PROJECTION            3u
+#define D3DTS_TEXTURE0              16u
+#define D3DTS_WORLD                 256u
+
+#define D3DRS_ZENABLE               7u
+#define D3DRS_FILLMODE              8u
+#define D3DRS_SHADEMODE             9u
+#define D3DRS_ZWRITEENABLE          14u
+#define D3DRS_ALPHATESTENABLE       15u
+#define D3DRS_SRCBLEND              19u
+#define D3DRS_DESTBLEND             20u
+#define D3DRS_CULLMODE              22u
+#define D3DRS_ZFUNC                 23u
+#define D3DRS_ALPHAREF              24u
+#define D3DRS_ALPHAFUNC             25u
+#define D3DRS_ALPHABLENDENABLE      27u
+#define D3DRS_FOGENABLE             28u
+#define D3DRS_FOGCOLOR              34u
+#define D3DRS_FOGTABLEMODE          35u
+#define D3DRS_FOGSTART              36u
+#define D3DRS_FOGEND                37u
+#define D3DRS_FOGDENSITY            38u
+#define D3DRS_TEXTUREFACTOR         60u
+#define D3DRS_LIGHTING              137u
+#define D3DRS_AMBIENT               139u
+#define D3DRS_FOGVERTEXMODE         140u
+#define D3DRS_COLORVERTEX           141u
+
+#define D3D8_MAX_TEXTURES           1024
+#define D3D8_MAX_VBS                512
+#define D3D8_MAX_IBS                512
+#define D3D8_MAX_SURFACES           256
+#define D3D8_MAX_STATEBLOCKS        64
+#define D3D8_MAX_STAGES             8
+#define D3D8_MAX_RS                 256
+#define D3D8_MAX_TSS                32
+
+/* ---- Unpacked Vertex & Backend Bridge Interface (plugs into ps3_gl.c v89) ---- */
+typedef struct D3D8Vert {
+    float    px, py, pz, rhw;
+    float    nx, ny, nz;
+    uint32_t diffuse;   /* Native 0xAARRGGBB */
+    uint32_t specular;  /* Native 0xAARRGGBB */
+    float    u0, v0;
+    float    u1, v1;
+    uint8_t  is_rhw;
+    uint8_t  has_normal;
+    uint8_t  has_diffuse;
+    uint8_t  tex_count;
+} D3D8Vert;
+
+typedef struct D3D8StateSnapshot {
+    uint32_t rs[D3D8_MAX_RS];
+    uint32_t tss[D3D8_MAX_STAGES][D3D8_MAX_TSS];
+    int32_t  bound_tex[D3D8_MAX_STAGES];
+    float    mat_world[16];
+    float    mat_view[16];
+    float    mat_proj[16];
+    float    mat_mvp[16];
+    uint32_t vp_x, vp_y, vp_w, vp_h;
+    float    vp_minz, vp_maxz;
+    uint32_t backbuf_w, backbuf_h;
+} D3D8StateSnapshot;
+
+typedef struct D3D8BackendOps {
+    void (*on_init)(uint32_t width, uint32_t height);
+    void (*on_clear)(uint32_t flags, uint32_t argb, float z, uint32_t stencil);
+    void (*on_present)(void);
+    void (*on_tex_upload)(int32_t tex_id, uint32_t level, uint32_t w, uint32_t h,
+                          uint32_t d3dfmt, const void *pixels, uint32_t byte_size, int is_argb8888);
+    void (*on_tex_destroy)(int32_t tex_id);
+    void (*on_draw)(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_verts,
+                    const uint16_t *indices, uint32_t num_indices,
+                    const D3D8StateSnapshot *state);
+} D3D8BackendOps;
+
+static D3D8BackendOps g_backend = {0};
+
+void d3d8_register_backend(const D3D8BackendOps *ops) {
+    if (ops) g_backend = *ops;
+}
+
+/* ---- Resource Tables ---- */
+typedef struct {
+    int      used;
+    uint32_t guest_obj;
+    uint32_t length;
+    uint32_t usage;
+    uint32_t fvf;
+    uint32_t guest_data;
+    int      refcount;
+} D3D8VB;
+
+typedef struct {
+    int      used;
+    uint32_t guest_obj;
+    uint32_t length;
+    uint32_t usage;
+    uint32_t format; /* D3DFMT_INDEX16 or D3DFMT_INDEX32 */
+    uint32_t guest_data;
+    int      refcount;
+} D3D8IB;
+
+typedef struct {
+    int      used;
+    uint32_t guest_obj;
+    uint32_t width, height;
+    uint32_t levels;
+    uint32_t usage;
+    uint32_t format;
+    uint32_t guest_mips[12];
+    uint32_t mip_pitch[12];
+    uint32_t mip_size[12];
+    uint32_t surf_guest[12];
+    int      refcount;
+} D3D8Tex;
+
+typedef struct {
+    int      used;
+    uint32_t guest_obj;
+    uint32_t width, height;
+    uint32_t format;
+    int32_t  parent_tex;
+    uint32_t parent_level;
+    uint32_t guest_data;
+    uint32_t pitch;
+    int      refcount;
+} D3D8Surf;
+
+typedef struct {
+    int      used;
+    uint32_t rs[D3D8_MAX_RS];
+    uint32_t tss[D3D8_MAX_STAGES][D3D8_MAX_TSS];
+    uint8_t  rs_mask[D3D8_MAX_RS];
+    uint8_t  tss_mask[D3D8_MAX_STAGES][D3D8_MAX_TSS];
+} D3D8StateBlock;
+
+static D3D8VB         g_vbs[D3D8_MAX_VBS];
+static D3D8IB         g_ibs[D3D8_MAX_IBS];
+static D3D8Tex        g_texs[D3D8_MAX_TEXTURES];
+static D3D8Surf       g_surfs[D3D8_MAX_SURFACES];
+static D3D8StateBlock g_sblocks[D3D8_MAX_STATEBLOCKS];
+
+static uint32_t g_vtbl_d3d    = 0;
+static uint32_t g_vtbl_device = 0;
+static uint32_t g_vtbl_vb     = 0;
+static uint32_t g_vtbl_ib     = 0;
+static uint32_t g_vtbl_tex    = 0;
+static uint32_t g_vtbl_surf   = 0;
+
+static uint32_t g_d3d_obj     = 0;
+static uint32_t g_device_obj  = 0;
+static uint32_t g_backbuf_surf = 0;
+static uint32_t g_depth_surf   = 0;
+static int      g_initialized  = 0;
+
+static D3D8StateSnapshot g_st;
+static int      g_mvp_dirty    = 1;
+static uint32_t g_cur_fvf      = 0;
+static int32_t  g_stream_vb[4] = {-1, -1, -1, -1};
+static uint32_t g_stream_stride[4] = {0, 0, 0, 0};
+static int32_t  g_cur_ib       = -1;
+static uint32_t g_base_vidx    = 0;
+static int32_t  g_recording_sb = -1;
+
+/* Reusable scratch buffers for vertex/index unpacking (avoids per-draw malloc) */
+static D3D8Vert *g_vert_scratch = NULL;
+static uint32_t  g_vert_cap     = 0;
+static uint16_t *g_idx_scratch  = NULL;
+static uint32_t  g_idx_cap      = 0;
+static uint32_t *g_tex_scratch  = NULL;
+static uint32_t  g_tex_cap      = 0;
+
+/* ---- Endian-safe Float / Guest Memory Helpers ---- */
+static inline float u32_to_f32(uint32_t u) {
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline uint32_t f32_to_u32(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+static inline float rd_f32(uint32_t addr) {
+    return u32_to_f32(RD32(addr));
+}
+
+static inline void wr_f32(uint32_t addr, float v) {
+    WR32(addr, f32_to_u32(v));
+}
+
+static void guest_zero(uint32_t addr, uint32_t len) {
+    for (uint32_t i = 0; i < len; i++) WR8(addr + i, 0);
+}
+
+static void guest_write_str(uint32_t addr, const char *s, uint32_t max_len) {
+    uint32_t i = 0;
+    while (i + 1 < max_len && s[i]) {
+        WR8(addr + i, (uint8_t)s[i]);
+        i++;
+    }
+    if (max_len > 0) WR8(addr + i, 0);
+}
+
+/* ---- Row-Major 4x4 Matrix Math (Direct3D convention: v' = v * W * V * P) ---- */
+static void mat4_identity(float m[16]) {
+    memset(m, 0, 16 * sizeof(float));
+    m[0] = m[5] = m[10] = m[15] = 1.0f;
+}
+
+static void mat4_mul(float out[16], const float a[16], const float b[16]) {
+    float r[16];
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            r[i * 4 + j] = a[i * 4 + 0] * b[0 * 4 + j]
+                         + a[i * 4 + 1] * b[1 * 4 + j]
+                         + a[i * 4 + 2] * b[2 * 4 + j]
+                         + a[i * 4 + 3] * b[3 * 4 + j];
+        }
+    }
+    memcpy(out, r, sizeof(r));
+}
+
+static void update_mvp(void) {
+    if (!g_mvp_dirty) return;
+    float wv[16];
+    mat4_mul(wv, g_st.mat_world, g_st.mat_view);
+    mat4_mul(g_st.mat_mvp, wv, g_st.mat_proj);
+    g_mvp_dirty = 0;
+}
+
+/* ---- D3D8 Default Render & Texture Stage States ---- */
+static void d3d8_reset_states(void) {
+    memset(&g_st, 0, sizeof(g_st));
+    mat4_identity(g_st.mat_world);
+    mat4_identity(g_st.mat_view);
+    mat4_identity(g_st.mat_proj);
+    mat4_identity(g_st.mat_mvp);
+    g_mvp_dirty = 0;
+
+    g_st.backbuf_w = 1280;
+    g_st.backbuf_h = 720;
+    g_st.vp_x = 0; g_st.vp_y = 0;
+    g_st.vp_w = 1280; g_st.vp_h = 720;
+    g_st.vp_minz = 0.0f; g_st.vp_maxz = 1.0f;
+
+    g_st.rs[D3DRS_ZENABLE]          = 1; /* D3DZB_TRUE */
+    g_st.rs[D3DRS_FILLMODE]         = 3; /* D3DFILL_SOLID */
+    g_st.rs[D3DRS_SHADEMODE]        = 2; /* D3DSHADE_GOURAUD */
+    g_st.rs[D3DRS_ZWRITEENABLE]     = 1;
+    g_st.rs[D3DRS_ALPHATESTENABLE]  = 0;
+    g_st.rs[D3DRS_SRCBLEND]         = 2; /* D3DBLEND_ONE */
+    g_st.rs[D3DRS_DESTBLEND]        = 1; /* D3DBLEND_ZERO */
+    g_st.rs[D3DRS_CULLMODE]         = 3; /* D3DCULL_CCW */
+    g_st.rs[D3DRS_ZFUNC]            = 4; /* D3DCMP_LESSEQUAL */
+    g_st.rs[D3DRS_ALPHAREF]         = 0;
+    g_st.rs[D3DRS_ALPHAFUNC]        = 8; /* D3DCMP_ALWAYS */
+    g_st.rs[D3DRS_ALPHABLENDENABLE] = 0;
+    g_st.rs[D3DRS_FOGENABLE]        = 0;
+    g_st.rs[D3DRS_FOGCOLOR]         = 0;
+    g_st.rs[D3DRS_FOGSTART]         = f32_to_u32(0.0f);
+    g_st.rs[D3DRS_FOGEND]           = f32_to_u32(1.0f);
+    g_st.rs[D3DRS_FOGDENSITY]       = f32_to_u32(1.0f);
+    g_st.rs[D3DRS_TEXTUREFACTOR]    = 0xFFFFFFFFu;
+    g_st.rs[D3DRS_LIGHTING]         = 1;
+    g_st.rs[D3DRS_COLORVERTEX]      = 1;
+
+    for (int s = 0; s < D3D8_MAX_STAGES; s++) {
+        g_st.bound_tex[s] = -1;
+        g_st.tss[s][1]  = (s == 0) ? 4u : 1u; /* COLOROP: MODULATE / DISABLE */
+        g_st.tss[s][2]  = 2u;                 /* COLORARG1: TEXTURE */
+        g_st.tss[s][3]  = 1u;                 /* COLORARG2: CURRENT */
+        g_st.tss[s][4]  = (s == 0) ? 2u : 1u; /* ALPHAOP: SELECTARG1 / DISABLE */
+        g_st.tss[s][5]  = 2u;                 /* ALPHAARG1: TEXTURE */
+        g_st.tss[s][6]  = 1u;                 /* ALPHAARG2: CURRENT */
+        g_st.tss[s][13] = 1u;                 /* ADDRESSU: WRAP */
+        g_st.tss[s][14] = 1u;                 /* ADDRESSV: WRAP */
+        g_st.tss[s][16] = 2u;                 /* MAGFILTER: LINEAR */
+        g_st.tss[s][17] = 2u;                 /* MINFILTER: LINEAR */
+        g_st.tss[s][18] = 0u;                 /* MIPFILTER: NONE */
+    }
+}
+
+/* ---- Texture Format Metrics & Endian-Safe ARGB8888 Converter ---- */
+static void d3d8_calc_surface_layout(uint32_t fmt, uint32_t w, uint32_t h,
+                                     uint32_t *out_pitch, uint32_t *out_size) {
+    if (w == 0) w = 1;
+    if (h == 0) h = 1;
+    if (fmt == D3DFMT_DXT1) {
+        uint32_t bw = (w + 3u) >> 2, bh = (h + 3u) >> 2;
+        if (bw == 0) bw = 1;
+        if (bh == 0) bh = 1;
+        *out_pitch = bw * 8u;
+        *out_size  = bw * bh * 8u;
+    } else if (fmt == D3DFMT_DXT3 || fmt == D3DFMT_DXT5) {
+        uint32_t bw = (w + 3u) >> 2, bh = (h + 3u) >> 2;
+        if (bw == 0) bw = 1;
+        if (bh == 0) bh = 1;
+        *out_pitch = bw * 16u;
+        *out_size  = bw * bh * 16u;
+    } else {
+        uint32_t bpp = 4u;
+        switch (fmt) {
+            case D3DFMT_A8:
+            case D3DFMT_L8:       bpp = 1u; break;
+            case D3DFMT_R5G6B5:
+            case D3DFMT_X1R5G5B5:
+            case D3DFMT_A1R5G5B5:
+            case D3DFMT_A4R4G4B4:
+            case D3DFMT_X4R4G4B4:
+            case D3DFMT_A8L8:
+            case D3DFMT_D16:      bpp = 2u; break;
+            case D3DFMT_R8G8B8:   bpp = 3u; break;
+            default:              bpp = 4u; break;
+        }
+        *out_pitch = w * bpp;
+        *out_size  = w * h * bpp;
+    }
+}
+
+static void d3d8_upload_texture_level(int32_t tid, uint32_t level) {
+    if (tid < 0 || tid >= D3D8_MAX_TEXTURES || !g_texs[tid].used) return;
+    if (!g_backend.on_tex_upload || level >= 12) return;
+    D3D8Tex *t = &g_texs[tid];
+    uint32_t w = t->width >> level;  if (w == 0) w = 1;
+    uint32_t h = t->height >> level; if (h == 0) h = 1;
+    uint32_t gaddr = t->guest_mips[level];
+    if (!gaddr) return;
+
+    /* DXT1/3/5: copy raw guest block bytes directly for RSX hardware DXT */
+    if (t->format == D3DFMT_DXT1 || t->format == D3DFMT_DXT3 || t->format == D3DFMT_DXT5) {
+        uint32_t sz = t->mip_size[level];
+        uint32_t words = (sz + 3u) >> 2;
+        if (words > g_tex_cap) {
+            uint32_t *nb = (uint32_t *)realloc(g_tex_scratch, (size_t)words * 4u);
+            if (!nb) return;
+            g_tex_scratch = nb;
+            g_tex_cap = words;
+        }
+        uint8_t *dst = (uint8_t *)g_tex_scratch;
+        for (uint32_t i = 0; i < sz; i++) dst[i] = RD8(gaddr + i);
+        g_backend.on_tex_upload(tid, level, w, h, t->format, dst, sz, 0);
+        return;
+    }
+
+    /* Uncompressed formats: convert endian-safely to native 0xAARRGGBB */
+    uint32_t npix = w * h;
+    if (npix > g_tex_cap) {
+        uint32_t *nb = (uint32_t *)realloc(g_tex_scratch, (size_t)npix * 4u);
+        if (!nb) return;
+        g_tex_scratch = nb;
+        g_tex_cap = npix;
+    }
+    uint32_t pitch = t->mip_pitch[level];
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t row = gaddr + y * pitch;
+        uint32_t *out = g_tex_scratch + y * w;
+        switch (t->format) {
+            case D3DFMT_A8R8G8B8:
+                for (uint32_t x = 0; x < w; x++) out[x] = RD32(row + x * 4u);
+                break;
+            case D3DFMT_X8R8G8B8:
+                for (uint32_t x = 0; x < w; x++) out[x] = 0xFF000000u | RD32(row + x * 4u);
+                break;
+            case D3DFMT_R8G8B8:
+                for (uint32_t x = 0; x < w; x++) {
+                    uint32_t b = RD8(row + x * 3u + 0u);
+                    uint32_t g = RD8(row + x * 3u + 1u);
+                    uint32_t r = RD8(row + x * 3u + 2u);
+                    out[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                }
+                break;
+            case D3DFMT_R5G6B5:
+                for (uint32_t x = 0; x < w; x++) {
+                    uint16_t p = RD16(row + x * 2u);
+                    uint32_t r = ((p >> 11) & 0x1Fu); r = (r << 3) | (r >> 2);
+                    uint32_t g = ((p >>  5) & 0x3Fu); g = (g << 2) | (g >> 4);
+                    uint32_t b = ( p        & 0x1Fu); b = (b << 3) | (b >> 2);
+                    out[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                }
+                break;
+            case D3DFMT_A1R5G5B5:
+            case D3DFMT_X1R5G5B5:
+                for (uint32_t x = 0; x < w; x++) {
+                    uint16_t p = RD16(row + x * 2u);
+                    uint32_t a = (t->format == D3DFMT_X1R5G5B5) ? 0xFFu : ((p & 0x8000u) ? 0xFFu : 0u);
+                    uint32_t r = ((p >> 10) & 0x1Fu); r = (r << 3) | (r >> 2);
+                    uint32_t g = ((p >>  5) & 0x1Fu); g = (g << 3) | (g >> 2);
+                    uint32_t b = ( p        & 0x1Fu); b = (b << 3) | (b >> 2);
+                    out[x] = (a << 24) | (r << 16) | (g << 8) | b;
+                }
+                break;
+            case D3DFMT_A4R4G4B4:
+            case D3DFMT_X4R4G4B4:
+                for (uint32_t x = 0; x < w; x++) {
+                    uint16_t p = RD16(row + x * 2u);
+                    uint32_t a = (t->format == D3DFMT_X4R4G4B4) ? 0xFFu : (((p >> 12) & 0xFu) * 17u);
+                    uint32_t r = ((p >>  8) & 0xFu) * 17u;
+                    uint32_t g = ((p >>  4) & 0xFu) * 17u;
+                    uint32_t b = ( p        & 0xFu) * 17u;
+                    out[x] = (a << 24) | (r << 16) | (g << 8) | b;
+                }
+                break;
+            case D3DFMT_A8:
+                for (uint32_t x = 0; x < w; x++) {
+                    uint32_t a = RD8(row + x);
+                    out[x] = (a << 24) | 0x00FFFFFFu;
+                }
+                break;
+            case D3DFMT_L8:
+                for (uint32_t x = 0; x < w; x++) {
+                    uint32_t l = RD8(row + x);
+                    out[x] = 0xFF000000u | (l << 16) | (l << 8) | l;
+                }
+                break;
+            case D3DFMT_A8L8:
+                for (uint32_t x = 0; x < w; x++) {
+                    uint16_t p = RD16(row + x * 2u);
+                    uint32_t l = p & 0xFFu;
+                    uint32_t a = (p >> 8) & 0xFFu;
+                    out[x] = (a << 24) | (l << 16) | (l << 8) | l;
+                }
+                break;
+            default:
+                for (uint32_t x = 0; x < w; x++) out[x] = 0xFFFFFFFFu;
+                break;
+        }
+    }
+    g_backend.on_tex_upload(tid, level, w, h, D3DFMT_A8R8G8B8, g_tex_scratch, npix * 4u, 1);
+}
+
+/* ---- FVF Vertex Unpacker ---- */
+static uint32_t d3d8_prim_to_verts(uint32_t prim_type, uint32_t prim_count) {
+    switch (prim_type) {
+        case 1: return prim_count;          /* POINTLIST */
+        case 2: return prim_count * 2u;     /* LINELIST */
+        case 3: return prim_count + 1u;     /* LINESTRIP */
+        case 4: return prim_count * 3u;     /* TRIANGLELIST */
+        case 5: return prim_count + 2u;     /* TRIANGLESTRIP */
+        case 6: return prim_count + 2u;     /* TRIANGLEFAN */
+        default: return 0;
+    }
+}
+
+static uint32_t d3d8_fvf_tex_floats(uint32_t fvf, uint32_t stage) {
+    uint32_t bits = (fvf >> (16u + stage * 2u)) & 3u;
+    switch (bits) {
+        case 0: return 2u; /* D3DFVF_TEXCOORDSIZE2 */
+        case 1: return 3u; /* D3DFVF_TEXCOORDSIZE3 */
+        case 2: return 4u; /* D3DFVF_TEXCOORDSIZE4 */
+        case 3: return 1u; /* D3DFVF_TEXCOORDSIZE1 */
+        default: return 2u;
+    }
+}
+
+static uint32_t d3d8_fvf_stride(uint32_t fvf) {
+    uint32_t s = 0;
+    uint32_t pos = fvf & D3DFVF_POSITION_MASK;
+    if (pos == D3DFVF_XYZ)         s += 12u;
+    else if (pos == D3DFVF_XYZRHW) s += 16u;
+    else if (pos == D3DFVF_XYZB1)  s += 16u;
+    else if (pos == D3DFVF_XYZB2)  s += 20u;
+    else if (pos == D3DFVF_XYZB3)  s += 24u;
+    else if (pos == D3DFVF_XYZB4)  s += 28u;
+    else if (pos == D3DFVF_XYZB5)  s += 32u;
+    if (fvf & D3DFVF_NORMAL)   s += 12u;
+    if (fvf & D3DFVF_PSIZE)    s += 4u;
+    if (fvf & D3DFVF_DIFFUSE)  s += 4u;
+    if (fvf & D3DFVF_SPECULAR) s += 4u;
+    uint32_t tc = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
+    for (uint32_t i = 0; i < tc; i++) s += d3d8_fvf_tex_floats(fvf, i) * 4u;
+    return s;
+}
+
+static int d3d8_unpack_verts(uint32_t guest_vptr, uint32_t stride, uint32_t fvf, uint32_t count) {
+    if (count == 0) return 0;
+    if (stride == 0) stride = d3d8_fvf_stride(fvf);
+    if (stride == 0) return 0;
+
+    if (count > g_vert_cap) {
+        D3D8Vert *nb = (D3D8Vert *)realloc(g_vert_scratch, (size_t)count * sizeof(D3D8Vert));
+        if (!nb) return 0;
+        g_vert_scratch = nb;
+        g_vert_cap = count;
+    }
+
+    uint32_t pos_type = fvf & D3DFVF_POSITION_MASK;
+    uint32_t tc = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
+    float sx = (g_st.backbuf_w > 0) ? (1280.0f / (float)g_st.backbuf_w) : 1.0f;
+    float sy = (g_st.backbuf_h > 0) ? (720.0f  / (float)g_st.backbuf_h) : 1.0f;
+
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t p = guest_vptr + i * stride;
+        D3D8Vert *v = &g_vert_scratch[i];
+        memset(v, 0, sizeof(*v));
+        v->rhw = 1.0f;
+        v->diffuse = 0xFFFFFFFFu;
+        v->specular = 0x00000000u;
+        v->tex_count = (uint8_t)(tc > 2u ? 2u : tc);
+
+        if (pos_type == D3DFVF_XYZRHW) {
+            v->px = rd_f32(p + 0u) * sx;
+            v->py = rd_f32(p + 4u) * sy;
+            v->pz = rd_f32(p + 8u);
+            v->rhw = rd_f32(p + 12u);
+            v->is_rhw = 1;
+            p += 16u;
+        } else if (pos_type != 0u) {
+            v->px = rd_f32(p + 0u);
+            v->py = rd_f32(p + 4u);
+            v->pz = rd_f32(p + 8u);
+            p += 12u;
+            if (pos_type >= D3DFVF_XYZB1) {
+                uint32_t extra = ((pos_type - D3DFVF_XYZB1) / 2u + 1u) * 4u;
+                p += extra;
+            }
+        }
+        if (fvf & D3DFVF_NORMAL) {
+            v->nx = rd_f32(p + 0u);
+            v->ny = rd_f32(p + 4u);
+            v->nz = rd_f32(p + 8u);
+            v->has_normal = 1;
+            p += 12u;
+        }
+        if (fvf & D3DFVF_PSIZE) p += 4u;
+        if (fvf & D3DFVF_DIFFUSE) {
+            v->diffuse = RD32(p);
+            v->has_diffuse = 1;
+            p += 4u;
+        }
+        if (fvf & D3DFVF_SPECULAR) {
+            v->specular = RD32(p);
+            p += 4u;
+        }
+        for (uint32_t t = 0; t < tc; t++) {
+            uint32_t nf = d3d8_fvf_tex_floats(fvf, t);
+            if (t == 0u) {
+                v->u0 = rd_f32(p + 0u);
+                v->v0 = (nf >= 2u) ? rd_f32(p + 4u) : 0.0f;
+            } else if (t == 1u) {
+                v->u1 = rd_f32(p + 0u);
+                v->v1 = (nf >= 2u) ? rd_f32(p + 4u) : 0.0f;
+            }
+            p += nf * 4u;
+        }
+    }
+    return 1;
+}
+
+/* ---- Lookup Helpers ---- */
+static int32_t find_vb(uint32_t obj) {
+    for (int32_t i = 0; i < D3D8_MAX_VBS; i++)
+        if (g_vbs[i].used && g_vbs[i].guest_obj == obj) return i;
+    return -1;
+}
+static int32_t find_ib(uint32_t obj) {
+    for (int32_t i = 0; i < D3D8_MAX_IBS; i++)
+        if (g_ibs[i].used && g_ibs[i].guest_obj == obj) return i;
+    return -1;
+}
+static int32_t find_tex(uint32_t obj) {
+    for (int32_t i = 0; i < D3D8_MAX_TEXTURES; i++)
+        if (g_texs[i].used && g_texs[i].guest_obj == obj) return i;
+    return -1;
+}
+static int32_t find_surf(uint32_t obj) {
+    for (int32_t i = 0; i < D3D8_MAX_SURFACES; i++)
+        if (g_surfs[i].used && g_surfs[i].guest_obj == obj) return i;
+    return -1;
+}
+
+static uint32_t alloc_com_obj(uint32_t vtbl) {
+    uint32_t obj = guest_virt_alloc(16u);
+    if (obj) WR32(obj, vtbl);
+    return obj;
+}
+
+static uint32_t build_vtable(uint32_t iface, uint32_t num_slots) {
+    uint32_t vt = guest_virt_alloc(num_slots * 4u);
+    for (uint32_t s = 0; s < num_slots; s++) {
+        WR32(vt + s * 4u, D3D8_MAKE_THUNK(iface, s));
+    }
+    return vt;
+}
+
+/* ---- Initialization ---- */
+void d3d8_init(void) {
+    if (g_initialized) return;
+    memset(g_vbs, 0, sizeof(g_vbs));
+    memset(g_ibs, 0, sizeof(g_ibs));
+    memset(g_texs, 0, sizeof(g_texs));
+    memset(g_surfs, 0, sizeof(g_surfs));
+    memset(g_sblocks, 0, sizeof(g_sblocks));
+    d3d8_reset_states();
+
+    g_vtbl_d3d    = build_vtable(D3D8_IFACE_D3D,    16u);
+    g_vtbl_device = build_vtable(D3D8_IFACE_DEVICE, 97u);
+    g_vtbl_vb     = build_vtable(D3D8_IFACE_VB,     14u);
+    g_vtbl_ib     = build_vtable(D3D8_IFACE_IB,     14u);
+    g_vtbl_tex    = build_vtable(D3D8_IFACE_TEX,    19u);
+    g_vtbl_surf   = build_vtable(D3D8_IFACE_SURF,   11u);
+    g_initialized = 1;
+}
+
+uint32_t d3d8_Direct3DCreate8(uint32_t sdk_version) {
+    (void)sdk_version;
+    d3d8_init();
+    if (!g_d3d_obj) g_d3d_obj = alloc_com_obj(g_vtbl_d3d);
+    return g_d3d_obj;
+}
+
+/* ---- Fill D3DCAPS8 (260 bytes on DX8.1) ---- */
+static void d3d8_fill_caps(uint32_t pCaps) {
+    if (!pCaps) return;
+    guest_zero(pCaps, 260u);
+    WR32(pCaps +   0u, 1u);          /* DeviceType = D3DDEVTYPE_HAL */
+    WR32(pCaps +   4u, 0u);          /* AdapterOrdinal */
+    WR32(pCaps +   8u, 0x00020000u); /* Caps */
+    WR32(pCaps +  12u, 0x00020000u); /* Caps2 */
+    WR32(pCaps +  20u, 0x80000001u); /* PresentationIntervals: ONE | IMMEDIATE */
+    WR32(pCaps +  28u, 0x001BBEF0u); /* DevCaps: HWTRANSFORMANDLIGHT | DRAWPRIMTLVERTEX | TEXTUREVIDEOMEMORY */
+    WR32(pCaps +  32u, 0x0000007Fu); /* PrimitiveMiscCaps */
+    WR32(pCaps +  36u, 0x0001F3F3u); /* RasterCaps: FOGVERTEX | FOGTABLE | WFOG | ZFOG | MIPMAPLODBIAS | ANISOTROPY */
+    WR32(pCaps +  40u, 0x000000FFu); /* ZCmpCaps: all */
+    WR32(pCaps +  44u, 0x00001FFFu); /* SrcBlendCaps: all */
+    WR32(pCaps +  48u, 0x00001FFFu); /* DestBlendCaps: all */
+    WR32(pCaps +  52u, 0x000000FFu); /* AlphaCmpCaps: all */
+    WR32(pCaps +  56u, 0x00084208u); /* ShadeCaps */
+    WR32(pCaps +  60u, 0x0001EC45u); /* TextureCaps: ALPHA | PERSPECTIVE | MIPMAP | CUBEMAP */
+    WR32(pCaps +  64u, 0x03030700u); /* TextureFilterCaps */
+    WR32(pCaps +  76u, 0x0000003Fu); /* TextureAddressCaps */
+    WR32(pCaps +  84u, 2048u);       /* MaxTextureWidth */
+    WR32(pCaps +  88u, 2048u);       /* MaxTextureHeight */
+    WR32(pCaps +  92u, 256u);        /* MaxVolumeExtent */
+    WR32(pCaps +  96u, 8192u);       /* MaxTextureRepeat */
+    WR32(pCaps + 100u, 2048u);       /* MaxTextureAspectRatio */
+    WR32(pCaps + 104u, 8u);          /* MaxAnisotropy */
+    wr_f32(pCaps + 108u, 1e10f);     /* MaxVertexW */
+    WR32(pCaps + 132u, 0x00FFFFFFu); /* TextureOpCaps */
+    WR32(pCaps + 136u, 8u);          /* MaxTextureBlendStages */
+    WR32(pCaps + 140u, 8u);          /* MaxSimultaneousTextures */
+    WR32(pCaps + 144u, 0x000000FFu); /* StencilCaps */
+    WR32(pCaps + 148u, 0x00080008u); /* FVFCaps */
+    WR32(pCaps + 156u, 0x0000007Fu); /* VertexProcessingCaps */
+    WR32(pCaps + 160u, 8u);          /* MaxActiveLights */
+    WR32(pCaps + 164u, 6u);          /* MaxUserClipPlanes */
+    WR32(pCaps + 168u, 4u);          /* MaxVertexBlendMatrices */
+    WR32(pCaps + 176u, 0x000FFFFFu); /* MaxPrimitiveCount */
+    WR32(pCaps + 180u, 0x000FFFFFu); /* MaxVertexIndex */
+    WR32(pCaps + 184u, 4u);          /* MaxStreams */
+    WR32(pCaps + 188u, 256u);        /* MaxStreamStride */
+    WR32(pCaps + 192u, 0x00000000u); /* VertexShaderVersion = 0 (fixed-function!) */
+    WR32(pCaps + 196u, 0u);          /* MaxVertexShaderConst */
+    WR32(pCaps + 200u, 0x00000000u); /* PixelShaderVersion = 0 (fixed-function!) */
+}
+
+/* ---- Standard Display Modes (720p default + 4:3 fallbacks) ---- */
+static const struct { uint32_t w, h, fmt; } g_modes[] = {
+    { 1280, 720, D3DFMT_X8R8G8B8 },
+    { 1024, 768, D3DFMT_X8R8G8B8 },
+    {  800, 600, D3DFMT_X8R8G8B8 },
+    {  640, 480, D3DFMT_X8R8G8B8 },
+    { 1280, 720, D3DFMT_R5G6B5   },
+    {  800, 600, D3DFMT_R5G6B5   }
+};
+#define NUM_MODES (sizeof(g_modes) / sizeof(g_modes[0]))
+
+/* ---- COM Method Dispatchers ---- */
+static uint32_t dispatch_d3d(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
+    uint32_t a2 = RD32(esp + 12u), a3 = RD32(esp + 16u);
+    uint32_t a4 = RD32(esp + 20u), a5 = RD32(esp + 24u), a6 = RD32(esp + 28u);
+    switch (slot) {
+        case 0: *out_pop = 12u; if (a2) WR32(a2, RD32(esp + 4u)); return D3D_OK;
+        case 1: *out_pop = 4u;  return 1u;
+        case 2: *out_pop = 4u;  return 0u;
+        case 3: *out_pop = 8u;  return D3D_OK;
+        case 4: *out_pop = 4u;  return 1u; /* GetAdapterCount */
+        case 5: /* GetAdapterIdentifier(adapter, flags, pIdent) */
+            *out_pop = 16u;
+            if (a3) {
+                guest_zero(a3, 1072u);
+                guest_write_str(a3 + 0u,   "nv4_disp.dll", 512u);
+                guest_write_str(a3 + 512u, "PS3 RSX Reality Synthesizer (D3D8)", 512u);
+                WR32(a3 + 1032u, 0x10DEu);
+                WR32(a3 + 1036u, 0x0091u);
+            }
+            return D3D_OK;
+        case 6: *out_pop = 8u;  return (uint32_t)NUM_MODES;
+        case 7: /* EnumAdapterModes(adapter, mode, pMode) */
+            *out_pop = 16u;
+            if (a2 >= NUM_MODES || !a3) return D3DERR_INVALIDCALL;
+            WR32(a3 +  0u, g_modes[a2].w);
+            WR32(a3 +  4u, g_modes[a2].h);
+            WR32(a3 +  8u, 60u);
+            WR32(a3 + 12u, g_modes[a2].fmt);
+            return D3D_OK;
+        case 8: /* GetAdapterDisplayMode(adapter, pMode) */
+            *out_pop = 12u;
+            if (a2) {
+                WR32(a2 +  0u, 1280u);
+                WR32(a2 +  4u, 720u);
+                WR32(a2 +  8u, 60u);
+                WR32(a2 + 12u, D3DFMT_X8R8G8B8);
+            }
+            return D3D_OK;
+        case 9:  *out_pop = 24u; return D3D_OK;
+        case 10: *out_pop = 28u; return D3D_OK;
+        case 11: *out_pop = 24u; return (a4 <= 1u) ? D3D_OK : D3DERR_NOTAVAILABLE;
+        case 12: *out_pop = 24u; return D3D_OK;
+        case 13: *out_pop = 16u; d3d8_fill_caps(a3); return D3D_OK;
+        case 14: *out_pop = 8u;  return 0x10001u;
+        case 15: /* CreateDevice(adapter, devType, hFocus, behav, pPP, ppDev) */
+            *out_pop = 28u;
+            if (!g_device_obj) g_device_obj = alloc_com_obj(g_vtbl_device);
+            d3d8_reset_states();
+            if (a5) {
+                uint32_t bw = RD32(a5 + 0u), bh = RD32(a5 + 4u);
+                if (bw >= 320u && bw <= 1920u) g_st.backbuf_w = bw;
+                if (bh >= 200u && bh <= 1080u) g_st.backbuf_h = bh;
+                g_st.vp_w = g_st.backbuf_w;
+                g_st.vp_h = g_st.backbuf_h;
+            }
+            if (!g_backbuf_surf) {
+                g_backbuf_surf = alloc_com_obj(g_vtbl_surf);
+                g_surfs[0].used = 1; g_surfs[0].guest_obj = g_backbuf_surf;
+                g_surfs[0].width = g_st.backbuf_w; g_surfs[0].height = g_st.backbuf_h;
+                g_surfs[0].format = D3DFMT_X8R8G8B8; g_surfs[0].parent_tex = -1;
+            }
+            if (!g_depth_surf) {
+                g_depth_surf = alloc_com_obj(g_vtbl_surf);
+                g_surfs[1].used = 1; g_surfs[1].guest_obj = g_depth_surf;
+                g_surfs[1].width = g_st.backbuf_w; g_surfs[1].height = g_st.backbuf_h;
+                g_surfs[1].format = D3DFMT_D24S8; g_surfs[1].parent_tex = -1;
+            }
+            if (g_backend.on_init) g_backend.on_init(g_st.backbuf_w, g_st.backbuf_h);
+            if (a6) WR32(a6, g_device_obj);
+            return D3D_OK;
+        default:
+            *out_pop = 4u;
+            return D3D_OK;
+    }
+}
+
+static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
+    uint32_t a1 = RD32(esp +  8u), a2 = RD32(esp + 12u), a3 = RD32(esp + 16u);
+    uint32_t a4 = RD32(esp + 20u), a5 = RD32(esp + 24u), a6 = RD32(esp + 28u);
+    uint32_t a7 = RD32(esp + 32u), a8 = RD32(esp + 36u);
+
+    switch (slot) {
+        case 0:  *out_pop = 12u; if (a2) WR32(a2, RD32(esp + 4u)); return D3D_OK;
+        case 1:  *out_pop = 4u;  return 1u;
+        case 2:  *out_pop = 4u;  return 0u;
+        case 3:  *out_pop = 4u;  return D3D_OK;
+        case 4:  *out_pop = 4u;  return 192u * 1024u * 1024u;
+        case 5:  *out_pop = 8u;  return D3D_OK;
+        case 6:  *out_pop = 8u;  if (a1) WR32(a1, g_d3d_obj); return D3D_OK;
+        case 7:  *out_pop = 8u;  d3d8_fill_caps(a1); return D3D_OK;
+        case 8:  *out_pop = 8u;
+            if (a1) { WR32(a1, g_st.backbuf_w); WR32(a1+4, g_st.backbuf_h); WR32(a1+8, 60u); WR32(a1+12, D3DFMT_X8R8G8B8); }
+            return D3D_OK;
+        case 9:  *out_pop = 8u;  if (a1) guest_zero(a1, 16u); return D3D_OK;
+        case 10: *out_pop = 16u; return D3D_OK;
+        case 11: *out_pop = 16u; return D3D_OK;
+        case 12: *out_pop = 8u;  return 0u;
+        case 13: *out_pop = 12u; return D3D_OK;
+        case 14: /* Reset(pPP) */
+            *out_pop = 8u;
+            if (a1) {
+                uint32_t bw = RD32(a1 + 0u), bh = RD32(a1 + 4u);
+                if (bw >= 320u && bw <= 1920u) g_st.backbuf_w = bw;
+                if (bh >= 200u && bh <= 1080u) g_st.backbuf_h = bh;
+                g_st.vp_w = g_st.backbuf_w; g_st.vp_h = g_st.backbuf_h;
+            }
+            return D3D_OK;
+        case 15: /* Present */
+            *out_pop = 20u;
+            if (g_backend.on_present) g_backend.on_present();
+            return D3D_OK;
+        case 16: *out_pop = 16u; if (a3) WR32(a3, g_backbuf_surf); return D3D_OK;
+        case 17: *out_pop = 8u;  if (a1) { WR32(a1, 0u); WR32(a1+4, 0u); } return D3D_OK;
+        case 18: *out_pop = 12u; return D3D_OK;
+        case 19: *out_pop = 8u;  return D3D_OK;
+        case 20: { /* CreateTexture(w, h, levels, usage, fmt, pool, ppTex) */
+            *out_pop = 32u;
+            int32_t id = -1;
+            for (int32_t i = 0; i < D3D8_MAX_TEXTURES; i++) if (!g_texs[i].used) { id = i; break; }
+            if (id < 0) return D3DERR_OUTOFVIDEOMEMORY;
+            D3D8Tex *t = &g_texs[id];
+            memset(t, 0, sizeof(*t));
+            t->used = 1; t->refcount = 1;
+            t->guest_obj = alloc_com_obj(g_vtbl_tex);
+            t->width = a1 ? a1 : 1u; t->height = a2 ? a2 : 1u;
+            t->usage = a4; t->format = a5;
+            uint32_t lv = a3;
+            if (lv == 0u) {
+                uint32_t m = (t->width > t->height) ? t->width : t->height;
+                lv = 1u; while (m > 1u && lv < 12u) { m >>= 1; lv++; }
+            }
+            if (lv > 12u) lv = 12u;
+            t->levels = lv;
+            for (uint32_t l = 0; l < lv; l++) {
+                uint32_t mw = t->width >> l;  if (mw == 0) mw = 1;
+                uint32_t mh = t->height >> l; if (mh == 0) mh = 1;
+                d3d8_calc_surface_layout(t->format, mw, mh, &t->mip_pitch[l], &t->mip_size[l]);
+                t->guest_mips[l] = guest_virt_alloc(t->mip_size[l]);
+            }
+            if (a7) WR32(a7, t->guest_obj);
+            return D3D_OK;
+        }
+        case 21: *out_pop = 36u; return D3DERR_NOTAVAILABLE;
+        case 22: *out_pop = 28u; return D3DERR_NOTAVAILABLE;
+        case 23: { /* CreateVertexBuffer(len, usage, fvf, pool, ppVB) */
+            *out_pop = 24u;
+            int32_t id = -1;
+            for (int32_t i = 0; i < D3D8_MAX_VBS; i++) if (!g_vbs[i].used) { id = i; break; }
+            if (id < 0) return D3DERR_OUTOFVIDEOMEMORY;
+            D3D8VB *vb = &g_vbs[id];
+            vb->used = 1; vb->refcount = 1;
+            vb->guest_obj = alloc_com_obj(g_vtbl_vb);
+            vb->length = a1 ? a1 : 64u; vb->usage = a2; vb->fvf = a3;
+            vb->guest_data = guest_virt_alloc(vb->length);
+            if (a5) WR32(a5, vb->guest_obj);
+            return D3D_OK;
+        }
+        case 24: { /* CreateIndexBuffer(len, usage, fmt, pool, ppIB) */
+            *out_pop = 24u;
+            int32_t id = -1;
+            for (int32_t i = 0; i < D3D8_MAX_IBS; i++) if (!g_ibs[i].used) { id = i; break; }
+            if (id < 0) return D3DERR_OUTOFVIDEOMEMORY;
+            D3D8IB *ib = &g_ibs[id];
+            ib->used = 1; ib->refcount = 1;
+            ib->guest_obj = alloc_com_obj(g_vtbl_ib);
+            ib->length = a1 ? a1 : 64u; ib->usage = a2; ib->format = a3;
+            ib->guest_data = guest_virt_alloc(ib->length);
+            if (a5) WR32(a5, ib->guest_obj);
+            return D3D_OK;
+        }
+        case 25:
+        case 26:
+        case 27: {
+            *out_pop = (slot == 25) ? 28u : (slot == 26 ? 24u : 20u);
+            uint32_t pp = (slot == 25) ? a6 : (slot == 26 ? a5 : a4);
+            int32_t id = -1;
+            for (int32_t i = 2; i < D3D8_MAX_SURFACES; i++) if (!g_surfs[i].used) { id = i; break; }
+            if (id < 0) return D3DERR_OUTOFVIDEOMEMORY;
+            D3D8Surf *sf = &g_surfs[id];
+            memset(sf, 0, sizeof(*sf));
+            sf->used = 1; sf->refcount = 1;
+            sf->guest_obj = alloc_com_obj(g_vtbl_surf);
+            sf->width = a1 ? a1 : 1u; sf->height = a2 ? a2 : 1u;
+            sf->format = a3; sf->parent_tex = -1;
+            uint32_t sz = 0;
+            d3d8_calc_surface_layout(sf->format, sf->width, sf->height, &sf->pitch, &sz);
+            sf->guest_data = guest_virt_alloc(sz);
+            if (pp) WR32(pp, sf->guest_obj);
+            return D3D_OK;
+        }
+        case 28: *out_pop = 24u; return D3D_OK;
+        case 29: *out_pop = 12u; return D3D_OK;
+        case 30: *out_pop = 8u;  return D3D_OK;
+        case 31: *out_pop = 12u; return D3D_OK;
+        case 32: *out_pop = 8u;  if (a1) WR32(a1, g_backbuf_surf); return D3D_OK;
+        case 33: *out_pop = 8u;  if (a1) WR32(a1, g_depth_surf);   return D3D_OK;
+        case 34: *out_pop = 4u;  return D3D_OK;
+        case 35: *out_pop = 4u;  return D3D_OK;
+        case 36: /* Clear(count, pRects, flags, color, z, stencil) */
+            *out_pop = 28u;
+            if (g_backend.on_clear) g_backend.on_clear(a3, a4, u32_to_f32(a5), a6);
+            return D3D_OK;
+        case 37: /* SetTransform(state, pMatrix) */
+            *out_pop = 12u;
+            if (a2) {
+                float *dst = NULL;
+                if (a1 == D3DTS_WORLD)           dst = g_st.mat_world;
+                else if (a1 == D3DTS_VIEW)       dst = g_st.mat_view;
+                else if (a1 == D3DTS_PROJECTION) dst = g_st.mat_proj;
+                if (dst) {
+                    for (int i = 0; i < 16; i++) dst[i] = rd_f32(a2 + (uint32_t)i * 4u);
+                    g_mvp_dirty = 1;
+                }
+            }
+            return D3D_OK;
+        case 38: /* GetTransform(state, pMatrix) */
+            *out_pop = 12u;
+            if (a2) {
+                const float *src = g_st.mat_world;
+                if (a1 == D3DTS_VIEW)            src = g_st.mat_view;
+                else if (a1 == D3DTS_PROJECTION) src = g_st.mat_proj;
+                for (int i = 0; i < 16; i++) wr_f32(a2 + (uint32_t)i * 4u, src[i]);
+            }
+            return D3D_OK;
+        case 39: /* MultiplyTransform */
+            *out_pop = 12u;
+            if (a2) {
+                float m[16], *dst = NULL;
+                for (int i = 0; i < 16; i++) m[i] = rd_f32(a2 + (uint32_t)i * 4u);
+                if (a1 == D3DTS_WORLD)           dst = g_st.mat_world;
+                else if (a1 == D3DTS_VIEW)       dst = g_st.mat_view;
+                else if (a1 == D3DTS_PROJECTION) dst = g_st.mat_proj;
+                if (dst) { mat4_mul(dst, m, dst); g_mvp_dirty = 1; }
+            }
+            return D3D_OK;
+        case 40: /* SetViewport */
+            *out_pop = 8u;
+            if (a1) {
+                g_st.vp_x = RD32(a1 + 0u);  g_st.vp_y = RD32(a1 + 4u);
+                g_st.vp_w = RD32(a1 + 8u);  g_st.vp_h = RD32(a1 + 12u);
+                g_st.vp_minz = rd_f32(a1 + 16u); g_st.vp_maxz = rd_f32(a1 + 20u);
+            }
+            return D3D_OK;
+        case 41: /* GetViewport */
+            *out_pop = 8u;
+            if (a1) {
+                WR32(a1 + 0u, g_st.vp_x); WR32(a1 + 4u, g_st.vp_y);
+                WR32(a1 + 8u, g_st.vp_w); WR32(a1 + 12u, g_st.vp_h);
+                wr_f32(a1 + 16u, g_st.vp_minz); wr_f32(a1 + 20u, g_st.vp_maxz);
+            }
+            return D3D_OK;
+        case 42: *out_pop = 8u;  return D3D_OK;
+        case 43: *out_pop = 8u;  return D3D_OK;
+        case 44: *out_pop = 12u; return D3D_OK;
+        case 45: *out_pop = 12u; return D3D_OK;
+        case 46: *out_pop = 12u; return D3D_OK;
+        case 47: *out_pop = 12u; if (a2) WR32(a2, 0u); return D3D_OK;
+        case 48: *out_pop = 12u; return D3D_OK;
+        case 49: *out_pop = 12u; return D3D_OK;
+        case 50: /* SetRenderState(state, val) */
+            *out_pop = 12u;
+            if (a1 < D3D8_MAX_RS) {
+                if (g_recording_sb >= 0) {
+                    g_sblocks[g_recording_sb].rs[a1] = a2;
+                    g_sblocks[g_recording_sb].rs_mask[a1] = 1;
+                } else {
+                    g_st.rs[a1] = a2;
+                }
+            }
+            return D3D_OK;
+        case 51: /* GetRenderState */
+            *out_pop = 12u;
+            if (a1 < D3D8_MAX_RS && a2) WR32(a2, g_st.rs[a1]);
+            return D3D_OK;
+        case 52: /* BeginStateBlock */
+            *out_pop = 4u;
+            for (int32_t i = 0; i < D3D8_MAX_STATEBLOCKS; i++) {
+                if (!g_sblocks[i].used) {
+                    memset(&g_sblocks[i], 0, sizeof(D3D8StateBlock));
+                    g_sblocks[i].used = 1;
+                    g_recording_sb = i;
+                    break;
+                }
+            }
+            return D3D_OK;
+        case 53: /* EndStateBlock(pToken) */
+            *out_pop = 8u;
+            if (a1) WR32(a1, (uint32_t)(g_recording_sb + 1));
+            g_recording_sb = -1;
+            return D3D_OK;
+        case 54: /* ApplyStateBlock(token) */
+            *out_pop = 8u;
+            if (a1 >= 1u && a1 <= D3D8_MAX_STATEBLOCKS && g_sblocks[a1 - 1u].used) {
+                D3D8StateBlock *sb = &g_sblocks[a1 - 1u];
+                for (uint32_t i = 0; i < D3D8_MAX_RS; i++)
+                    if (sb->rs_mask[i]) g_st.rs[i] = sb->rs[i];
+                for (uint32_t s = 0; s < D3D8_MAX_STAGES; s++)
+                    for (uint32_t t = 0; t < D3D8_MAX_TSS; t++)
+                        if (sb->tss_mask[s][t]) g_st.tss[s][t] = sb->tss[s][t];
+            }
+            return D3D_OK;
+        case 55: /* CaptureStateBlock(token) */
+            *out_pop = 8u;
+            if (a1 >= 1u && a1 <= D3D8_MAX_STATEBLOCKS && g_sblocks[a1 - 1u].used) {
+                D3D8StateBlock *sb = &g_sblocks[a1 - 1u];
+                memcpy(sb->rs, g_st.rs, sizeof(sb->rs));
+                memcpy(sb->tss, g_st.tss, sizeof(sb->tss));
+            }
+            return D3D_OK;
+        case 56: /* DeleteStateBlock(token) */
+            *out_pop = 8u;
+            if (a1 >= 1u && a1 <= D3D8_MAX_STATEBLOCKS) g_sblocks[a1 - 1u].used = 0;
+            return D3D_OK;
+        case 57: /* CreateStateBlock(type, pToken) */
+            *out_pop = 12u;
+            for (int32_t i = 0; i < D3D8_MAX_STATEBLOCKS; i++) {
+                if (!g_sblocks[i].used) {
+                    D3D8StateBlock *sb = &g_sblocks[i];
+                    sb->used = 1;
+                    memcpy(sb->rs, g_st.rs, sizeof(sb->rs));
+                    memcpy(sb->tss, g_st.tss, sizeof(sb->tss));
+                    memset(sb->rs_mask, 1, sizeof(sb->rs_mask));
+                    memset(sb->tss_mask, 1, sizeof(sb->tss_mask));
+                    if (a2) WR32(a2, (uint32_t)(i + 1));
+                    return D3D_OK;
+                }
+            }
+            return D3DERR_OUTOFVIDEOMEMORY;
+        case 58: *out_pop = 8u;  return D3D_OK;
+        case 59: *out_pop = 8u;  return D3D_OK;
+        case 60: /* GetTexture(stage, ppTex) */
+            *out_pop = 12u;
+            if (a1 < D3D8_MAX_STAGES && a2) {
+                int32_t tid = g_st.bound_tex[a1];
+                WR32(a2, (tid >= 0) ? g_texs[tid].guest_obj : 0u);
+            }
+            return D3D_OK;
+        case 61: /* SetTexture(stage, pTex) */
+            *out_pop = 12u;
+            if (a1 < D3D8_MAX_STAGES) {
+                g_st.bound_tex[a1] = a2 ? find_tex(a2) : -1;
+            }
+            return D3D_OK;
+        case 62: /* GetTextureStageState */
+            *out_pop = 16u;
+            if (a1 < D3D8_MAX_STAGES && a2 < D3D8_MAX_TSS && a3)
+                WR32(a3, g_st.tss[a1][a2]);
+            return D3D_OK;
+        case 63: /* SetTextureStageState */
+            *out_pop = 16u;
+            if (a1 < D3D8_MAX_STAGES && a2 < D3D8_MAX_TSS) {
+                if (g_recording_sb >= 0) {
+                    g_sblocks[g_recording_sb].tss[a1][a2] = a3;
+                    g_sblocks[g_recording_sb].tss_mask[a1][a2] = 1;
+                } else {
+                    g_st.tss[a1][a2] = a3;
+                }
+            }
+            return D3D_OK;
+        case 64: *out_pop = 8u;  if (a1) WR32(a1, 1u); return D3D_OK;
+        case 65: *out_pop = 16u; return D3D_OK;
+        case 66: *out_pop = 12u; return D3D_OK;
+        case 67: *out_pop = 12u; return D3D_OK;
+        case 68: *out_pop = 8u;  return D3D_OK;
+        case 69: *out_pop = 8u;  return D3D_OK;
+        case 70: { /* DrawPrimitive(primType, startVertex, primCount) */
+            *out_pop = 16u;
+            int32_t vbid = g_stream_vb[0];
+            uint32_t nv = d3d8_prim_to_verts(a1, a3);
+            if (vbid >= 0 && nv > 0 && g_backend.on_draw) {
+                uint32_t stride = g_stream_stride[0];
+                uint32_t fvf = g_cur_fvf ? g_cur_fvf : g_vbs[vbid].fvf;
+                if (d3d8_unpack_verts(g_vbs[vbid].guest_data + a2 * stride, stride, fvf, nv)) {
+                    update_mvp();
+                    g_backend.on_draw(a1, g_vert_scratch, nv, NULL, 0u, &g_st);
+                }
+            }
+            return D3D_OK;
+        }
+        case 71: { /* DrawIndexedPrimitive(type, minIdx, numVerts, startIdx, primCount) */
+            *out_pop = 24u;
+            int32_t vbid = g_stream_vb[0];
+            uint32_t ni = d3d8_prim_to_verts(a1, a5);
+            if (vbid >= 0 && g_cur_ib >= 0 && a3 > 0 && ni > 0 && g_backend.on_draw) {
+                uint32_t stride = g_stream_stride[0];
+                uint32_t fvf = g_cur_fvf ? g_cur_fvf : g_vbs[vbid].fvf;
+                uint32_t vbase = g_base_vidx + a2;
+                if (d3d8_unpack_verts(g_vbs[vbid].guest_data + vbase * stride, stride, fvf, a3)) {
+                    if (ni > g_idx_cap) {
+                        uint16_t *nb = (uint16_t *)realloc(g_idx_scratch, (size_t)ni * sizeof(uint16_t));
+                        if (!nb) return D3D_OK;
+                        g_idx_scratch = nb; g_idx_cap = ni;
+                    }
+                    D3D8IB *ib = &g_ibs[g_cur_ib];
+                    int is32 = (ib->format == D3DFMT_INDEX32);
+                    for (uint32_t i = 0; i < ni; i++) {
+                        uint32_t raw = is32 ? RD32(ib->guest_data + (a4 + i) * 4u)
+                                            : RD16(ib->guest_data + (a4 + i) * 2u);
+                        uint32_t rel = (raw >= a2) ? (raw - a2) : 0u;
+                        g_idx_scratch[i] = (uint16_t)(rel < a3 ? rel : 0u);
+                    }
+                    update_mvp();
+                    g_backend.on_draw(a1, g_vert_scratch, a3, g_idx_scratch, ni, &g_st);
+                }
+            }
+            return D3D_OK;
+        }
+        case 72: { /* DrawPrimitiveUP(primType, primCount, pVerts, stride) */
+            *out_pop = 20u;
+            uint32_t nv = d3d8_prim_to_verts(a1, a2);
+            if (a3 && nv > 0 && g_backend.on_draw) {
+                if (d3d8_unpack_verts(a3, a4, g_cur_fvf, nv)) {
+                    update_mvp();
+                    g_backend.on_draw(a1, g_vert_scratch, nv, NULL, 0u, &g_st);
+                }
+            }
+            return D3D_OK;
+        }
+        case 73: { /* DrawIndexedPrimitiveUP(type, minIdx, numVerts, primCount, pIdx, idxFmt, pVerts, stride) */
+            *out_pop = 36u;
+            uint32_t ni = d3d8_prim_to_verts(a1, a4);
+            if (a5 && a7 && a3 > 0 && ni > 0 && g_backend.on_draw) {
+                if (d3d8_unpack_verts(a7 + a2 * a8, a8, g_cur_fvf, a3)) {
+                    if (ni > g_idx_cap) {
+                        uint16_t *nb = (uint16_t *)realloc(g_idx_scratch, (size_t)ni * sizeof(uint16_t));
+                        if (!nb) return D3D_OK;
+                        g_idx_scratch = nb; g_idx_cap = ni;
+                    }
+                    int is32 = (a6 == D3DFMT_INDEX32);
+                    for (uint32_t i = 0; i < ni; i++) {
+                        uint32_t raw = is32 ? RD32(a5 + i * 4u) : RD16(a5 + i * 2u);
+                        uint32_t rel = (raw >= a2) ? (raw - a2) : 0u;
+                        g_idx_scratch[i] = (uint16_t)(rel < a3 ? rel : 0u);
+                    }
+                    update_mvp();
+                    g_backend.on_draw(a1, g_vert_scratch, a3, g_idx_scratch, ni, &g_st);
+                }
+            }
+            return D3D_OK;
+        }
+        case 74: *out_pop = 24u; return D3D_OK;
+        case 75: *out_pop = 20u; return D3DERR_NOTAVAILABLE;
+        case 76: *out_pop = 8u;  g_cur_fvf = a1; return D3D_OK;
+        case 77: *out_pop = 8u;  if (a1) WR32(a1, g_cur_fvf); return D3D_OK;
+        case 78: *out_pop = 8u;  return D3D_OK;
+        case 79: *out_pop = 16u; return D3D_OK;
+        case 80: *out_pop = 16u; return D3D_OK;
+        case 81: *out_pop = 16u; return D3D_OK;
+        case 82: *out_pop = 16u; return D3D_OK;
+        case 83: /* SetStreamSource(stream, pVB, stride) */
+            *out_pop = 16u;
+            if (a1 < 4u) {
+                g_stream_vb[a1] = a2 ? find_vb(a2) : -1;
+                g_stream_stride[a1] = a3;
+            }
+            return D3D_OK;
+        case 84: /* GetStreamSource */
+            *out_pop = 16u;
+            if (a1 < 4u) {
+                if (a2) WR32(a2, (g_stream_vb[a1] >= 0) ? g_vbs[g_stream_vb[a1]].guest_obj : 0u);
+                if (a3) WR32(a3, g_stream_stride[a1]);
+            }
+            return D3D_OK;
+        case 85: /* SetIndices(pIB, baseVertexIndex) */
+            *out_pop = 12u;
+            g_cur_ib = a1 ? find_ib(a1) : -1;
+            g_base_vidx = a2;
+            return D3D_OK;
+        case 86: /* GetIndices */
+            *out_pop = 12u;
+            if (a1) WR32(a1, (g_cur_ib >= 0) ? g_ibs[g_cur_ib].guest_obj : 0u);
+            if (a2) WR32(a2, g_base_vidx);
+            return D3D_OK;
+        default:
+            *out_pop = (slot == 88 || slot == 89 || slot == 90 || slot == 96) ? 8u
+                     : (slot == 87) ? 12u : 16u;
+            return D3D_OK;
+    }
+}
+
+static uint32_t dispatch_vb(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
+    uint32_t obj = RD32(esp + 4u);
+    int32_t  id  = find_vb(obj);
+    uint32_t a1  = RD32(esp + 8u), a3 = RD32(esp + 16u);
+    switch (slot) {
+        case 0:  *out_pop = 12u; if (RD32(esp+12u)) WR32(RD32(esp+12u), obj); return D3D_OK;
+        case 1:  *out_pop = 4u;  return (id >= 0) ? (uint32_t)(++g_vbs[id].refcount) : 1u;
+        case 2:  *out_pop = 4u;  if (id >= 0 && --g_vbs[id].refcount <= 0) { g_vbs[id].used = 0; return 0u; } return 1u;
+        case 3:  *out_pop = 8u;  if (a1) WR32(a1, g_device_obj); return D3D_OK;
+        case 10: *out_pop = 4u;  return 6u;
+        case 11: /* Lock(offset, size, ppbData, flags) */
+            *out_pop = 20u;
+            if (id < 0 || !a3) return D3DERR_INVALIDCALL;
+            WR32(a3, g_vbs[id].guest_data + a1);
+            return D3D_OK;
+        case 12: *out_pop = 4u;  return D3D_OK;
+        case 13: /* GetDesc */
+            *out_pop = 8u;
+            if (id >= 0 && a1) {
+                WR32(a1 +  0u, D3DFMT_UNKNOWN);
+                WR32(a1 +  4u, 6u);
+                WR32(a1 +  8u, g_vbs[id].usage);
+                WR32(a1 + 12u, 0u);
+                WR32(a1 + 16u, g_vbs[id].length);
+                WR32(a1 + 20u, g_vbs[id].fvf);
+            }
+            return D3D_OK;
+        default:
+            *out_pop = (slot == 4) ? 20u : (slot == 5 ? 16u : (slot == 6 || slot == 7 ? 8u : 4u));
+            return D3D_OK;
+    }
+}
+
+static uint32_t dispatch_ib(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
+    uint32_t obj = RD32(esp + 4u);
+    int32_t  id  = find_ib(obj);
+    uint32_t a1  = RD32(esp + 8u), a3 = RD32(esp + 16u);
+    switch (slot) {
+        case 0:  *out_pop = 12u; if (RD32(esp+12u)) WR32(RD32(esp+12u), obj); return D3D_OK;
+        case 1:  *out_pop = 4u;  return (id >= 0) ? (uint32_t)(++g_ibs[id].refcount) : 1u;
+        case 2:  *out_pop = 4u;  if (id >= 0 && --g_ibs[id].refcount <= 0) { g_ibs[id].used = 0; return 0u; } return 1u;
+        case 3:  *out_pop = 8u;  if (a1) WR32(a1, g_device_obj); return D3D_OK;
+        case 10: *out_pop = 4u;  return 7u;
+        case 11: /* Lock */
+            *out_pop = 20u;
+            if (id < 0 || !a3) return D3DERR_INVALIDCALL;
+            WR32(a3, g_ibs[id].guest_data + a1);
+            return D3D_OK;
+        case 12: *out_pop = 4u;  return D3D_OK;
+        case 13: /* GetDesc */
+            *out_pop = 8u;
+            if (id >= 0 && a1) {
+                WR32(a1 +  0u, g_ibs[id].format);
+                WR32(a1 +  4u, 7u);
+                WR32(a1 +  8u, g_ibs[id].usage);
+                WR32(a1 + 12u, 0u);
+                WR32(a1 + 16u, g_ibs[id].length);
+            }
+            return D3D_OK;
+        default:
+            *out_pop = (slot == 4) ? 20u : (slot == 5 ? 16u : (slot == 6 || slot == 7 ? 8u : 4u));
+            return D3D_OK;
+    }
+}
+
+static uint32_t dispatch_tex(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
+    uint32_t obj = RD32(esp + 4u);
+    int32_t  id  = find_tex(obj);
+    uint32_t a1  = RD32(esp + 8u), a2 = RD32(esp + 12u);
+    switch (slot) {
+        case 0:  *out_pop = 12u; if (a2) WR32(a2, obj); return D3D_OK;
+        case 1:  *out_pop = 4u;  return (id >= 0) ? (uint32_t)(++g_texs[id].refcount) : 1u;
+        case 2:  *out_pop = 4u;
+            if (id >= 0 && --g_texs[id].refcount <= 0) {
+                if (g_backend.on_tex_destroy) g_backend.on_tex_destroy(id);
+                g_texs[id].used = 0;
+                return 0u;
+            }
+            return 1u;
+        case 3:  *out_pop = 8u;  if (a1) WR32(a1, g_device_obj); return D3D_OK;
+        case 10: *out_pop = 4u;  return 3u;
+        case 11: *out_pop = 8u;  return 0u;
+        case 12: *out_pop = 4u;  return 0u;
+        case 13: *out_pop = 4u;  return (id >= 0) ? g_texs[id].levels : 1u;
+        case 14: /* GetLevelDesc(level, pDesc) */
+            *out_pop = 12u;
+            if (id >= 0 && a1 < g_texs[id].levels && a2) {
+                uint32_t w = g_texs[id].width >> a1;  if (!w) w = 1;
+                uint32_t h = g_texs[id].height >> a1; if (!h) h = 1;
+                WR32(a2 +  0u, g_texs[id].format);
+                WR32(a2 +  4u, 1u);
+                WR32(a2 +  8u, g_texs[id].usage);
+                WR32(a2 + 12u, 1u);
+                WR32(a2 + 16u, g_texs[id].mip_size[a1]);
+                WR32(a2 + 20u, 0u);
+                WR32(a2 + 24u, w);
+                WR32(a2 + 28u, h);
+            }
+            return D3D_OK;
+        case 15: /* GetSurfaceLevel(level, ppSurf) */
+            *out_pop = 12u;
+            if (id < 0 || a1 >= g_texs[id].levels || !a2) return D3DERR_INVALIDCALL;
+            if (!g_texs[id].surf_guest[a1]) {
+                for (int32_t i = 2; i < D3D8_MAX_SURFACES; i++) {
+                    if (!g_surfs[i].used) {
+                        D3D8Surf *sf = &g_surfs[i];
+                        sf->used = 1; sf->refcount = 1;
+                        sf->guest_obj = alloc_com_obj(g_vtbl_surf);
+                        sf->width  = g_texs[id].width >> a1;  if (!sf->width) sf->width = 1;
+                        sf->height = g_texs[id].height >> a1; if (!sf->height) sf->height = 1;
+                        sf->format = g_texs[id].format;
+                        sf->parent_tex = id; sf->parent_level = a1;
+                        sf->guest_data = g_texs[id].guest_mips[a1];
+                        sf->pitch = g_texs[id].mip_pitch[a1];
+                        g_texs[id].surf_guest[a1] = sf->guest_obj;
+                        break;
+                    }
+                }
+            }
+            WR32(a2, g_texs[id].surf_guest[a1]);
+            return D3D_OK;
+        case 16: /* LockRect(level, pLockedRect, pRect, flags) */
+            *out_pop = 20u;
+            if (id < 0 || a1 >= g_texs[id].levels || !a2) return D3DERR_INVALIDCALL;
+            WR32(a2 + 0u, g_texs[id].mip_pitch[a1]);
+            WR32(a2 + 4u, g_texs[id].guest_mips[a1]);
+            return D3D_OK;
+        case 17: /* UnlockRect(level) */
+            *out_pop = 8u;
+            if (id >= 0 && a1 < g_texs[id].levels) d3d8_upload_texture_level(id, a1);
+            return D3D_OK;
+        case 18: *out_pop = 8u; return D3D_OK;
+        default:
+            *out_pop = (slot == 4) ? 20u : (slot == 5 ? 16u : (slot == 6 || slot == 7 ? 8u : 4u));
+            return D3D_OK;
+    }
+}
+
+static uint32_t dispatch_surf(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
+    uint32_t obj = RD32(esp + 4u);
+    int32_t  id  = find_surf(obj);
+    uint32_t a1  = RD32(esp + 8u);
+    switch (slot) {
+        case 0: *out_pop = 12u; if (RD32(esp+12u)) WR32(RD32(esp+12u), obj); return D3D_OK;
+        case 1: *out_pop = 4u;  return (id >= 0) ? (uint32_t)(++g_surfs[id].refcount) : 1u;
+        case 2: *out_pop = 4u;  return 1u;
+        case 3: *out_pop = 8u;  if (a1) WR32(a1, g_device_obj); return D3D_OK;
+        case 8: /* GetDesc */
+            *out_pop = 8u;
+            if (id >= 0 && a1) {
+                WR32(a1 +  0u, g_surfs[id].format);
+                WR32(a1 +  4u, 1u);
+                WR32(a1 +  8u, 0u);
+                WR32(a1 + 12u, 0u);
+                WR32(a1 + 16u, g_surfs[id].pitch * g_surfs[id].height);
+                WR32(a1 + 20u, 0u);
+                WR32(a1 + 24u, g_surfs[id].width);
+                WR32(a1 + 28u, g_surfs[id].height);
+            }
+            return D3D_OK;
+        case 9: /* LockRect(pLockedRect, pRect, flags) */
+            *out_pop = 16u;
+            if (id < 0 || !a1) return D3DERR_INVALIDCALL;
+            WR32(a1 + 0u, g_surfs[id].pitch);
+            WR32(a1 + 4u, g_surfs[id].guest_data);
+            return D3D_OK;
+        case 10: /* UnlockRect */
+            *out_pop = 4u;
+            if (id >= 0 && g_surfs[id].parent_tex >= 0)
+                d3d8_upload_texture_level(g_surfs[id].parent_tex, g_surfs[id].parent_level);
+            return D3D_OK;
+        default:
+            *out_pop = (slot == 4) ? 20u : (slot == 5 ? 16u : (slot == 7 ? 12u : 8u));
+            return D3D_OK;
+    }
+}
+
+/* ---- Master D3D8 COM Thunk Dispatcher (called from recomp_rt.c) ---- */
+int d3d8_com_dispatch(Ctx *c, uint32_t thunk_va) {
+    if (thunk_va < D3D8_THUNK_BASE || thunk_va > D3D8_THUNK_END) return 0;
+    uint32_t iface = (thunk_va >> 12) & 0xFu;
+    uint32_t slot  = (thunk_va >> 2)  & 0xFFu;
+    uint32_t pop   = 4u;
+    uint32_t ret   = D3D_OK;
+
+    switch (iface) {
+        case D3D8_IFACE_D3D:    ret = dispatch_d3d(slot, c->esp, &pop);    break;
+        case D3D8_IFACE_DEVICE: ret = dispatch_device(slot, c->esp, &pop); break;
+        case D3D8_IFACE_VB:     ret = dispatch_vb(slot, c->esp, &pop);     break;
+        case D3D8_IFACE_IB:     ret = dispatch_ib(slot, c->esp, &pop);     break;
+        case D3D8_IFACE_TEX:    ret = dispatch_tex(slot, c->esp, &pop);    break;
+        case D3D8_IFACE_SURF:   ret = dispatch_surf(slot, c->esp, &pop);   break;
+        default: return 0;
+    }
+    c->eax = ret;
+    c->esp += 4u + pop; /* stdcall: pop return address + args */
+    return 1;
+}
