@@ -1,0 +1,38 @@
+name: Inspect Link & PKG Tools
+
+on:
+  push:
+    paths:
+      - '.github/workflows/inspect-link.yml'
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    container:
+      image: nyirsh/vitals-ps3-sdk:latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Restore Recomp Cache
+        uses: actions/cache/restore@v4
+        with:
+          path: recomp_cache
+          key: igi2-recomp-v2-inspect
+          restore-keys: |
+            igi2-recomp-v2-
+
+      - name: Inspect Undefined Symbols & PKG Tools
+        run: |
+          echo "=== UNDEFINED SYMBOLS IN libigi2_recomp.a ==="
+          /opt/ps3dk-src/stage/ps3dev/ppu/bin/ppu-nm -u recomp_cache/libigi2_recomp.a | sort -u | head -n 60
+          echo "=== recomp.h ==="
+          head -n 120 recomp_cache/include/recomp.h || true
+          echo "=== PKG / SFO TOOLS ==="
+          find /opt/ps3dk-src /usr/local /usr/bin -iname "*pkg*" -o -iname "*sfo*" 2>/dev/null | head -n 40
