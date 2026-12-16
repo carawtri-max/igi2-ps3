@@ -1,370 +1,210 @@
 /*
- * shim/src/dinput8.c - DirectInput 8 COM Shim for I.G.I.-2: Covert Strike (PS3)
- *
- * Supports:
- *   - DirectInput8Create -> IDirectInput8A -> IDirectInputDevice8A
- *   - Keyboard (GUID_SysKeyboard): immediate 256-byte DIK state + buffered GetDeviceData
- *   - Mouse    (GUID_SysMouse):    DIMOUSESTATE (16B) & DIMOUSESTATE2 (20B) + buffered events
- *   - Full DualShock 3 -> WASD + Mouse Aim + Weapon/Action fallback alongside USB KBM
+ * platform/ps3/ps3_input_audio.c
+ * PS3 Hardware Clock (Anti-Slow-Mo) + High-Priority 48kHz Audio Thread + USB KBM & DS3 Input
  */
 
-#include "recomp.h"
 #include <stdint.h>
 #include <string.h>
+#include <audio/audio.h>
+#include <io/pad.h>
+#include <io/kb.h>
+#include <io/mouse.h>
+#include <sys/thread.h>
+#include <sys/systime.h>
 
-extern uint32_t guest_virt_alloc(uint32_t size);
+/* ---- External Shim Hooks ---- */
+extern void mss32_mix_block(int16_t *out_stereo, int num_frames);
+extern void dinput8_set_key(uint8_t dik_code, int down);
+extern void dinput8_add_mouse_delta(int32_t dx, int32_t dy, int32_t dz);
+extern void dinput8_set_mouse_button(int btn_idx, int down);
+extern void dinput8_update_ds3(float lx, float ly, float rx, float ry, uint32_t buttons);
 
-/* ---- Synthetic COM Thunk VA Range (0x7F200000 .. 0x7F2FFFFF) ---- */
-#define DI8_THUNK_BASE  0x7F200000u
-#define DI8_THUNK_END   0x7F2FFFFFu
-#define DI8_MAKE_THUNK(iface, slot) \
-    (DI8_THUNK_BASE | (((uint32_t)(iface) & 0xFu) << 12) | (((uint32_t)(slot) & 0xFFu) << 2))
+/* ---- 1. Exact Real-Time Hardware Clock (Prevents Jones Slow-Mo!) ---- */
+static uint64_t g_start_ns = 0;
 
-enum {
-    DI8_IFACE_DI     = 1,
-    DI8_IFACE_DEVICE = 2
+uint64_t ps3_get_qpf(void) {
+    return 1000000000ULL; /* Exact 1 GHz nanosecond wall clock */
+}
+
+uint64_t ps3_get_qpc(void) {
+    u64 sec = 0, nsec = 0;
+    sysGetCurrentTime(&sec, &nsec);
+    return (uint64_t)sec * 1000000000ULL + (uint64_t)nsec;
+}
+
+uint32_t ps3_get_ticks_ms(void) {
+    uint64_t now = ps3_get_qpc();
+    if (g_start_ns == 0) g_start_ns = now;
+    return (uint32_t)((now - g_start_ns) / 1000000ULL);
+}
+
+/* ---- 2. High-Priority 48 kHz Stereo Audio Thread (mss32 -> PS3 cellAudio) ---- */
+static volatile int     g_audio_running = 0;
+static u32              g_audio_port    = 0;
+static audioPortConfig  g_audio_cfg;
+static sys_ppu_thread_t g_audio_tid     = 0;
+
+static void ps3_audio_thread(void *arg) {
+    (void)arg;
+    int16_t pcm16[AUDIO_BLOCK_SAMPLES * 2];
+    u32 last_block = 0xFFFFFFFFu;
+    float *ring = (float *)(uintptr_t)g_audio_cfg.audioDataStart;
+    volatile u32 *read_idx_ptr = (volatile u32 *)(uintptr_t)g_audio_cfg.readIndex;
+    const u32 num_blocks = (u32)(g_audio_cfg.numBlocks ? g_audio_cfg.numBlocks : AUDIO_BLOCK_8);
+
+    while (g_audio_running) {
+        u32 cur_read = *read_idx_ptr;
+        u32 write_blk = (cur_read + 1u) % num_blocks;
+        if (write_blk != last_block) {
+            last_block = write_blk;
+            mss32_mix_block(pcm16, AUDIO_BLOCK_SAMPLES);
+            float *dst = ring + (size_t)write_blk * AUDIO_BLOCK_SAMPLES * 2u;
+            for (int i = 0; i < AUDIO_BLOCK_SAMPLES * 2; i++) {
+                dst[i] = (float)pcm16[i] * (1.0f / 32768.0f);
+            }
+        } else {
+            sysUsleep(1000); /* 1 ms sleep, zero CPU waste */
+        }
+    }
+}
+
+void ps3_audio_init(void) {
+    if (g_audio_running) return;
+    if (audioInit() != 0) return;
+
+    audioPortParam params;
+    memset(¶ms, 0, sizeof(params));
+    params.numChannels = AUDIO_PORT_2CH;
+    params.numBlocks   = AUDIO_BLOCK_8;
+    params.attrib      = 0;
+    params.level       = 1.0f;
+
+    if (audioPortOpen(¶ms, &g_audio_port) != 0) return;
+    if (audioGetPortConfig(g_audio_port, &g_audio_cfg) != 0) return;
+    if (audioPortStart(g_audio_port) != 0) return;
+
+    g_audio_running = 1;
+    sysThreadCreate(&g_audio_tid, ps3_audio_thread, NULL, 500, 0x10000, 0, "igi2_audio");
+}
+
+void ps3_audio_shutdown(void) {
+    if (!g_audio_running) return;
+    g_audio_running = 0;
+    sysUsleep(10000);
+    audioPortStop(g_audio_port);
+    audioPortClose(g_audio_port);
+}
+
+/* ---- 3. Hybrid USB Keyboard + USB Mouse + DualShock 3 Input ---- */
+static int     g_input_inited = 0;
+static uint8_t g_prev_hid[256];
+
+/* USB HID Usage ID -> DirectInput DIK_* scancode map */
+static const uint8_t g_hid_to_dik[128] = {
+    [0x04] = 0x1E, /* A */ [0x05] = 0x30, /* B */ [0x06] = 0x2E, /* C */ [0x07] = 0x20, /* D */
+    [0x08] = 0x12, /* E */ [0x09] = 0x21, /* F */ [0x0A] = 0x22, /* G */ [0x0B] = 0x23, /* H */
+    [0x0C] = 0x17, /* I */ [0x0D] = 0x24, /* J */ [0x0E] = 0x25, /* K */ [0x0F] = 0x26, /* L */
+    [0x10] = 0x32, /* M */ [0x11] = 0x31, /* N */ [0x12] = 0x18, /* O */ [0x13] = 0x19, /* P */
+    [0x14] = 0x10, /* Q */ [0x15] = 0x13, /* R */ [0x16] = 0x1F, /* S */ [0x17] = 0x14, /* T */
+    [0x18] = 0x16, /* U */ [0x19] = 0x2F, /* V */ [0x1A] = 0x11, /* W */ [0x1B] = 0x2D, /* X */
+    [0x1C] = 0x15, /* Y */ [0x1D] = 0x2C, /* Z */
+    [0x1E] = 0x02, /* 1 */ [0x1F] = 0x03, /* 2 */ [0x20] = 0x04, /* 3 */ [0x21] = 0x05, /* 4 */
+    [0x22] = 0x06, /* 5 */ [0x23] = 0x07, /* 6 */ [0x24] = 0x08, /* 7 */ [0x25] = 0x09, /* 8 */
+    [0x26] = 0x0A, /* 9 */ [0x27] = 0x0B, /* 0 */
+    [0x28] = 0x1C, /* ENTER */ [0x29] = 0x01, /* ESC */ [0x2A] = 0x0E, /* BACKSPACE */
+    [0x2B] = 0x0F, /* TAB */   [0x2C] = 0x39, /* SPACE */
+    [0x4F] = 0xCD, /* RIGHT */ [0x50] = 0xCB, /* LEFT */
+    [0x51] = 0xD0, /* DOWN */  [0x52] = 0xC8  /* UP */
 };
 
-enum {
-    DI8_DEV_KEYBOARD = 1,
-    DI8_DEV_MOUSE    = 2,
-    DI8_DEV_GAMEPAD  = 3
-};
-
-#define DI_OK           0x00000000u
-#define DIERR_INVALID   0x80070057u
-#define DIGDD_PEEK      0x00000001u
-
-/* DirectInput DIK_* scancodes used by DS3 fallback */
-#define DIK_ESCAPE      0x01
-#define DIK_1           0x02
-#define DIK_2           0x03
-#define DIK_3           0x04
-#define DIK_4           0x05
-#define DIK_W           0x11
-#define DIK_E           0x12
-#define DIK_R           0x13
-#define DIK_A           0x1E
-#define DIK_S           0x1F
-#define DIK_D           0x20
-#define DIK_G           0x22
-#define DIK_LSHIFT      0x2A
-#define DIK_C           0x2E
-#define DIK_M           0x32
-#define DIK_SPACE       0x39
-
-/* DS3 button bitmask (matches platform_sdl.c v74) */
-#define DS3_CROSS       (1u << 0)
-#define DS3_CIRCLE      (1u << 1)
-#define DS3_SQUARE      (1u << 2)
-#define DS3_TRIANGLE    (1u << 3)
-#define DS3_L1          (1u << 4)
-#define DS3_R1          (1u << 5)
-#define DS3_L2          (1u << 6)
-#define DS3_R2          (1u << 7)
-#define DS3_SELECT      (1u << 8)
-#define DS3_START       (1u << 9)
-#define DS3_L3          (1u << 10)
-#define DS3_R3          (1u << 11)
-#define DS3_UP          (1u << 12)
-#define DS3_DOWN        (1u << 13)
-#define DS3_LEFT        (1u << 14)
-#define DS3_RIGHT       (1u << 15)
-
-/* Buffered input ring */
-#define DI8_RING_CAP    128
-
-typedef struct {
-    uint32_t dwOfs;
-    uint32_t dwData;
-    uint32_t dwTimeStamp;
-    uint32_t dwSequence;
-} DI8Event;
-
-typedef struct {
-    int      used;
-    int      kind;
-    uint32_t guest_obj;
-    int      acquired;
-    int      refcount;
-} DI8Device;
-
-static DI8Device g_devs[8];
-static uint32_t  g_vtbl_di   = 0;
-static uint32_t  g_vtbl_dev  = 0;
-static uint32_t  g_di_obj    = 0;
-static int       g_inited    = 0;
-
-/* Live input state */
-static uint8_t   g_keys_kb[256];
-static uint8_t   g_keys_ds3[256];
-static int32_t   g_mouse_dx = 0;
-static int32_t   g_mouse_dy = 0;
-static int32_t   g_mouse_dz = 0;
-static uint8_t   g_mouse_btn_hw[8];
-static uint8_t   g_mouse_btn_ds3[8];
-static uint32_t  g_seq = 1;
-
-static DI8Event  g_kb_ring[DI8_RING_CAP];
-static uint32_t  g_kb_head = 0, g_kb_tail = 0;
-static DI8Event  g_ms_ring[DI8_RING_CAP];
-static uint32_t  g_ms_head = 0, g_ms_tail = 0;
-
-static void ring_push(DI8Event *ring, uint32_t *head, uint32_t *tail, uint32_t ofs, uint32_t data) {
-    uint32_t next = (*head + 1u) % DI8_RING_CAP;
-    if (next == *tail) *tail = (*tail + 1u) % DI8_RING_CAP;
-    ring[*head].dwOfs       = ofs;
-    ring[*head].dwData      = data;
-    ring[*head].dwTimeStamp = g_seq * 16u;
-    ring[*head].dwSequence  = g_seq++;
-    *head = next;
+void ps3_input_init(void) {
+    if (g_input_inited) return;
+    memset(g_prev_hid, 0, sizeof(g_prev_hid));
+    ioPadInit(7);
+    ioKbInit(1);
+    ioMouseInit(1);
+    g_start_ns = ps3_get_qpc();
+    g_input_inited = 1;
 }
 
-/* ---- Platform Feed API (called by platform_sdl.c v74 HybridKB) ---- */
-void dinput8_set_key(uint8_t dik_code, int down) {
-    uint8_t v = down ? 0x80u : 0x00u;
-    if (g_keys_kb[dik_code] != v) {
-        g_keys_kb[dik_code] = v;
-        ring_push(g_kb_ring, &g_kb_head, &g_kb_tail, (uint32_t)dik_code, (uint32_t)v);
+void ps3_poll_input(void) {
+    if (!g_input_inited) ps3_input_init();
+
+    /* DualShock 3 */
+    padInfo pinfo;
+    if (ioPadGetInfo(&pinfo) == 0 && pinfo.status[0]) {
+        padData pd;
+        if (ioPadGetData(0, &pd) == 0 && pd.len > 0) {
+            float lx = ((float)pd.ANA_L_H - 127.5f) / 127.5f;
+            float ly = ((float)pd.ANA_L_V - 127.5f) / 127.5f;
+            float rx = ((float)pd.ANA_R_H - 127.5f) / 127.5f;
+            float ry = ((float)pd.ANA_R_V - 127.5f) / 127.5f;
+            uint32_t btns = 0;
+            if (pd.BTN_CROSS)    btns |= (1u << 0);
+            if (pd.BTN_CIRCLE)   btns |= (1u << 1);
+            if (pd.BTN_SQUARE)   btns |= (1u << 2);
+            if (pd.BTN_TRIANGLE) btns |= (1u << 3);
+            if (pd.BTN_L1)       btns |= (1u << 4);
+            if (pd.BTN_R1)       btns |= (1u << 5);
+            if (pd.BTN_L2)       btns |= (1u << 6);
+            if (pd.BTN_R2)       btns |= (1u << 7);
+            if (pd.BTN_SELECT)   btns |= (1u << 8);
+            if (pd.BTN_START)    btns |= (1u << 9);
+            if (pd.BTN_L3)       btns |= (1u << 10);
+            if (pd.BTN_R3)       btns |= (1u << 11);
+            if (pd.BTN_UP)       btns |= (1u << 12);
+            if (pd.BTN_DOWN)     btns |= (1u << 13);
+            if (pd.BTN_LEFT)     btns |= (1u << 14);
+            if (pd.BTN_RIGHT)    btns |= (1u << 15);
+            dinput8_update_ds3(lx, ly, rx, ry, btns);
+        }
     }
-}
 
-void dinput8_add_mouse_delta(int32_t dx, int32_t dy, int32_t dz) {
-    g_mouse_dx += dx;
-    g_mouse_dy += dy;
-    g_mouse_dz += dz;
-    if (dx != 0) ring_push(g_ms_ring, &g_ms_head, &g_ms_tail, 0u, (uint32_t)dx);
-    if (dy != 0) ring_push(g_ms_ring, &g_ms_head, &g_ms_tail, 4u, (uint32_t)dy);
-    if (dz != 0) ring_push(g_ms_ring, &g_ms_head, &g_ms_tail, 8u, (uint32_t)dz);
-}
-
-void dinput8_set_mouse_button(int btn_idx, int down) {
-    if (btn_idx < 0 || btn_idx >= 8) return;
-    uint8_t v = down ? 0x80u : 0x00u;
-    if (g_mouse_btn_hw[btn_idx] != v) {
-        g_mouse_btn_hw[btn_idx] = v;
-        ring_push(g_ms_ring, &g_ms_head, &g_ms_tail, (uint32_t)(12 + btn_idx), (uint32_t)v);
-    }
-}
-
-static void ds3_sync_key(uint8_t dik, int down) {
-    uint8_t v = down ? 0x80u : 0x00u;
-    if (g_keys_ds3[dik] != v) {
-        g_keys_ds3[dik] = v;
-        ring_push(g_kb_ring, &g_kb_head, &g_kb_tail, (uint32_t)dik, (uint32_t)v);
-    }
-}
-
-void dinput8_update_ds3(float lx, float ly, float rx, float ry, uint32_t buttons) {
-    const float dead = 0.22f;
-    ds3_sync_key(DIK_W,      ly < -dead);
-    ds3_sync_key(DIK_S,      ly >  dead);
-    ds3_sync_key(DIK_A,      lx < -dead);
-    ds3_sync_key(DIK_D,      lx >  dead);
-    ds3_sync_key(DIK_SPACE,  (buttons & DS3_CROSS)    != 0u);
-    ds3_sync_key(DIK_C,      (buttons & DS3_CIRCLE)   != 0u);
-    ds3_sync_key(DIK_E,      (buttons & DS3_SQUARE)   != 0u);
-    ds3_sync_key(DIK_R,      (buttons & DS3_TRIANGLE) != 0u);
-    ds3_sync_key(DIK_LSHIFT, (buttons & DS3_L3)       != 0u);
-    ds3_sync_key(DIK_G,      (buttons & DS3_R1)       != 0u);
-    ds3_sync_key(DIK_ESCAPE, (buttons & DS3_START)    != 0u);
-    ds3_sync_key(DIK_M,      (buttons & DS3_SELECT)   != 0u);
-    ds3_sync_key(DIK_1,      (buttons & DS3_UP)       != 0u);
-    ds3_sync_key(DIK_2,      (buttons & DS3_RIGHT)    != 0u);
-    ds3_sync_key(DIK_3,      (buttons & DS3_DOWN)     != 0u);
-    ds3_sync_key(DIK_4,      (buttons & DS3_LEFT)     != 0u);
-
-    /* Right stick -> smooth mouse aim */
-    if (rx > 0.15f || rx < -0.15f) g_mouse_dx += (int32_t)(rx * 14.0f);
-    if (ry > 0.15f || ry < -0.15f) g_mouse_dy += (int32_t)(ry * 14.0f);
-
-    uint8_t fire = (buttons & DS3_R2) ? 0x80u : 0x00u;
-    uint8_t aim  = (buttons & DS3_L2) ? 0x80u : 0x00u;
-    if (g_mouse_btn_ds3[0] != fire) {
-        g_mouse_btn_ds3[0] = fire;
-        ring_push(g_ms_ring, &g_ms_head, &g_ms_tail, 12u, (uint32_t)fire);
-    }
-    if (g_mouse_btn_ds3[1] != aim) {
-        g_mouse_btn_ds3[1] = aim;
-        ring_push(g_ms_ring, &g_ms_head, &g_ms_tail, 13u, (uint32_t)aim);
-    }
-}
-
-/* ---- COM Setup ---- */
-static uint32_t build_vtable(uint32_t iface, uint32_t slots) {
-    uint32_t vt = guest_virt_alloc(slots * 4u);
-    for (uint32_t s = 0; s < slots; s++) WR32(vt + s * 4u, DI8_MAKE_THUNK(iface, s));
-    return vt;
-}
-
-void dinput8_init(void) {
-    if (g_inited) return;
-    memset(g_devs, 0, sizeof(g_devs));
-    memset(g_keys_kb, 0, sizeof(g_keys_kb));
-    memset(g_keys_ds3, 0, sizeof(g_keys_ds3));
-    memset(g_mouse_btn_hw, 0, sizeof(g_mouse_btn_hw));
-    memset(g_mouse_btn_ds3, 0, sizeof(g_mouse_btn_ds3));
-    g_vtbl_di  = build_vtable(DI8_IFACE_DI,     11u);
-    g_vtbl_dev = build_vtable(DI8_IFACE_DEVICE, 32u);
-    g_inited   = 1;
-}
-
-uint32_t dinput8_DirectInput8Create(uint32_t hinst, uint32_t dwVersion, uint32_t riid,
-                                    uint32_t ppvOut, uint32_t punkOuter) {
-    (void)hinst; (void)dwVersion; (void)riid; (void)punkOuter;
-    dinput8_init();
-    if (!g_di_obj) {
-        g_di_obj = guest_virt_alloc(16u);
-        WR32(g_di_obj, g_vtbl_di);
-    }
-    if (ppvOut) WR32(ppvOut, g_di_obj);
-    return DI_OK;
-}
-
-static int32_t find_dev(uint32_t obj) {
-    for (int32_t i = 0; i < 8; i++)
-        if (g_devs[i].used && g_devs[i].guest_obj == obj) return i;
-    return -1;
-}
-
-/* ---- Dispatchers ---- */
-static uint32_t dispatch_di(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
-    uint32_t a1 = RD32(esp + 8u), a2 = RD32(esp + 12u);
-    switch (slot) {
-        case 0: *out_pop = 12u; if (a2) WR32(a2, RD32(esp + 4u)); return DI_OK;
-        case 1: *out_pop = 4u;  return 1u;
-        case 2: *out_pop = 4u;  return 0u;
-        case 3: { /* CreateDevice(rguid, lplpDev, pUnkOuter) */
-            *out_pop = 16u;
-            int kind = DI8_DEV_KEYBOARD;
-            if (a1) {
-                uint32_t g0 = RD32(a1);
-                if (g0 == 0x6F1D2B60u)      kind = DI8_DEV_MOUSE;
-                else if (g0 == 0x6F1D2B61u) kind = DI8_DEV_KEYBOARD;
-                else                        kind = DI8_DEV_GAMEPAD;
+    /* USB Keyboard */
+    KbInfo kinfo;
+    if (ioKbGetInfo(&kinfo) == 0 && kinfo.status[0]) {
+        ioKbSetCodeType(0, KB_CODETYPE_RAW);
+        KbData kd;
+        if (ioKbRead(0, &kd) == 0 && kd.nb_keycode >= 0) {
+            uint8_t cur_hid[256];
+            memset(cur_hid, 0, sizeof(cur_hid));
+            for (s32 i = 0; i < kd.nb_keycode && i < 64; i++) {
+                u16 kc = kd.keycode[i] & 0xFFu;
+                if (kc < 128u && g_hid_to_dik[kc]) cur_hid[g_hid_to_dik[kc]] = 1;
             }
-            for (int i = 0; i < 8; i++) {
-                if (!g_devs[i].used) {
-                    g_devs[i].used = 1;
-                    g_devs[i].kind = kind;
-                    g_devs[i].acquired = 1;
-                    g_devs[i].refcount = 1;
-                    g_devs[i].guest_obj = guest_virt_alloc(16u);
-                    WR32(g_devs[i].guest_obj, g_vtbl_dev);
-                    if (a2) WR32(a2, g_devs[i].guest_obj);
-                    return DI_OK;
+            uint32_t mkey_bits = 0;
+            memcpy(&mkey_bits, &kd.mkey, sizeof(mkey_bits) < sizeof(kd.mkey) ? sizeof(mkey_bits) : sizeof(kd.mkey));
+            cur_hid[0x1D] = (mkey_bits & 0x01u) ? 1 : 0; /* L_CTRL */
+            cur_hid[0x2A] = (mkey_bits & 0x02u) ? 1 : 0; /* L_SHIFT */
+            cur_hid[0x38] = (mkey_bits & 0x04u) ? 1 : 0; /* L_ALT */
+            cur_hid[0x9D] = (mkey_bits & 0x10u) ? 1 : 0; /* R_CTRL */
+            cur_hid[0x36] = (mkey_bits & 0x20u) ? 1 : 0; /* R_SHIFT */
+            cur_hid[0xB8] = (mkey_bits & 0x40u) ? 1 : 0; /* R_ALT */
+            for (int d = 1; d < 256; d++) {
+                if (cur_hid[d] != g_prev_hid[d]) {
+                    dinput8_set_key((uint8_t)d, cur_hid[d]);
+                    g_prev_hid[d] = cur_hid[d];
                 }
             }
-            return DIERR_INVALID;
         }
-        case 4:  *out_pop = 20u; return DI_OK;
-        case 5:  *out_pop = 8u;  return DI_OK;
-        case 6:  *out_pop = 12u; return DI_OK;
-        case 7:  *out_pop = 12u; return DI_OK;
-        case 8:  *out_pop = 16u; return DI_OK;
-        case 9:  *out_pop = 24u; return DI_OK;
-        case 10: *out_pop = 20u; return DI_OK;
-        default: *out_pop = 4u;  return DI_OK;
     }
-}
 
-static uint32_t dispatch_dev(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
-    uint32_t obj = RD32(esp + 4u);
-    int32_t  id  = find_dev(obj);
-    uint32_t a1  = RD32(esp + 8u), a2 = RD32(esp + 12u), a3 = RD32(esp + 16u), a4 = RD32(esp + 20u);
-
-    switch (slot) {
-        case 0: *out_pop = 12u; if (a2) WR32(a2, obj); return DI_OK;
-        case 1: *out_pop = 4u;  return (id >= 0) ? (uint32_t)(++g_devs[id].refcount) : 1u;
-        case 2: *out_pop = 4u;
-            if (id >= 0 && --g_devs[id].refcount <= 0) { g_devs[id].used = 0; return 0u; }
-            return 1u;
-        case 3: /* GetCapabilities */
-            *out_pop = 8u;
-            if (a1 && id >= 0) {
-                uint32_t sz = RD32(a1);
-                for (uint32_t i = 4u; i < sz && i < 64u; i++) WR8(a1 + i, 0);
-                WR32(a1 + 4u, 1u);
-                WR32(a1 + 8u, (g_devs[id].kind == DI8_DEV_MOUSE) ? 0x12u : 0x13u);
+    /* USB Mouse */
+    mouseInfo minfo;
+    if (ioMouseGetInfo(&minfo) == 0 && minfo.status[0]) {
+        mouseDataList ml;
+        if (ioMouseGetDataList(0, &ml) == 0 && ml.count > 0) {
+            int32_t dx = 0, dy = 0, dz = 0;
+            for (u32 i = 0; i < ml.count && i < 8u; i++) {
+                dx += (int32_t)ml.list[i].x_axis;
+                dy += (int32_t)ml.list[i].y_axis;
+                dz += (int32_t)ml.list[i].wheel;
+                u8 b = ml.list[i].buttons;
+                dinput8_set_mouse_button(0, (b & 1u) != 0u);
+                dinput8_set_mouse_button(1, (b & 2u) != 0u);
+                dinput8_set_mouse_button(2, (b & 4u) != 0u);
             }
-            return DI_OK;
-        case 4:  *out_pop = 16u; return DI_OK;
-        case 5:  *out_pop = 12u; return DI_OK;
-        case 6:  *out_pop = 12u; return DI_OK;
-        case 7:  *out_pop = 4u;  if (id >= 0) g_devs[id].acquired = 1; return DI_OK;
-        case 8:  *out_pop = 4u;  if (id >= 0) g_devs[id].acquired = 0; return DI_OK;
-        case 9: { /* GetDeviceState(cbData, lpvData) */
-            *out_pop = 12u;
-            if (id < 0 || !a2) return DIERR_INVALID;
-            if (g_devs[id].kind == DI8_DEV_KEYBOARD) {
-                uint32_t n = (a1 < 256u) ? a1 : 256u;
-                for (uint32_t i = 0; i < n; i++) WR8(a2 + i, g_keys_kb[i] | g_keys_ds3[i]);
-            } else if (g_devs[id].kind == DI8_DEV_MOUSE) {
-                if (a1 >= 16u) {
-                    WR32(a2 + 0u, (uint32_t)g_mouse_dx);
-                    WR32(a2 + 4u, (uint32_t)g_mouse_dy);
-                    WR32(a2 + 8u, (uint32_t)g_mouse_dz);
-                    g_mouse_dx = g_mouse_dy = g_mouse_dz = 0;
-                    uint32_t nb = (a1 >= 20u) ? 8u : 4u;
-                    for (uint32_t i = 0; i < nb; i++)
-                        WR8(a2 + 12u + i, g_mouse_btn_hw[i] | g_mouse_btn_ds3[i]);
-                }
-            } else {
-                for (uint32_t i = 0; i < a1; i++) WR8(a2 + i, 0);
-            }
-            return DI_OK;
+            if (dx || dy || dz) dinput8_add_mouse_delta(dx, dy, dz);
         }
-        case 10: { /* GetDeviceData(cbObjData, rgdod, pdwInOut, dwFlags) */
-            *out_pop = 20u;
-            if (id < 0 || !a3) return DIERR_INVALID;
-            uint32_t max_out = RD32(a3);
-            uint32_t count = 0;
-            DI8Event *ring = (g_devs[id].kind == DI8_DEV_MOUSE) ? g_ms_ring : g_kb_ring;
-            uint32_t *head = (g_devs[id].kind == DI8_DEV_MOUSE) ? &g_ms_head : &g_kb_head;
-            uint32_t *tail = (g_devs[id].kind == DI8_DEV_MOUSE) ? &g_ms_tail : &g_kb_tail;
-            uint32_t cur = *tail;
-            while (cur != *head && count < max_out) {
-                if (a2) {
-                    uint32_t dst = a2 + count * a1;
-                    WR32(dst +  0u, ring[cur].dwOfs);
-                    WR32(dst +  4u, ring[cur].dwData);
-                    WR32(dst +  8u, ring[cur].dwTimeStamp);
-                    WR32(dst + 12u, ring[cur].dwSequence);
-                    if (a1 >= 20u) WR32(dst + 16u, 0u);
-                }
-                cur = (cur + 1u) % DI8_RING_CAP;
-                count++;
-            }
-            if (!(a4 & DIGDD_PEEK)) *tail = cur;
-            WR32(a3, count);
-            return DI_OK;
-        }
-        case 11: *out_pop = 8u;  return DI_OK;
-        case 12: *out_pop = 8u;  return DI_OK;
-        case 13: *out_pop = 12u; return DI_OK;
-        case 25: *out_pop = 4u;  return DI_OK;
-        default:
-            *out_pop = (slot == 14 || slot == 17 || slot == 29 || slot == 30) ? 16u
-                     : (slot == 15 || slot == 16 || slot == 24 || slot == 31) ? 8u
-                     : (slot == 19 || slot == 20 || slot == 23) ? 12u : 20u;
-            return DI_OK;
     }
-}
-
-/* ---- Master DInput8 COM Thunk Dispatcher (called from recomp_rt.c) ---- */
-int dinput8_com_dispatch(uint32_t thunk_va, uint32_t *io_esp, uint32_t *out_eax) {
-    if (thunk_va < DI8_THUNK_BASE || thunk_va > DI8_THUNK_END) return 0;
-    uint32_t iface = (thunk_va >> 12) & 0xFu;
-    uint32_t slot  = (thunk_va >> 2)  & 0xFFu;
-    uint32_t pop   = 4u;
-    uint32_t ret   = DI_OK;
-
-    switch (iface) {
-        case DI8_IFACE_DI:     ret = dispatch_di(slot, (*io_esp), &pop);  break;
-        case DI8_IFACE_DEVICE: ret = dispatch_dev(slot, (*io_esp), &pop); break;
-        default: return 0;
-    }
-    if (out_eax) *out_eax = ret;
-    (*io_esp) += 4u + pop;
-    return 1;
 }
