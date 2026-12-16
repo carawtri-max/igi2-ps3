@@ -16,9 +16,6 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: nyirsh/vitals-ps3-sdk:latest
-    defaults:
-      run:
-        shell: bash -l {0}
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -32,15 +29,53 @@ jobs:
           restore-keys: |
             igi2-recomp-
 
-      - name: Check Toolchain & Ensure CMake
+      - name: Auto-Detect PS3DEV & PSL1GHT Toolchain
         run: |
-          env | grep -E "PS3DEV|PSL1GHT|PATH" || true
-          which cmake || (apt-get update -qq && apt-get install -y -qq cmake)
-          which powerpc64-ps3-elf-gcc || which ppu-gcc
+          source /etc/profile 2>/dev/null || true
+          for f in /etc/profile.d/*.sh; do [ -f "$f" ] && source "$f"; done
+
+          CC_BIN=$(command -v powerpc64-ps3-elf-gcc || command -v ppu-gcc || \
+            find /opt /usr/local /root -maxdepth 5 \( -name "powerpc64-ps3-elf-gcc" -o -name "ppu-gcc" \) 2>/dev/null | head -n1)
+          if [ -z "$CC_BIN" ]; then
+            echo "ERROR: PPU GCC not found! Listing /opt and /usr/local:"
+            ls -la /opt /opt/ppc64/bin /usr/local 2>/dev/null || true
+            exit 1
+          fi
+
+          BIN_DIR=$(dirname "$CC_BIN")
+          if [ -z "$PS3DEV" ]; then
+            if [ -d "/usr/local/ps3dev" ]; then PS3DEV="/usr/local/ps3dev"
+            elif [ -d "/opt/ps3dev" ]; then PS3DEV="/opt/ps3dev"
+            else PS3DEV=$(dirname "$(dirname "$BIN_DIR")")
+            fi
+          fi
+          if [ -z "$PSL1GHT" ]; then
+            if [ -d "${PS3DEV}/psl1ght" ]; then PSL1GHT="${PS3DEV}/psl1ght"
+            else PSL1GHT="$PS3DEV"
+            fi
+          fi
+
+          SIZE_BIN=$(command -v powerpc64-ps3-elf-size || command -v ppu-size || \
+            find "$PS3DEV" "$BIN_DIR" /opt /usr/local -maxdepth 4 \( -name "powerpc64-ps3-elf-size" -o -name "ppu-size" \) 2>/dev/null | head -n1)
+          SELF_BIN=$(command -v make_self_npdrm || command -v make_self || \
+            find "$PS3DEV" /opt /usr/local -maxdepth 4 \( -name "make_self_npdrm" -o -name "make_self" -o -name "fself.py" \) 2>/dev/null | head -n1)
+
+          echo "PS3DEV=$PS3DEV"
+          echo "PSL1GHT=$PSL1GHT"
+          echo "CC_BIN=$CC_BIN"
+          echo "SIZE_BIN=$SIZE_BIN"
+          echo "SELF_BIN=$SELF_BIN"
+
+          echo "PS3DEV=$PS3DEV" >> "$GITHUB_ENV"
+          echo "PSL1GHT=$PSL1GHT" >> "$GITHUB_ENV"
+          echo "CC_BIN=$CC_BIN" >> "$GITHUB_ENV"
+          echo "SIZE_BIN=$SIZE_BIN" >> "$GITHUB_ENV"
+          echo "SELF_BIN=$SELF_BIN" >> "$GITHUB_ENV"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          echo "${PS3DEV}/bin" >> "$GITHUB_PATH"
 
       - name: Configure CMake (PSL1GHT PPU)
         run: |
-          CC_BIN=$(which powerpc64-ps3-elf-gcc || which ppu-gcc)
           EXTRA_ARG=""
           if [ -f "recomp_cache/libigi2_recomp.a" ]; then
             echo "CACHE HIT: Linking cached libigi2_recomp.a!"
@@ -60,13 +95,17 @@ jobs:
             cp -f build-ps3/libigi2_recomp.a recomp_cache/libigi2_recomp.a
             ls -lh recomp_cache/libigi2_recomp.a
           fi
-          SIZE_BIN=$(which powerpc64-ps3-elf-size || which ppu-size)
-          "$SIZE_BIN" build-ps3/igi2.elf
+          [ -n "$SIZE_BIN" ] && "$SIZE_BIN" build-ps3/igi2.elf || ls -lh build-ps3/igi2.elf
 
       - name: Make EBOOT.BIN (FSELF for HEN)
         run: |
-          SELF_BIN=$(which make_self_npdrm || echo "${PS3DEV}/bin/make_self_npdrm")
-          "$SELF_BIN" build-ps3/igi2.elf build-ps3/EBOOT.BIN UP0001-IGI200000_00-0000000000000000
+          if [ -n "$SELF_BIN" ]; then
+            "$SELF_BIN" build-ps3/igi2.elf build-ps3/EBOOT.BIN UP0001-IGI200000_00-0000000000000000 || \
+            "$SELF_BIN" build-ps3/igi2.elf build-ps3/EBOOT.BIN
+          else
+            echo "WARN: make_self_npdrm not found; uploading igi2.elf"
+            cp build-ps3/igi2.elf build-ps3/EBOOT.BIN
+          fi
 
       - name: Upload EBOOT.BIN & Linker Map
         uses: actions/upload-artifact@v4
@@ -74,4 +113,5 @@ jobs:
           name: igi2-ps3-eboot
           path: |
             build-ps3/EBOOT.BIN
+            build-ps3/igi2.elf
             build-ps3/igi2_ps3.map
