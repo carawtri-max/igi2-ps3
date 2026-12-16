@@ -1,105 +1,45 @@
-name: Phase 0 - IGI2 PE Audit
+name: Build IGI2 PS3 (PSL1GHT)
 
 on:
   workflow_dispatch:
   push:
+    paths:
+      - 'CMakeLists.txt'
+      - 'runtime/**'
+      - 'shim/**'
+      - 'platform/**'
+      - 'recomp_out/**'
+      - '.github/workflows/build-ps3.yml'
 
 jobs:
-  audit:
+  build-ps3:
     runs-on: ubuntu-latest
+    container:
+      image: ps3dev/ps3dev:latest
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install pefile
-        run: pip install pefile
-
-      - name: Run IGI2 PE Audit
+      - name: Configure CMake (PSL1GHT PPU)
         run: |
-          python3 - << 'EOF'
-          import os, sys, math, pefile
+          cmake -S . -B build-ps3 \
+            -DCMAKE_C_COMPILER=${PS3DEV}/ppu/bin/powerpc64-ps3-elf-gcc \
+            -DCMAKE_SYSTEM_NAME=Generic \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
 
-          found = []
-          for root, _, files in os.walk("."):
-              if ".git" in root:
-                  continue
-              for f in files:
-                  if f.lower().endswith(".exe"):
-                      p = os.path.join(root, f)
-                      sz = os.path.getsize(p)
-                      with open(p, "rb") as fp:
-                          hdr = fp.read(16)
-                      found.append((sz, p, hdr))
-          found.sort(reverse=True)
+      - name: Build igi2.elf & Check XDR Size
+        run: |
+          cmake --build build-ps3 -j$(nproc)
+          ${PS3DEV}/ppu/bin/powerpc64-ps3-elf-size build-ps3/igi2.elf
 
-          print("=== EXE FILES FOUND IN REPO ===")
-          for sz, p, hdr in found:
-              print(f"  {p} | {sz:,} bytes ({sz/(1024*1024):.2f} MB) | header={hdr[:4].hex()} ({hdr[:2]!r})")
+      - name: Make EBOOT.BIN (FSELF for HEN)
+        run: |
+          ${PS3DEV}/bin/make_self_npdrm build-ps3/igi2.elf build-ps3/EBOOT.BIN UP0001-IGI200000_00-0000000000000000
 
-          valid = [(sz, p, hdr) for sz, p, hdr in found if sz > 100_000 and hdr[:2] == b"MZ"]
-          if not valid:
-              print("\nERROR: Koi valid Windows PE (.exe > 100KB with 'MZ' header) repo me nahi mila!")
-              sys.exit(1)
-
-          sz, exe_path, _ = valid[0]
-          pe = pefile.PE(exe_path)
-          opt = pe.OPTIONAL_HEADER
-
-          def entropy(data):
-              if not data:
-                  return 0.0
-              counts = [0] * 256
-              for b in data:
-                  counts[b] += 1
-              n = len(data)
-              return -sum((c / n) * math.log2(c / n) for c in counts if c)
-
-          lines = [
-              "=" * 64,
-              f"IGI 2 PE AUDIT: {exe_path} ({sz:,} bytes / {sz/(1024*1024):.2f} MB)",
-              "=" * 64,
-              f"Machine        : 0x{pe.FILE_HEADER.Machine:04X}",
-              f"ImageBase      : 0x{opt.ImageBase:08X}",
-              f"SizeOfImage    : 0x{opt.SizeOfImage:08X} ({opt.SizeOfImage/(1024*1024):.2f} MB)",
-              f"EntryPoint VA  : 0x{opt.ImageBase + opt.AddressOfEntryPoint:08X}",
-              f"Timestamp      : 0x{pe.FILE_HEADER.TimeDateStamp:08X}",
-              "\n--- SECTIONS ---",
-          ]
-          packed = False
-          for s in pe.sections:
-              name = s.Name.decode(errors="replace").rstrip("\x00")
-              ent = entropy(s.get_data())
-              if ent > 7.2 or any(k in name.lower() for k in ("stxt", "upx", "secu", "vmp")):
-                  packed = True
-              lines.append(f"  {name:<10} VA=0x{s.VirtualAddress:08X} VSize=0x{s.Misc_VirtualSize:08X} Raw=0x{s.SizeOfRawData:08X} Ent={ent:.2f}")
-          lines.append("PACKER CHECK   : " + ("WARNING (Packed/DRM!)" if packed else "CLEAN / UNPACKED"))
-
-          lines.append("\n--- DLL IMPORTS SUMMARY ---")
-          details = []
-          if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
-              for e in pe.DIRECTORY_ENTRY_IMPORT:
-                  dll = e.dll.decode(errors="replace")
-                  funcs = [i.name.decode(errors="replace") if i.name else f"Ord_{i.ordinal}" for i in e.imports]
-                  lines.append(f"  {dll:<24}: {len(funcs)}")
-                  details.append((dll, funcs))
-
-          lines.append("\n--- FULL IMPORTS ---")
-          for dll, funcs in details:
-              lines.append(f"[{dll}] ({len(funcs)}): " + ", ".join(sorted(funcs)))
-
-          report = "\n".join(lines)
-          print("\n" + report)
-          with open("pe_audit_report.txt", "w", encoding="utf-8") as f:
-              f.write(report + "\n")
-          EOF
-
-      - name: Upload Audit Report
+      - name: Upload EBOOT.BIN & Linker Map
         uses: actions/upload-artifact@v4
         with:
-          name: igi2-pe-audit-report
-          path: pe_audit_report.txt
+          name: igi2-ps3-eboot
+          path: |
+            build-ps3/EBOOT.BIN
+            build-ps3/igi2_ps3.map
