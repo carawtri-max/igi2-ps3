@@ -1405,7 +1405,7 @@ static uint32_t dispatch_surf(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
 }
 
 /* ---- Master D3D8 COM Thunk Dispatcher (called from recomp_rt.c) ---- */
-int d3d8_com_dispatch(Ctx *c, uint32_t thunk_va) {
+int d3d8_com_dispatch(uint32_t thunk_va, uint32_t *io_esp, uint32_t *out_eax) {
     if (thunk_va < D3D8_THUNK_BASE || thunk_va > D3D8_THUNK_END) return 0;
     uint32_t iface = (thunk_va >> 12) & 0xFu;
     uint32_t slot  = (thunk_va >> 2)  & 0xFFu;
@@ -1413,15 +1413,15 @@ int d3d8_com_dispatch(Ctx *c, uint32_t thunk_va) {
     uint32_t ret   = D3D_OK;
 
     switch (iface) {
-        case D3D8_IFACE_D3D:    ret = dispatch_d3d(slot, c->esp, &pop);    break;
-        case D3D8_IFACE_DEVICE: ret = dispatch_device(slot, c->esp, &pop); break;
-        case D3D8_IFACE_VB:     ret = dispatch_vb(slot, c->esp, &pop);     break;
-        case D3D8_IFACE_IB:     ret = dispatch_ib(slot, c->esp, &pop);     break;
-        case D3D8_IFACE_TEX:    ret = dispatch_tex(slot, c->esp, &pop);    break;
-        case D3D8_IFACE_SURF:   ret = dispatch_surf(slot, c->esp, &pop);   break;
+        case D3D8_IFACE_D3D:    ret = dispatch_d3d(slot, (*io_esp), &pop);    break;
+        case D3D8_IFACE_DEVICE: ret = dispatch_device(slot, (*io_esp), &pop); break;
+        case D3D8_IFACE_VB:     ret = dispatch_vb(slot, (*io_esp), &pop);     break;
+        case D3D8_IFACE_IB:     ret = dispatch_ib(slot, (*io_esp), &pop);     break;
+        case D3D8_IFACE_TEX:    ret = dispatch_tex(slot, (*io_esp), &pop);    break;
+        case D3D8_IFACE_SURF:   ret = dispatch_surf(slot, (*io_esp), &pop);   break;
         default: return 0;
     }
-    c->eax = ret;
-    c->esp += 4u + pop; /* stdcall: pop return address + args */
+    if (out_eax) *out_eax = ret;
+    (*io_esp) += 4u + pop; /* stdcall: pop return address + args */
     return 1;
 }
