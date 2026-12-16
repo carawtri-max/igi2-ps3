@@ -18,28 +18,48 @@ jobs:
       image: nyirsh/vitals-ps3-sdk:latest
     defaults:
       run:
-        shell: bash -lc {0}
+        shell: bash -l {0}
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
 
+      - name: Restore Cached libigi2_recomp.a
+        id: cache-recomp
+        uses: actions/cache@v4
+        with:
+          path: recomp_cache
+          key: igi2-recomp-${{ hashFiles('igi2.exe', 'tools/recomp/**', 'runtime/include/recomp.h', 'recomp_out/**') }}
+          restore-keys: |
+            igi2-recomp-
+
       - name: Check Toolchain & Ensure CMake
         run: |
-          env | grep -E "PS3DEV|PSL1GHT|PATH"
+          env | grep -E "PS3DEV|PSL1GHT|PATH" || true
           which cmake || (apt-get update -qq && apt-get install -y -qq cmake)
           which powerpc64-ps3-elf-gcc || which ppu-gcc
 
       - name: Configure CMake (PSL1GHT PPU)
         run: |
           CC_BIN=$(which powerpc64-ps3-elf-gcc || which ppu-gcc)
+          EXTRA_ARG=""
+          if [ -f "recomp_cache/libigi2_recomp.a" ]; then
+            echo "CACHE HIT: Linking cached libigi2_recomp.a!"
+            EXTRA_ARG="-DPREBUILT_RECOMP_LIB=${PWD}/recomp_cache/libigi2_recomp.a"
+          fi
           cmake -S . -B build-ps3 \
             -DCMAKE_C_COMPILER="$CC_BIN" \
             -DCMAKE_SYSTEM_NAME=Generic \
-            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            $EXTRA_ARG
 
-      - name: Build igi2.elf & Check XDR Size
+      - name: Build igi2.elf & Save libigi2_recomp.a Cache
         run: |
           cmake --build build-ps3 -j$(nproc)
+          if [ -f "build-ps3/libigi2_recomp.a" ]; then
+            mkdir -p recomp_cache
+            cp -f build-ps3/libigi2_recomp.a recomp_cache/libigi2_recomp.a
+            ls -lh recomp_cache/libigi2_recomp.a
+          fi
           SIZE_BIN=$(which powerpc64-ps3-elf-size || which ppu-size)
           "$SIZE_BIN" build-ps3/igi2.elf
 
