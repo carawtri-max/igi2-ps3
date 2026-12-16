@@ -1,0 +1,208 @@
+/*
+ * platform/ps3/ps3_input_audio.c
+ * PS3 Hardware Clock (Anti-Slow-Mo) + High-Priority 48kHz Audio Thread + USB KBM & DS3 Input
+ */
+
+#include <stdint.h>
+#include <string.h>
+#include <audio/audio.h>
+#include <io/pad.h>
+#include <io/kb.h>
+#include <io/mouse.h>
+#include <sys/thread.h>
+#include <sys/systime.h>
+
+/* ---- External Shim Hooks ---- */
+extern void mss32_mix_block(int16_t *out_stereo, int num_frames);
+extern void dinput8_set_key(uint8_t dik_code, int down);
+extern void dinput8_add_mouse_delta(int32_t dx, int32_t dy, int32_t dz);
+extern void dinput8_set_mouse_button(int btn_idx, int down);
+extern void dinput8_update_ds3(float lx, float ly, float rx, float ry, uint32_t buttons);
+
+/* ---- 1. Exact Real-Time Hardware Clock (Prevents Jones Slow-Mo!) ---- */
+static uint64_t g_start_ns = 0;
+
+uint64_t ps3_get_qpf(void) {
+    return 1000000000ULL; /* Exact 1 GHz nanosecond wall clock */
+}
+
+uint64_t ps3_get_qpc(void) {
+    u64 sec = 0, nsec = 0;
+    sysGetCurrentTime(&sec, &nsec);
+    return (uint64_t)sec * 1000000000ULL + (uint64_t)nsec;
+}
+
+uint32_t ps3_get_ticks_ms(void) {
+    uint64_t now = ps3_get_qpc();
+    if (g_start_ns == 0) g_start_ns = now;
+    return (uint32_t)((now - g_start_ns) / 1000000ULL);
+}
+
+/* ---- 2. High-Priority 48 kHz Stereo Audio Thread (mss32 -> PS3 cellAudio) ---- */
+static volatile int     g_audio_running = 0;
+static u32              g_audio_port    = 0;
+static audioPortConfig  g_audio_cfg;
+static sys_ppu_thread_t g_audio_tid     = 0;
+
+static void ps3_audio_thread(void *arg) {
+    (void)arg;
+    int16_t pcm16[AUDIO_BLOCK_SAMPLES * 2];
+    u32 last_block = 0xFFFFFFFFu;
+    float *ring = (float *)(uintptr_t)g_audio_cfg.audioDataStart;
+    volatile u32 *read_idx_ptr = (volatile u32 *)(uintptr_t)g_audio_cfg.readIndex;
+    const u32 num_blocks = (u32)(g_audio_cfg.numBlocks ? g_audio_cfg.numBlocks : AUDIO_BLOCK_8);
+
+    while (g_audio_running) {
+        u32 cur_read = *read_idx_ptr;
+        u32 write_blk = (cur_read + 1u) % num_blocks;
+        if (write_blk != last_block) {
+            last_block = write_blk;
+            mss32_mix_block(pcm16, AUDIO_BLOCK_SAMPLES);
+            float *dst = ring + (size_t)write_blk * AUDIO_BLOCK_SAMPLES * 2u;
+            for (int i = 0; i < AUDIO_BLOCK_SAMPLES * 2; i++) {
+                dst[i] = (float)pcm16[i] * (1.0f / 32768.0f);
+            }
+        } else {
+            sysUsleep(1000); /* 1 ms sleep, zero CPU waste */
+        }
+    }
+}
+
+void ps3_audio_init(void) {
+    if (g_audio_running) return;
+    if (audioInit() != 0) return;
+
+    audioPortParam params;
+    memset(¶ms, 0, sizeof(params));
+    params.numChannels = AUDIO_PORT_2CH;
+    params.numBlocks   = AUDIO_BLOCK_8;
+    params.attrib      = 0;
+    params.level       = 1.0f;
+
+    if (audioPortOpen(¶ms, &g_audio_port) != 0) return;
+    if (audioGetPortConfig(g_audio_port, &g_audio_cfg) != 0) return;
+    if (audioPortStart(g_audio_port) != 0) return;
+
+    g_audio_running = 1;
+    sysThreadCreate(&g_audio_tid, ps3_audio_thread, NULL, 500, 0x10000, 0, "igi2_audio");
+}
+
+void ps3_audio_shutdown(void) {
+    if (!g_audio_running) return;
+    g_audio_running = 0;
+    sysUsleep(10000);
+    audioPortStop(g_audio_port);
+    audioPortClose(g_audio_port);
+}
+
+/* ---- 3. Hybrid USB Keyboard + USB Mouse + DualShock 3 Input ---- */
+static int     g_input_inited = 0;
+static uint8_t g_prev_hid[256];
+
+/* USB HID Usage ID -> DirectInput DIK_* scancode map */
+static const uint8_t g_hid_to_dik[128] = {
+    [0x04] = 0x1E, /* A */ [0x05] = 0x30, /* B */ [0x06] = 0x2E, /* C */ [0x07] = 0x20, /* D */
+    [0x08] = 0x12, /* E */ [0x09] = 0x21, /* F */ [0x0A] = 0x22, /* G */ [0x0B] = 0x23, /* H */
+    [0x0C] = 0x17, /* I */ [0x0D] = 0x24, /* J */ [0x0E] = 0x25, /* K */ [0x0F] = 0x26, /* L */
+    [0x10] = 0x32, /* M */ [0x11] = 0x31, /* N */ [0x12] = 0x18, /* O */ [0x13] = 0x19, /* P */
+    [0x14] = 0x10, /* Q */ [0x15] = 0x13, /* R */ [0x16] = 0x1F, /* S */ [0x17] = 0x14, /* T */
+    [0x18] = 0x16, /* U */ [0x19] = 0x2F, /* V */ [0x1A] = 0x11, /* W */ [0x1B] = 0x2D, /* X */
+    [0x1C] = 0x15, /* Y */ [0x1D] = 0x2C, /* Z */
+    [0x1E] = 0x02, /* 1 */ [0x1F] = 0x03, /* 2 */ [0x20] = 0x04, /* 3 */ [0x21] = 0x05, /* 4 */
+    [0x22] = 0x06, /* 5 */ [0x23] = 0x07, /* 6 */ [0x24] = 0x08, /* 7 */ [0x25] = 0x09, /* 8 */
+    [0x26] = 0x0A, /* 9 */ [0x27] = 0x0B, /* 0 */
+    [0x28] = 0x1C, /* ENTER */ [0x29] = 0x01, /* ESC */ [0x2A] = 0x0E, /* BACKSPACE */
+    [0x2B] = 0x0F, /* TAB */   [0x2C] = 0x39, /* SPACE */
+    [0x4F] = 0xCD, /* RIGHT */ [0x50] = 0xCB, /* LEFT */
+    [0x51] = 0xD0, /* DOWN */  [0x52] = 0xC8  /* UP */
+};
+
+void ps3_input_init(void) {
+    if (g_input_inited) return;
+    memset(g_prev_hid, 0, sizeof(g_prev_hid));
+    ioPadInit(7);
+    ioKbInit(1);
+    ioMouseInit(1);
+    g_start_ns = ps3_get_qpc();
+    g_input_inited = 1;
+}
+
+void ps3_poll_input(void) {
+    if (!g_input_inited) ps3_input_init();
+
+    /* DualShock 3 */
+    padInfo pinfo;
+    if (ioPadGetInfo(&pinfo) == 0 && pinfo.status[0]) {
+        padData pd;
+        if (ioPadGetData(0, &pd) == 0 && pd.len > 0) {
+            float lx = ((float)pd.ANA_L_H - 127.5f) / 127.5f;
+            float ly = ((float)pd.ANA_L_V - 127.5f) / 127.5f;
+            float rx = ((float)pd.ANA_R_H - 127.5f) / 127.5f;
+            float ry = ((float)pd.ANA_R_V - 127.5f) / 127.5f;
+            uint32_t btns = 0;
+            if (pd.BTN_CROSS)    btns |= (1u << 0);
+            if (pd.BTN_CIRCLE)   btns |= (1u << 1);
+            if (pd.BTN_SQUARE)   btns |= (1u << 2);
+            if (pd.BTN_TRIANGLE) btns |= (1u << 3);
+            if (pd.BTN_L1)       btns |= (1u << 4);
+            if (pd.BTN_R1)       btns |= (1u << 5);
+            if (pd.BTN_L2)       btns |= (1u << 6);
+            if (pd.BTN_R2)       btns |= (1u << 7);
+            if (pd.BTN_SELECT)   btns |= (1u << 8);
+            if (pd.BTN_START)    btns |= (1u << 9);
+            if (pd.BTN_L3)       btns |= (1u << 10);
+            if (pd.BTN_R3)       btns |= (1u << 11);
+            if (pd.BTN_UP)       btns |= (1u << 12);
+            if (pd.BTN_DOWN)     btns |= (1u << 13);
+            if (pd.BTN_LEFT)     btns |= (1u << 14);
+            if (pd.BTN_RIGHT)    btns |= (1u << 15);
+            dinput8_update_ds3(lx, ly, rx, ry, btns);
+        }
+    }
+
+    /* USB Keyboard */
+    kbInfo kinfo;
+    if (ioKbGetInfo(&kinfo) == 0 && kinfo.status[0]) {
+        ioKbSetCodeType(0, KB_CODETYPE_RAW);
+        kbData kd;
+        if (ioKbRead(0, &kd) == 0 && kd.nb_keycode >= 0) {
+            uint8_t cur_hid[256];
+            memset(cur_hid, 0, sizeof(cur_hid));
+            for (s32 i = 0; i < kd.nb_keycode && i < 64; i++) {
+                u16 kc = kd.keycode[i] & 0xFFu;
+                if (kc < 128u && g_hid_to_dik[kc]) cur_hid[g_hid_to_dik[kc]] = 1;
+            }
+            cur_hid[0x1D] = (kd.mkey & KB_MKEY_L_CTRL)  ? 1 : 0;
+            cur_hid[0x2A] = (kd.mkey & KB_MKEY_L_SHIFT) ? 1 : 0;
+            cur_hid[0x38] = (kd.mkey & KB_MKEY_L_ALT)   ? 1 : 0;
+            cur_hid[0x9D] = (kd.mkey & KB_MKEY_R_CTRL)  ? 1 : 0;
+            cur_hid[0x36] = (kd.mkey & KB_MKEY_R_SHIFT) ? 1 : 0;
+            cur_hid[0xB8] = (kd.mkey & KB_MKEY_R_ALT)   ? 1 : 0;
+            for (int d = 1; d < 256; d++) {
+                if (cur_hid[d] != g_prev_hid[d]) {
+                    dinput8_set_key((uint8_t)d, cur_hid[d]);
+                    g_prev_hid[d] = cur_hid[d];
+                }
+            }
+        }
+    }
+
+    /* USB Mouse */
+    mouseInfo minfo;
+    if (ioMouseGetInfo(&minfo) == 0 && minfo.status[0]) {
+        mouseDataList ml;
+        if (ioMouseGetDataList(0, &ml) == 0 && ml.count > 0) {
+            int32_t dx = 0, dy = 0, dz = 0;
+            for (u32 i = 0; i < ml.count && i < 8u; i++) {
+                dx += (int32_t)ml.list[i].x_axis;
+                dy += (int32_t)ml.list[i].y_axis;
+                dz += (int32_t)ml.list[i].wheel;
+                u8 b = ml.list[i].buttons;
+                dinput8_set_mouse_button(0, (b & 1u) != 0u);
+                dinput8_set_mouse_button(1, (b & 2u) != 0u);
+                dinput8_set_mouse_button(2, (b & 4u) != 0u);
+            }
+            if (dx || dy || dz) dinput8_add_mouse_delta(dx, dy, dz);
+        }
+    }
+}
