@@ -240,32 +240,26 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
     memcpy(rt->vram_ptr, pixels, byte_size);
     rsxAddressToOffset(rt->vram_ptr, &rt->vram_offset);
 
-    u8 gcm_fmt = GCM_TEXTURE_A8R8G8B8 | GCM_TEXTURE_LINEAR | GCM_TEXTURE_NR;
+    /* RSX hardware texture format bits: A8R8G8B8=0x85, DXT1=0x86, DXT3=0x87, DXT5=0x88, LIN=0x20 */
+    u8 gcm_fmt = (u8)(0x85u | 0x20u);
     u32 pitch  = w * 4u;
     if (d3dfmt == D3DFMT_DXT1) {
-        gcm_fmt = GCM_TEXTURE_DXT1 | GCM_TEXTURE_LINEAR | GCM_TEXTURE_NR;
+        gcm_fmt = (u8)(0x86u | 0x20u);
         pitch = ((w + 3u) >> 2) * 8u;
     } else if (d3dfmt == D3DFMT_DXT3) {
-        gcm_fmt = GCM_TEXTURE_DXT3 | GCM_TEXTURE_LINEAR | GCM_TEXTURE_NR;
+        gcm_fmt = (u8)(0x87u | 0x20u);
         pitch = ((w + 3u) >> 2) * 16u;
     } else if (d3dfmt == D3DFMT_DXT5) {
-        gcm_fmt = GCM_TEXTURE_DXT5 | GCM_TEXTURE_LINEAR | GCM_TEXTURE_NR;
+        gcm_fmt = (u8)(0x88u | 0x20u);
         pitch = ((w + 3u) >> 2) * 16u;
     }
 
     memset(&rt->gcm_tex, 0, sizeof(rt->gcm_tex));
     rt->gcm_tex.format    = gcm_fmt;
     rt->gcm_tex.mipmap    = 1u;
-    rt->gcm_tex.dimension = GCM_TEXTURE_DIMS_2D;
+    rt->gcm_tex.dimension = 2u; /* 2D */
     rt->gcm_tex.cubemap   = GCM_FALSE;
-    rt->gcm_tex.remap     = ((GCM_TEXTURE_REMAP_TYPE_REMAP << 0)  |
-                             (GCM_TEXTURE_REMAP_TYPE_REMAP << 2)  |
-                             (GCM_TEXTURE_REMAP_TYPE_REMAP << 4)  |
-                             (GCM_TEXTURE_REMAP_TYPE_REMAP << 6)  |
-                             (GCM_TEXTURE_REMAP_COLOR_A    << 8)  |
-                             (GCM_TEXTURE_REMAP_COLOR_R    << 10) |
-                             (GCM_TEXTURE_REMAP_COLOR_G    << 12) |
-                             (GCM_TEXTURE_REMAP_COLOR_B    << 14));
+    rt->gcm_tex.remap     = 0x0000AAE4u; /* Identity A,R,G,B remap (no purple/green!) */
     rt->gcm_tex.width     = (u16)w;
     rt->gcm_tex.height    = (u16)h;
     rt->gcm_tex.depth     = 1u;
@@ -324,7 +318,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         rsxSetCullFaceEnable(g_ctx, GCM_FALSE);
     } else {
         rsxSetCullFaceEnable(g_ctx, GCM_TRUE);
-        rsxSetCullFace(g_ctx, (cull == 2u) ? GCM_FRONT : GCM_BACK);
+        rsxSetCullFace(g_ctx, (cull == 2u) ? 0x0404u : 0x0405u);
     }
 
     /* NegWClip guard: reject behind-camera RHW vertices so cutscenes never stretch */
