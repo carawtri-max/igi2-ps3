@@ -25,7 +25,7 @@
 #endif
 
 /* ---- Sparse Guest RAM API (runtime/src/guest_mem.c) ---- */
-void     guest_mem_init(void);
+int      guest_mem_init(void);
 void     guest_mem_log_stats(const char *tag);
 uint32_t guest_virt_alloc(uint32_t size);
 void     guest_virt_free(uint32_t addr);
