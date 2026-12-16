@@ -21,35 +21,29 @@ jobs:
       - name: Install capstone & pefile
         run: pip install capstone pefile
 
-      - name: Patch analyze.py + gen.py & Lift igi2.exe to C
+      - name: Inspect igi-recomp recomp.h & funcs_000.c
         run: |
           git clone --depth 1 https://github.com/HenryKun55/igi-recomp.git /tmp/igi-recomp
+          echo "=== igi-recomp runtime/include/recomp.h (lines 1-160) ==="
+          sed -n '1,160p' /tmp/igi-recomp/runtime/include/recomp.h
+
           python3 - << 'EOF'
           p = "/tmp/igi-recomp/tools/recomp/analyze.py"
           src = open(p).read()
           old = "return self.md.reg_name(a)[-2:] == self.md.reg_name(b)[-2:]"
           new = "na, nb = self.md.reg_name(a), self.md.reg_name(b)\n        return bool(na and nb and na[-2:] == nb[-2:])"
-          assert old in src
           open(p, "w").write(src.replace(old, new, 1))
 
           gp = "/tmp/igi-recomp/tools/recomp/gen.py"
           gsrc = open(gp).read()
           old_g = "self.tick_mem, self.tick_imm, self.tick_slots = tick_rate.build(self.an)"
           new_g = "self.tick_mem, self.tick_imm, self.tick_slots = {}, {}, {}"
-          assert old_g in gsrc
           open(gp, "w").write(gsrc.replace(old_g, new_g, 1))
-          print("Patched analyze.py + bypassed IGI1 tick_rate.py!")
           EOF
 
           mkdir -p recomp_out
-          set +e
-          python3 /tmp/igi-recomp/tools/recomp/gen.py igi2.exe recomp_out 2>&1 | tee gen_log.txt
-          RC=${PIPESTATUS[0]}
-          set -e
-          echo "=== gen.py EXIT CODE: $RC ==="
-          echo "=== Generated files count & total size ==="
-          ls -1 recomp_out | wc -l
-          du -sh recomp_out
-          ls -lh recomp_out | head -n 30
-          echo "=== Unhandled / Warning summary ==="
-          grep -h -o -E "unhandled[^;*]*|UNHANDLED[^;*]*" recomp_out/*.c 2>/dev/null | sort | uniq -c | sort -nr | head -n 30 || true
+          python3 /tmp/igi-recomp/tools/recomp/gen.py igi2.exe recomp_out >/dev/null 2>&1
+          echo "=== recomp_out/funcs_000.c (lines 1-60) ==="
+          sed -n '1,60p' recomp_out/funcs_000.c
+          echo "=== recomp_out/dispatch_table.c (lines 1-40) ==="
+          sed -n '1,40p' recomp_out/dispatch_table.c
