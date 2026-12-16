@@ -15,26 +15,38 @@ jobs:
   build-ps3:
     runs-on: ubuntu-latest
     container:
-      image: ps3dev/ps3dev:latest
+      image: nyirsh/vitals-ps3-sdk:latest
+    defaults:
+      run:
+        shell: bash -lc {0}
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
 
+      - name: Check Toolchain & Ensure CMake
+        run: |
+          env | grep -E "PS3DEV|PSL1GHT|PATH"
+          which cmake || (apt-get update -qq && apt-get install -y -qq cmake)
+          which powerpc64-ps3-elf-gcc || which ppu-gcc
+
       - name: Configure CMake (PSL1GHT PPU)
         run: |
+          CC_BIN=$(which powerpc64-ps3-elf-gcc || which ppu-gcc)
           cmake -S . -B build-ps3 \
-            -DCMAKE_C_COMPILER=${PS3DEV}/ppu/bin/powerpc64-ps3-elf-gcc \
+            -DCMAKE_C_COMPILER="$CC_BIN" \
             -DCMAKE_SYSTEM_NAME=Generic \
             -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
 
       - name: Build igi2.elf & Check XDR Size
         run: |
           cmake --build build-ps3 -j$(nproc)
-          ${PS3DEV}/ppu/bin/powerpc64-ps3-elf-size build-ps3/igi2.elf
+          SIZE_BIN=$(which powerpc64-ps3-elf-size || which ppu-size)
+          "$SIZE_BIN" build-ps3/igi2.elf
 
       - name: Make EBOOT.BIN (FSELF for HEN)
         run: |
-          ${PS3DEV}/bin/make_self_npdrm build-ps3/igi2.elf build-ps3/EBOOT.BIN UP0001-IGI200000_00-0000000000000000
+          SELF_BIN=$(which make_self_npdrm || echo "${PS3DEV}/bin/make_self_npdrm")
+          "$SELF_BIN" build-ps3/igi2.elf build-ps3/EBOOT.BIN UP0001-IGI200000_00-0000000000000000
 
       - name: Upload EBOOT.BIN & Linker Map
         uses: actions/upload-artifact@v4
