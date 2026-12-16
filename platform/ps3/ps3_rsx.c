@@ -184,8 +184,7 @@ static void rsx_on_init(uint32_t width, uint32_t height) {
     g_host_mem = malloc(0x100000u + 0x100000u);
     if (!g_host_mem) return;
     uintptr_t aligned = ((uintptr_t)g_host_mem + 0xFFFFFu) & ~(uintptr_t)0xFFFFFu;
-    g_ctx = rsxInit(0x10000u, 0x100000u, (void *)aligned);
-    if (!g_ctx) return;
+    if (rsxInit(&g_ctx, 0x10000u, 0x100000u, (void *)aligned) != 0 || !g_ctx) return;
 
     gcmSetFlipMode(GCM_FLIP_VSYNC);
 
