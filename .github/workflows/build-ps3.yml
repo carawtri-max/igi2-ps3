@@ -31,33 +31,24 @@ jobs:
           restore-keys: |
             igi2-recomp-
 
-      - name: Detect PS3 PSL1GHT Toolchain
+      - name: Setup PS3DK / PSL1GHT Toolchain
         run: |
-          CC_BIN=$(find /opt/ps3dk-src /usr/local /opt -maxdepth 6 \( -name "powerpc64-ps3-elf-gcc" -o -name "ppu-gcc" \) 2>/dev/null | head -n1)
-          if [ -z "$CC_BIN" ]; then
-            echo "Listing /opt/ps3dk-src/stage/ps3dev:"
-            find /opt/ps3dk-src/stage/ps3dev -maxdepth 3 2>/dev/null || true
-            exit 1
-          fi
-          LIBRSX=$(find /opt/ps3dk-src /usr/local /opt -maxdepth 6 -name "librsx.a" 2>/dev/null | head -n1)
-          PSL1GHT=$(dirname "$(dirname "$(dirname "$LIBRSX")")")
           PS3DEV="/opt/ps3dk-src/stage/ps3dev"
-          [ ! -d "$PS3DEV" ] && PS3DEV="$PSL1GHT"
-          SIZE_BIN=$(find /opt/ps3dk-src /usr/local /opt -maxdepth 6 \( -name "powerpc64-ps3-elf-size" -o -name "ppu-size" \) 2>/dev/null | head -n1)
-          SELF_BIN=$(find /opt/ps3dk-src /usr/local /opt -maxdepth 6 \( -name "make_self_npdrm" -o -name "make_self" \) 2>/dev/null | head -n1)
-          echo "CC_BIN=$CC_BIN"
-          echo "PS3DEV=$PS3DEV"
-          echo "PSL1GHT=$PSL1GHT"
-          echo "SIZE_BIN=$SIZE_BIN"
-          echo "SELF_BIN=$SELF_BIN"
+          PS3DK="${PS3DEV}/ps3dk"
+          PSL1GHT="${PS3DEV}/ps3dk"
+          CC_BIN="${PS3DEV}/ppu/bin/ppu-gcc"
+          SIZE_BIN="${PS3DEV}/ppu/bin/ppu-size"
+          SELF_BIN="${PS3DEV}/bin/make_self"
+          [ ! -x "$SELF_BIN" ] && SELF_BIN=$(find "$PS3DEV" -maxdepth 3 -name "make_self*" 2>/dev/null | head -n1)
           {
-            echo "CC_BIN=$CC_BIN"
             echo "PS3DEV=$PS3DEV"
+            echo "PS3DK=$PS3DK"
             echo "PSL1GHT=$PSL1GHT"
+            echo "CC_BIN=$CC_BIN"
             echo "SIZE_BIN=$SIZE_BIN"
             echo "SELF_BIN=$SELF_BIN"
           } >> "$GITHUB_ENV"
-          echo "$(dirname "$CC_BIN")" >> "$GITHUB_PATH"
+          echo "${PS3DEV}/ppu/bin" >> "$GITHUB_PATH"
           echo "${PS3DEV}/bin" >> "$GITHUB_PATH"
 
       - name: Configure & Build igi2.elf
@@ -77,16 +68,12 @@ jobs:
             mkdir -p recomp_cache
             cp -f build-ps3/libigi2_recomp.a recomp_cache/libigi2_recomp.a
           fi
-          [ -n "$SIZE_BIN" ] && "$SIZE_BIN" build-ps3/igi2.elf || ls -lh build-ps3/igi2.elf
+          "$SIZE_BIN" build-ps3/igi2.elf
 
       - name: Make EBOOT.BIN (HEN)
         run: |
-          if [ -n "$SELF_BIN" ]; then
-            "$SELF_BIN" build-ps3/igi2.elf build-ps3/EBOOT.BIN UP0001-IGI200000_00-0000000000000000 || \
-            "$SELF_BIN" build-ps3/igi2.elf build-ps3/EBOOT.BIN
-          else
-            cp build-ps3/igi2.elf build-ps3/EBOOT.BIN
-          fi
+          "$SELF_BIN" build-ps3/igi2.elf build-ps3/EBOOT.BIN UP0001-IGI200000_00-0000000000000000 || \
+          "$SELF_BIN" build-ps3/igi2.elf build-ps3/EBOOT.BIN
 
       - name: Upload EBOOT.BIN
         uses: actions/upload-artifact@v4
