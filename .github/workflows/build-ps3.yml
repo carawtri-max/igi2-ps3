@@ -1,37 +1,85 @@
-name: Stage 2 - IGI2 Recomp Scan
+name: Build IGI2 PS3 (PSL1GHT)
 
 on:
   workflow_dispatch:
   push:
     paths:
-      - '.github/workflows/stage2-recomp-test.yml'
+      - 'CMakeLists.txt'
+      - 'runtime/**'
+      - 'shim/**'
+      - 'platform/**'
+      - 'recomp_out/**'
+      - '.github/workflows/build-ps3.yml'
 
 jobs:
-  recomp-scan:
+  build-ps3:
     runs-on: ubuntu-latest
+    container:
+      image: nyirsh/vitals-ps3-sdk:latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - name: Restore Cached libigi2_recomp.a
+        uses: actions/cache@v4
         with:
-          python-version: '3.11'
+          path: recomp_cache
+          key: igi2-recomp-${{ hashFiles('igi2.exe', 'tools/recomp/**', 'runtime/include/recomp.h', 'recomp_out/**') }}
+          restore-keys: |
+            igi2-recomp-
 
-      - name: Install capstone & pefile
-        run: pip install capstone pefile
-
-      - name: Run igi-recomp gen.py on igi2.exe
+      - name: Setup PS3DK / PSL1GHT Toolchain
         run: |
-          git clone --depth 1 https://github.com/HenryKun55/igi-recomp.git /tmp/igi-recomp
-          mkdir -p recomp_out
-          set +e
-          python3 /tmp/igi-recomp/tools/recomp/gen.py igi2.exe recomp_out 2>&1 | tee gen_log.txt
-          RC=${PIPESTATUS[0]}
-          set -e
-          echo "=== gen.py EXIT CODE: $RC ==="
-          echo "=== Generated files ==="
-          ls -lh recomp_out | head -n 40
-          du -sh recomp_out
-          echo "=== Unhandled / TODO / Error summary ==="
-          grep -h -o -E "unhandled[^;*]*|UNHANDLED[^;*]*" recomp_out/*.c 2>/dev/null | sort | uniq -c | sort -nr | head -n 30 || true
+          PS3DEV="/opt/ps3dk-src/stage/ps3dev"
+          PS3DK="${PS3DEV}/ps3dk"
+          PSL1GHT="${PS3DEV}/ps3dk"
+          CC_BIN="${PS3DEV}/ppu/bin/ppu-gcc"
+          SIZE_BIN="${PS3DEV}/ppu/bin/ppu-size"
+          SELF_BIN="${PS3DEV}/bin/make_self"
+          [ ! -x "$SELF_BIN" ] && SELF_BIN=$(find "$PS3DEV" -maxdepth 3 -name "make_self*" 2>/dev/null | head -n1)
+          {
+            echo "PS3DEV=$PS3DEV"
+            echo "PS3DK=$PS3DK"
+            echo "PSL1GHT=$PSL1GHT"
+            echo "CC_BIN=$CC_BIN"
+            echo "SIZE_BIN=$SIZE_BIN"
+            echo "SELF_BIN=$SELF_BIN"
+          } >> "$GITHUB_ENV"
+          echo "${PS3DEV}/ppu/bin" >> "$GITHUB_PATH"
+          echo "${PS3DEV}/bin" >> "$GITHUB_PATH"
+
+      - name: Configure & Build igi2.elf
+        run: |
+          EXTRA_ARG=""
+          if [ -f "recomp_cache/libigi2_recomp.a" ]; then
+            echo "CACHE HIT: Using cached libigi2_recomp.a"
+            EXTRA_ARG="-DPREBUILT_RECOMP_LIB=${PWD}/recomp_cache/libigi2_recomp.a"
+          fi
+          cmake -S . -B build-ps3 \
+            -DCMAKE_C_COMPILER="$CC_BIN" \
+            -DCMAKE_SYSTEM_NAME=Generic \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            $EXTRA_ARG
+          cmake --build build-ps3 -j$(nproc)
+          if [ -f "build-ps3/libigi2_recomp.a" ]; then
+            mkdir -p recomp_cache
+            cp -f build-ps3/libigi2_recomp.a recomp_cache/libigi2_recomp.a
+          fi
+          "$SIZE_BIN" build-ps3/igi2.elf
+
+      - name: Make EBOOT.BIN (HEN)
+        run: |
+          "$SELF_BIN" build-ps3/igi2.elf build-ps3/EBOOT.BIN UP0001-IGI200000_00-0000000000000000 || \
+          "$SELF_BIN" build-ps3/igi2.elf build-ps3/EBOOT.BIN
+
+      - name: Upload EBOOT.BIN
+        uses: actions/upload-artifact@v4
+        with:
+          name: igi2-ps3-eboot
+          path: |
+            build-ps3/EBOOT.BIN
+            build-ps3/igi2.elf
+            build-ps3/igi2_ps3.map
