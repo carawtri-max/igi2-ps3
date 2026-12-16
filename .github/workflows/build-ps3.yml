@@ -8,7 +8,6 @@ on:
       - 'runtime/**'
       - 'shim/**'
       - 'platform/**'
-      - 'recomp_out/**'
       - '.github/workflows/build-ps3.yml'
 
 jobs:
@@ -24,12 +23,13 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Restore Cached libigi2_recomp.a
+        id: cache-recomp
         uses: actions/cache@v4
         with:
           path: recomp_cache
-          key: igi2-recomp-${{ hashFiles('igi2.exe', 'tools/recomp/**', 'runtime/include/recomp.h', 'recomp_out/**') }}
+          key: igi2-recomp-v1-${{ hashFiles('igi2.exe') }}
           restore-keys: |
-            igi2-recomp-
+            igi2-recomp-v1-
 
       - name: Setup PS3DK / PSL1GHT Toolchain
         run: |
@@ -37,6 +37,7 @@ jobs:
           PS3DK="${PS3DEV}/ps3dk"
           PSL1GHT="${PS3DEV}/ps3dk"
           CC_BIN="${PS3DEV}/ppu/bin/ppu-gcc"
+          AR_BIN="${PS3DEV}/ppu/bin/ppu-ar"
           SIZE_BIN="${PS3DEV}/ppu/bin/ppu-size"
           SELF_BIN="${PS3DEV}/bin/make_self"
           [ ! -x "$SELF_BIN" ] && SELF_BIN=$(find "$PS3DEV" -maxdepth 3 -name "make_self*" 2>/dev/null | head -n1)
@@ -45,29 +46,144 @@ jobs:
             echo "PS3DK=$PS3DK"
             echo "PSL1GHT=$PSL1GHT"
             echo "CC_BIN=$CC_BIN"
+            echo "AR_BIN=$AR_BIN"
             echo "SIZE_BIN=$SIZE_BIN"
             echo "SELF_BIN=$SELF_BIN"
           } >> "$GITHUB_ENV"
           echo "${PS3DEV}/ppu/bin" >> "$GITHUB_PATH"
           echo "${PS3DEV}/bin" >> "$GITHUB_PATH"
 
+      - name: Lift igi2.exe & Compile libigi2_recomp.a (Runs ONLY on Cache Miss)
+        if: steps.cache-recomp.outputs.cache-hit != 'true'
+        run: |
+          apt-get update -qq && apt-get install -y -qq python3 python3-capstone git >/dev/null
+          git clone --depth 1 https://github.com/HenryKun55/igi-recomp.git /tmp/igi-recomp
+
+          python3 - << 'EOF'
+          # 1) Patch analyze.py _same_reg null guard
+          p = "/tmp/igi-recomp/tools/recomp/analyze.py"
+          src = open(p).read()
+          old = "return self.md.reg_name(a)[-2:] == self.md.reg_name(b)[-2:]"
+          new = "na, nb = self.md.reg_name(a), self.md.reg_name(b)\n        return bool(na and nb and na[-2:] == nb[-2:])"
+          open(p, "w").write(src.replace(old, new, 1))
+
+          # 2) Bypass IGI 1 hardcoded tick_rate addresses
+          gp = "/tmp/igi-recomp/tools/recomp/gen.py"
+          gsrc = open(gp).read()
+          old_g = "self.tick_mem, self.tick_imm, self.tick_slots = tick_rate.build(self.an)"
+          new_g = "self.tick_mem, self.tick_imm, self.tick_slots = {}, {}, {}"
+          open(gp, "w").write(gsrc.replace(old_g, new_g, 1))
+          EOF
+
+          mkdir -p recomp_out recomp_cache/include recomp_objs
+          python3 /tmp/igi-recomp/tools/recomp/gen.py igi2.exe recomp_out
+
+          # Copy igi-recomp headers & inject PS3 Big-Endian + 1MB Sparse Guest RAM overrides
+          cp -r /tmp/igi-recomp/runtime/include/* recomp_cache/include/
+          cp -f recomp_out/recomp_gen.h recomp_cache/include/recomp_gen.h
+
+          python3 - << 'EOF'
+          rh = "recomp_cache/include/recomp.h"
+          src = open(rh).read()
+          ps3_override = """
+          /* === IGI2-PS3 Big-Endian (lwbrx/stwbrx) + 1MB Sparse Guest RAM Override === */
+          #define GUEST_PAGE_SHIFT 20u
+          #define GUEST_PAGE_SIZE  (1u << GUEST_PAGE_SHIFT)
+          #define GUEST_PAGE_MASK  (GUEST_PAGE_SIZE - 1u)
+          #define GUEST_NUM_PAGES  256u
+          extern uint8_t *g_guest_pages[GUEST_NUM_PAGES];
+          uint8_t *guest_page_fault(uint32_t page_idx);
+          static inline uint8_t *igi2_gptr(uint32_t a) {
+              uint32_t pg = (a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
+              uint8_t *b = g_guest_pages[pg];
+              if (__builtin_expect(!b, 0)) b = guest_page_fault(pg);
+              return b + (a & GUEST_PAGE_MASK);
+          }
+          static inline uint16_t igi2_ld16(const uint8_t *p) {
+              uint16_t v; __asm__ volatile ("lhbrx %0, 0, %1" : "=r"(v) : "r"(p) : "memory"); return v;
+          }
+          static inline uint32_t igi2_ld32(const uint8_t *p) {
+              uint32_t v; __asm__ volatile ("lwbrx %0, 0, %1" : "=r"(v) : "r"(p) : "memory"); return v;
+          }
+          static inline void igi2_st16(uint8_t *p, uint16_t v) {
+              __asm__ volatile ("sthbrx %0, 0, %1" : : "r"(v), "r"(p) : "memory");
+          }
+          static inline void igi2_st32(uint8_t *p, uint32_t v) {
+              __asm__ volatile ("stwbrx %0, 0, %1" : : "r"(v), "r"(p) : "memory");
+          }
+          static inline uint8_t  igi2_rd8(uint32_t a) { return *igi2_gptr(a); }
+          static inline void     igi2_wr8(uint32_t a, uint8_t v) { *igi2_gptr(a) = v; }
+          static inline uint16_t igi2_rd16(uint32_t a) {
+              if (__builtin_expect((a & GUEST_PAGE_MASK) <= (GUEST_PAGE_SIZE - 2u), 1)) return igi2_ld16(igi2_gptr(a));
+              return (uint16_t)igi2_rd8(a) | ((uint16_t)igi2_rd8(a+1u) << 8);
+          }
+          static inline void igi2_wr16(uint32_t a, uint16_t v) {
+              if (__builtin_expect((a & GUEST_PAGE_MASK) <= (GUEST_PAGE_SIZE - 2u), 1)) { igi2_st16(igi2_gptr(a), v); return; }
+              igi2_wr8(a, (uint8_t)(v & 0xFFu)); igi2_wr8(a+1u, (uint8_t)(v >> 8));
+          }
+          static inline uint32_t igi2_rd32(uint32_t a) {
+              if (__builtin_expect((a & GUEST_PAGE_MASK) <= (GUEST_PAGE_SIZE - 4u), 1)) return igi2_ld32(igi2_gptr(a));
+              return (uint32_t)igi2_rd8(a) | ((uint32_t)igi2_rd8(a+1u)<<8) | ((uint32_t)igi2_rd8(a+2u)<<16) | ((uint32_t)igi2_rd8(a+3u)<<24);
+          }
+          static inline void igi2_wr32(uint32_t a, uint32_t v) {
+              if (__builtin_expect((a & GUEST_PAGE_MASK) <= (GUEST_PAGE_SIZE - 4u), 1)) { igi2_st32(igi2_gptr(a), v); return; }
+              igi2_wr8(a, (uint8_t)(v & 0xFFu)); igi2_wr8(a+1u, (uint8_t)((v>>8)&0xFFu));
+              igi2_wr8(a+2u, (uint8_t)((v>>16)&0xFFu)); igi2_wr8(a+3u, (uint8_t)(v>>24));
+          }
+          #undef RD8
+          #undef RD16
+          #undef RD32
+          #undef WR8
+          #undef WR16
+          #undef WR32
+          #undef GRD8
+          #undef GRD16
+          #undef GRD32
+          #undef GWR8
+          #undef GWR16
+          #undef GWR32
+          #define RD8(a)     igi2_rd8((uint32_t)(a))
+          #define RD16(a)    igi2_rd16((uint32_t)(a))
+          #define RD32(a)    igi2_rd32((uint32_t)(a))
+          #define WR8(a,v)   igi2_wr8((uint32_t)(a), (uint8_t)(v))
+          #define WR16(a,v)  igi2_wr16((uint32_t)(a), (uint16_t)(v))
+          #define WR32(a,v)  igi2_wr32((uint32_t)(a), (uint32_t)(v))
+          #define GRD8(a)    igi2_rd8((uint32_t)(a))
+          #define GRD16(a)   igi2_rd16((uint32_t)(a))
+          #define GRD32(a)   igi2_rd32((uint32_t)(a))
+          #define GWR8(a,v)  igi2_wr8((uint32_t)(a), (uint8_t)(v))
+          #define GWR16(a,v) igi2_wr16((uint32_t)(a), (uint16_t)(v))
+          #define GWR32(a,v) igi2_wr32((uint32_t)(a), (uint32_t)(v))
+          """
+          idx = src.rfind("#endif")
+          assert idx != -1
+          open(rh, "w").write(src[:idx] + ps3_override + "\n" + src[idx:])
+          print("Injected PS3 Big-Endian + Sparse Guest RAM macros into recomp.h!")
+          EOF
+
+          echo "=== Compiling 64 IGI2 C files with ppu-gcc -Os ==="
+          ls recomp_out/*.c | xargs -P $(nproc) -I {} bash -c '
+            f="$1"
+            base=$(basename "$f" .c)
+            "$CC_BIN" -Os -mcpu=cell -ffunction-sections -fdata-sections \
+              -fno-inline-functions -fno-unroll-loops -fno-asynchronous-unwind-tables \
+              -fomit-frame-pointer -w \
+              -I recomp_cache/include -I recomp_out \
+              -c "$f" -o "recomp_objs/${base}.o"
+          ' _ {}
+
+          "$AR_BIN" rcs recomp_cache/libigi2_recomp.a recomp_objs/*.o
+          echo "=== libigi2_recomp.a BUILT & READY TO CACHE! ==="
+          ls -lh recomp_cache/libigi2_recomp.a
+          "$SIZE_BIN" --totals recomp_cache/libigi2_recomp.a | tail -n 5
+
       - name: Configure & Build igi2.elf
         run: |
-          EXTRA_ARG=""
-          if [ -f "recomp_cache/libigi2_recomp.a" ]; then
-            echo "CACHE HIT: Using cached libigi2_recomp.a"
-            EXTRA_ARG="-DPREBUILT_RECOMP_LIB=${PWD}/recomp_cache/libigi2_recomp.a"
-          fi
           cmake -S . -B build-ps3 \
             -DCMAKE_C_COMPILER="$CC_BIN" \
             -DCMAKE_SYSTEM_NAME=Generic \
-            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
-            $EXTRA_ARG
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
           cmake --build build-ps3 -j$(nproc)
-          if [ -f "build-ps3/libigi2_recomp.a" ]; then
-            mkdir -p recomp_cache
-            cp -f build-ps3/libigi2_recomp.a recomp_cache/libigi2_recomp.a
-          fi
           "$SIZE_BIN" build-ps3/igi2.elf
 
       - name: Make EBOOT.BIN (HEN)
@@ -75,7 +191,7 @@ jobs:
           "$SELF_BIN" build-ps3/igi2.elf build-ps3/EBOOT.BIN UP0001-IGI200000_00-0000000000000000 || \
           "$SELF_BIN" build-ps3/igi2.elf build-ps3/EBOOT.BIN
 
-      - name: Upload EBOOT.BIN
+      - name: Upload EBOOT.BIN & libigi2_recomp Info
         uses: actions/upload-artifact@v4
         with:
           name: igi2-ps3-eboot
