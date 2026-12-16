@@ -5,7 +5,6 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
 set(PREBUILT_RECOMP_LIB "" CACHE FILEPATH "Path to prebuilt libigi2_recomp.a")
-set(RECOMP_INCLUDE_DIR  "" CACHE PATH     "Path to recomp_cache/include")
 
 file(GLOB RUNTIME_SRCS  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/*.c")
 file(GLOB SHIM_SRCS     "${CMAKE_CURRENT_SOURCE_DIR}/shim/src/*.c")
@@ -16,10 +15,6 @@ add_executable(igi2.elf
     ${SHIM_SRCS}
     ${PLATFORM_SRCS}
 )
-
-if(RECOMP_INCLUDE_DIR AND EXISTS "${RECOMP_INCLUDE_DIR}/recomp.h")
-    target_include_directories(igi2.elf PRIVATE "${RECOMP_INCLUDE_DIR}")
-endif()
 
 target_include_directories(igi2.elf PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include"
