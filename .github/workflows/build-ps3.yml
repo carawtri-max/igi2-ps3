@@ -24,7 +24,7 @@ jobs:
 
       - name: Restore Cached libigi2_recomp.a
         id: cache-recomp
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: recomp_cache
           key: igi2-recomp-v2-${{ hashFiles('igi2.exe') }}
@@ -76,7 +76,6 @@ jobs:
           mkdir -p recomp_out recomp_cache/include recomp_objs
           python3 /tmp/igi-recomp/tools/recomp/gen.py igi2.exe recomp_out >/dev/null
 
-          # Sanitize any undefined goto labels in generated functions
           python3 - << 'EOF'
           import glob, re
           fixed = 0
@@ -97,7 +96,7 @@ jobs:
                       changed = True
               if changed:
                   open(path, "w").write("".join(parts))
-          print(f"Sanitized {fixed} missing goto labels across recomp_out/funcs_*.c!")
+          print(f"Sanitized {fixed} missing goto labels!")
           EOF
 
           cp -r /tmp/igi-recomp/runtime/include/* recomp_cache/include/
@@ -180,7 +179,6 @@ jobs:
           open(rh, "w").write(src[:idx] + ps3_override + "\n" + src[idx:])
           EOF
 
-          echo "=== Compiling 64 IGI2 C files with ppu-gcc -Os ==="
           ls recomp_out/*.c | xargs -P $(nproc) -I {} bash -c '
             f="$1"
             base=$(basename "$f" .c)
@@ -192,9 +190,16 @@ jobs:
           ' _ {}
 
           "$AR_BIN" rcs recomp_cache/libigi2_recomp.a recomp_objs/*.o
-          echo "=== libigi2_recomp.a BUILT & CACHED! ==="
           ls -lh recomp_cache/libigi2_recomp.a
           "$SIZE_BIN" --totals recomp_cache/libigi2_recomp.a | tail -n 5
+          rm -rf recomp_out recomp_objs
+
+      - name: Save libigi2_recomp.a Cache Immediately
+        if: steps.cache-recomp.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: recomp_cache
+          key: igi2-recomp-v2-${{ hashFiles('igi2.exe') }}
 
       - name: Configure & Build igi2.elf
         run: |
