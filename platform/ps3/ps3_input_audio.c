@@ -72,14 +72,14 @@ void ps3_audio_init(void) {
     if (g_audio_running) return;
     if (audioInit() != 0) return;
 
-    audioPortParam params;
-    memset(¶ms, 0, sizeof(params));
-    params.numChannels = AUDIO_PORT_2CH;
-    params.numBlocks   = AUDIO_BLOCK_8;
-    params.attrib      = 0;
-    params.level       = 1.0f;
+    audioPortParam ap;
+    memset(&ap, 0, sizeof(ap));
+    ap.numChannels = AUDIO_PORT_2CH;
+    ap.numBlocks   = AUDIO_BLOCK_8;
+    ap.attrib      = 0;
+    ap.level       = 1.0f;
 
-    if (audioPortOpen(¶ms, &g_audio_port) != 0) return;
+    if (audioPortOpen(&ap, &g_audio_port) != 0) return;
     if (audioGetPortConfig(g_audio_port, &g_audio_cfg) != 0) return;
     if (audioPortStart(g_audio_port) != 0) return;
 
