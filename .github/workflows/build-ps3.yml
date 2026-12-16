@@ -29,12 +29,21 @@ jobs:
           fi
           ls -lh recomp_cache/libigi2_recomp.a
 
-      - name: Compile RSX Shaders (cgcomp)
+      - name: Compile RSX Shaders (NV40 asm)
         run: |
           export PS3DEV=/opt/ps3dk-src/stage/ps3dev
           mkdir -p build
-          "$PS3DEV/bin/cgcomp" -v shaders/igi2_vp.vcg build/igi2_vp.vpo
-          "$PS3DEV/bin/cgcomp" -f shaders/igi2_fp.fcg build/igi2_fp.fpo
+          CG_LIB_DIR=$(dirname "$(find /opt /usr -name 'libCg.so*' 2>/dev/null | head -n 1)" 2>/dev/null || true)
+          if [ -n "$CG_LIB_DIR" ] && [ "$CG_LIB_DIR" != "." ]; then
+            export LD_LIBRARY_PATH="$CG_LIB_DIR:${LD_LIBRARY_PATH:-}"
+          fi
+          if ! "$PS3DEV/bin/cgcomp" -v -a shaders/igi2_vp.vcg build/igi2_vp.vpo; then
+            echo "=== PS3DEV/bin tools ==="
+            ls -la "$PS3DEV/bin"
+            "$PS3DEV/bin/cgcomp" -h || true
+            exit 1
+          fi
+          "$PS3DEV/bin/cgcomp" -f -a shaders/igi2_fp.fcg build/igi2_fp.fpo
           python3 - << 'EOF'
           def dump_arr(name, path):
               data = open(path, 'rb').read()
