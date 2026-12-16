@@ -352,7 +352,7 @@ static uint32_t dispatch_dev(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
 }
 
 /* ---- Master DInput8 COM Thunk Dispatcher (called from recomp_rt.c) ---- */
-int dinput8_com_dispatch(Ctx *c, uint32_t thunk_va) {
+int dinput8_com_dispatch(uint32_t thunk_va, uint32_t *io_esp, uint32_t *out_eax) {
     if (thunk_va < DI8_THUNK_BASE || thunk_va > DI8_THUNK_END) return 0;
     uint32_t iface = (thunk_va >> 12) & 0xFu;
     uint32_t slot  = (thunk_va >> 2)  & 0xFFu;
@@ -360,11 +360,11 @@ int dinput8_com_dispatch(Ctx *c, uint32_t thunk_va) {
     uint32_t ret   = DI_OK;
 
     switch (iface) {
-        case DI8_IFACE_DI:     ret = dispatch_di(slot, c->esp, &pop);  break;
-        case DI8_IFACE_DEVICE: ret = dispatch_dev(slot, c->esp, &pop); break;
+        case DI8_IFACE_DI:     ret = dispatch_di(slot, (*io_esp), &pop);  break;
+        case DI8_IFACE_DEVICE: ret = dispatch_dev(slot, (*io_esp), &pop); break;
         default: return 0;
     }
-    c->eax = ret;
-    c->esp += 4u + pop;
+    if (out_eax) *out_eax = ret;
+    (*io_esp) += 4u + pop;
     return 1;
 }
