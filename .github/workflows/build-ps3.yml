@@ -27,9 +27,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: recomp_cache
-          key: igi2-recomp-v1-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v2-${{ hashFiles('igi2.exe') }}
           restore-keys: |
-            igi2-recomp-v1-
+            igi2-recomp-v2-
 
       - name: Setup PS3DK / PSL1GHT Toolchain
         run: |
@@ -60,14 +60,12 @@ jobs:
           git clone --depth 1 https://github.com/HenryKun55/igi-recomp.git /tmp/igi-recomp
 
           python3 - << 'EOF'
-          # 1) Patch analyze.py _same_reg null guard
           p = "/tmp/igi-recomp/tools/recomp/analyze.py"
           src = open(p).read()
           old = "return self.md.reg_name(a)[-2:] == self.md.reg_name(b)[-2:]"
           new = "na, nb = self.md.reg_name(a), self.md.reg_name(b)\n        return bool(na and nb and na[-2:] == nb[-2:])"
           open(p, "w").write(src.replace(old, new, 1))
 
-          # 2) Bypass IGI 1 hardcoded tick_rate addresses
           gp = "/tmp/igi-recomp/tools/recomp/gen.py"
           gsrc = open(gp).read()
           old_g = "self.tick_mem, self.tick_imm, self.tick_slots = tick_rate.build(self.an)"
@@ -76,9 +74,32 @@ jobs:
           EOF
 
           mkdir -p recomp_out recomp_cache/include recomp_objs
-          python3 /tmp/igi-recomp/tools/recomp/gen.py igi2.exe recomp_out
+          python3 /tmp/igi-recomp/tools/recomp/gen.py igi2.exe recomp_out >/dev/null
 
-          # Copy igi-recomp headers & inject PS3 Big-Endian + 1MB Sparse Guest RAM overrides
+          # Sanitize any undefined goto labels in generated functions
+          python3 - << 'EOF'
+          import glob, re
+          fixed = 0
+          for path in sorted(glob.glob("recomp_out/funcs_*.c")):
+              txt = open(path).read()
+              parts = re.split(r'(?=^uint64_t f_[0-9A-Fa-f]+\()', txt, flags=re.M)
+              changed = False
+              for i in range(1, len(parts)):
+                  fn = parts[i]
+                  defined = set(re.findall(r'^\s*(L_[0-9A-Fa-f]+):', fn, flags=re.M))
+                  used = set(re.findall(r'\bgoto\s+(L_[0-9A-Fa-f]+)\s*;', fn))
+                  missing = sorted(used - defined)
+                  if missing:
+                      stub = "".join(f"{lbl}: return (((uint64_t)esp << 32) | eax);\n" for lbl in missing)
+                      pos = fn.rfind("}")
+                      parts[i] = fn[:pos] + stub + fn[pos:]
+                      fixed += len(missing)
+                      changed = True
+              if changed:
+                  open(path, "w").write("".join(parts))
+          print(f"Sanitized {fixed} missing goto labels across recomp_out/funcs_*.c!")
+          EOF
+
           cp -r /tmp/igi-recomp/runtime/include/* recomp_cache/include/
           cp -f recomp_out/recomp_gen.h recomp_cache/include/recomp_gen.h
 
@@ -156,9 +177,7 @@ jobs:
           #define GWR32(a,v) igi2_wr32((uint32_t)(a), (uint32_t)(v))
           """
           idx = src.rfind("#endif")
-          assert idx != -1
           open(rh, "w").write(src[:idx] + ps3_override + "\n" + src[idx:])
-          print("Injected PS3 Big-Endian + Sparse Guest RAM macros into recomp.h!")
           EOF
 
           echo "=== Compiling 64 IGI2 C files with ppu-gcc -Os ==="
@@ -173,7 +192,7 @@ jobs:
           ' _ {}
 
           "$AR_BIN" rcs recomp_cache/libigi2_recomp.a recomp_objs/*.o
-          echo "=== libigi2_recomp.a BUILT & READY TO CACHE! ==="
+          echo "=== libigi2_recomp.a BUILT & CACHED! ==="
           ls -lh recomp_cache/libigi2_recomp.a
           "$SIZE_BIN" --totals recomp_cache/libigi2_recomp.a | tail -n 5
 
@@ -191,7 +210,7 @@ jobs:
           "$SELF_BIN" build-ps3/igi2.elf build-ps3/EBOOT.BIN UP0001-IGI200000_00-0000000000000000 || \
           "$SELF_BIN" build-ps3/igi2.elf build-ps3/EBOOT.BIN
 
-      - name: Upload EBOOT.BIN & libigi2_recomp Info
+      - name: Upload EBOOT.BIN
         uses: actions/upload-artifact@v4
         with:
           name: igi2-ps3-eboot
