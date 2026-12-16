@@ -1,45 +1,48 @@
-name: Build IGI2 PS3 (PSL1GHT)
+name: Phase 0 - IGI2 PE Audit
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'CMakeLists.txt'
-      - 'runtime/**'
-      - 'shim/**'
-      - 'platform/**'
-      - 'recomp_out/**'
-      - '.github/workflows/build-ps3.yml'
 
 jobs:
-  build-ps3:
+  audit:
     runs-on: ubuntu-latest
-    container:
-      image: ps3dev/ps3dev:latest
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Configure CMake (PSL1GHT PPU)
-        run: |
-          cmake -S . -B build-ps3 \
-            -DCMAKE_C_COMPILER=${PS3DEV}/ppu/bin/powerpc64-ps3-elf-gcc \
-            -DCMAKE_SYSTEM_NAME=Generic \
-            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
-
-      - name: Build igi2.elf & Check XDR Size
-        run: |
-          cmake --build build-ps3 -j$(nproc)
-          ${PS3DEV}/ppu/bin/powerpc64-ps3-elf-size build-ps3/igi2.elf
-
-      - name: Make EBOOT.BIN (FSELF for HEN)
-        run: |
-          ${PS3DEV}/bin/make_self_npdrm build-ps3/igi2.elf build-ps3/EBOOT.BIN UP0001-IGI200000_00-0000000000000000
-
-      - name: Upload EBOOT.BIN & Linker Map
-        uses: actions/upload-artifact@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
-          name: igi2-ps3-eboot
-          path: |
-            build-ps3/EBOOT.BIN
-            build-ps3/igi2_ps3.map
+          python-version: '3.11'
+
+      - name: Install pefile
+        run: pip install pefile
+
+      - name: Run IGI2 PE Audit
+        run: |
+          python3 - << 'EOF'
+          import os, sys, math, pefile
+
+          found = []
+          for root, _, files in os.walk("."):
+              if ".git" in root:
+                  continue
+              for f in files:
+                  if f.lower().endswith(".exe"):
+                      p = os.path.join(root, f)
+                      sz = os.path.getsize(p)
+                      with open(p, "rb") as fp:
+                          hdr = fp.read(16)
+                      found.append((sz, p, hdr))
+          found.sort(reverse=True)
+
+          valid = [(sz, p, hdr) for sz, p, hdr in found if sz > 100_000 and hdr[:2] == b"MZ"]
+          if not valid:
+              print("ERROR: No valid Windows PE found!")
+              sys.exit(1)
+
+          sz, exe_path, _ = valid[0]
+          pe = pefile.PE(exe_path)
+          opt = pe.OPTIONAL_HEADER
+          print(f"IGI 2 PE: {exe_path} ({sz:,} bytes) | Base=0x{opt.ImageBase:08X} | SizeOfImage=0x{opt.SizeOfImage:08X}")
+          EOF
