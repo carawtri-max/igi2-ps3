@@ -24,7 +24,6 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Restore Cached libigi2_recomp.a
-        id: cache-recomp
         uses: actions/cache@v4
         with:
           path: recomp_cache
@@ -32,41 +31,68 @@ jobs:
           restore-keys: |
             igi2-recomp-
 
-      - name: Auto-Detect PS3DEV & PSL1GHT Toolchain
+      - name: Detect PS3 PSL1GHT Toolchain
         run: |
-          source /etc/profile 2>/dev/null || true
-          for f in /etc/profile.d/*.sh; do [ -f "$f" ] && source "$f"; done
-
-          CC_BIN=$(command -v powerpc64-ps3-elf-gcc || command -v ppu-gcc || \
-            find / -maxdepth 6 \( -name "powerpc64-*-gcc" -o -name "ppu-gcc" \) 2>/dev/null | head -n1)
+          CC_BIN=$(find /opt/ps3dk-src /usr/local /opt -maxdepth 6 \( -name "powerpc64-ps3-elf-gcc" -o -name "ppu-gcc" \) 2>/dev/null | head -n1)
           if [ -z "$CC_BIN" ]; then
-            echo "ERROR: PPU GCC not found! Checking /opt/ppc64/bin:"
-            ls -la /opt/ppc64/bin / 2>/dev/null || true
+            echo "Listing /opt/ps3dk-src/stage/ps3dev:"
+            find /opt/ps3dk-src/stage/ps3dev -maxdepth 3 2>/dev/null || true
             exit 1
           fi
-
-          BIN_DIR=$(dirname "$CC_BIN")
-          LIBRSX=$(find / -maxdepth 6 -name "librsx.a" 2>/dev/null | head -n1)
-          if [ -n "$LIBRSX" ]; then
-            PSL1GHT=$(dirname "$(dirname "$(dirname "$LIBRSX")")")
-          fi
-          if [ -z "$PS3DEV" ]; then
-            PS3DEV=$(dirname "$(dirname "$BIN_DIR")")
-          fi
-          [ -z "$PSL1GHT" ] && PSL1GHT="$PS3DEV"
-
-          SIZE_BIN=$(find / -maxdepth 6 \( -name "powerpc64-*-size" -o -name "ppu-size" \) 2>/dev/null | head -n1)
-          SELF_BIN=$(find / -maxdepth 6 \( -name "make_self_npdrm" -o -name "make_self" -o -name "fself.py" \) 2>/dev/null | head -n1)
-
+          LIBRSX=$(find /opt/ps3dk-src /usr/local /opt -maxdepth 6 -name "librsx.a" 2>/dev/null | head -n1)
+          PSL1GHT=$(dirname "$(dirname "$(dirname "$LIBRSX")")")
+          PS3DEV="/opt/ps3dk-src/stage/ps3dev"
+          [ ! -d "$PS3DEV" ] && PS3DEV="$PSL1GHT"
+          SIZE_BIN=$(find /opt/ps3dk-src /usr/local /opt -maxdepth 6 \( -name "powerpc64-ps3-elf-size" -o -name "ppu-size" \) 2>/dev/null | head -n1)
+          SELF_BIN=$(find /opt/ps3dk-src /usr/local /opt -maxdepth 6 \( -name "make_self_npdrm" -o -name "make_self" \) 2>/dev/null | head -n1)
+          echo "CC_BIN=$CC_BIN"
           echo "PS3DEV=$PS3DEV"
           echo "PSL1GHT=$PSL1GHT"
-          echo "CC_BIN=$CC_BIN"
           echo "SIZE_BIN=$SIZE_BIN"
           echo "SELF_BIN=$SELF_BIN"
+          {
+            echo "CC_BIN=$CC_BIN"
+            echo "PS3DEV=$PS3DEV"
+            echo "PSL1GHT=$PSL1GHT"
+            echo "SIZE_BIN=$SIZE_BIN"
+            echo "SELF_BIN=$SELF_BIN"
+          } >> "$GITHUB_ENV"
+          echo "$(dirname "$CC_BIN")" >> "$GITHUB_PATH"
+          echo "${PS3DEV}/bin" >> "$GITHUB_PATH"
 
-          echo "PS3DEV=$PS3DEV" >> "$GITHUB_ENV"
-          echo "PSL1GHT=$PSL1GHT" >> "$GITHUB_ENV"
-          echo "CC_BIN=$CC_BIN" >> "$GITHUB_ENV"
-          echo "SIZE_BIN=$SIZE_BIN" >> "$GITHUB_ENV"
-          echo "SELF_BIN=$SELF_BIN" >> "$GITHUB_ENV"
-          echo "$BIN_DIR" >> "$GITHUB_
+      - name: Configure & Build igi2.elf
+        run: |
+          EXTRA_ARG=""
+          if [ -f "recomp_cache/libigi2_recomp.a" ]; then
+            echo "CACHE HIT: Using cached libigi2_recomp.a"
+            EXTRA_ARG="-DPREBUILT_RECOMP_LIB=${PWD}/recomp_cache/libigi2_recomp.a"
+          fi
+          cmake -S . -B build-ps3 \
+            -DCMAKE_C_COMPILER="$CC_BIN" \
+            -DCMAKE_SYSTEM_NAME=Generic \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            $EXTRA_ARG
+          cmake --build build-ps3 -j$(nproc)
+          if [ -f "build-ps3/libigi2_recomp.a" ]; then
+            mkdir -p recomp_cache
+            cp -f build-ps3/libigi2_recomp.a recomp_cache/libigi2_recomp.a
+          fi
+          [ -n "$SIZE_BIN" ] && "$SIZE_BIN" build-ps3/igi2.elf || ls -lh build-ps3/igi2.elf
+
+      - name: Make EBOOT.BIN (HEN)
+        run: |
+          if [ -n "$SELF_BIN" ]; then
+            "$SELF_BIN" build-ps3/igi2.elf build-ps3/EBOOT.BIN UP0001-IGI200000_00-0000000000000000 || \
+            "$SELF_BIN" build-ps3/igi2.elf build-ps3/EBOOT.BIN
+          else
+            cp build-ps3/igi2.elf build-ps3/EBOOT.BIN
+          fi
+
+      - name: Upload EBOOT.BIN
+        uses: actions/upload-artifact@v4
+        with:
+          name: igi2-ps3-eboot
+          path: |
+            build-ps3/EBOOT.BIN
+            build-ps3/igi2.elf
+            build-ps3/igi2_ps3.map
