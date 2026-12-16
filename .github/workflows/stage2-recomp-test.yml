@@ -13,7 +13,7 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Setup Python + Capstone + pefile
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -21,54 +21,17 @@ jobs:
       - name: Install capstone & pefile
         run: pip install capstone pefile
 
-      - name: Inspect igi-recomp tools & Scan igi2.exe opcodes
+      - name: Run igi-recomp gen.py on igi2.exe
         run: |
           git clone --depth 1 https://github.com/HenryKun55/igi-recomp.git /tmp/igi-recomp
-          echo "=== igi-recomp tools/recomp files ==="
-          ls -la /tmp/igi-recomp/tools/recomp
-          echo "=== igi-recomp CMakeLists recomp invocation ==="
-          grep -n -C 4 "tools/recomp" /tmp/igi-recomp/CMakeLists.txt || true
-
-          python3 - << 'EOF'
-          import pefile, collections
-          from capstone import Cs, CS_ARCH_X86, CS_MODE_32
-
-          pe = pefile.PE("igi2.exe")
-          base = pe.OPTIONAL_HEADER.ImageBase
-          text = [s for s in pe.sections if s.Name.startswith(b".text")][0]
-          code = text.get_data()
-          va = base + text.VirtualAddress
-
-          md = Cs(CS_ARCH_X86, CS_MODE_32)
-          md.skipdata = True
-
-          total_insns = 0
-          calls = set()
-          mnem_counts = collections.Counter()
-          sse_mmx = collections.Counter()
-
-          for ins in md.disasm(code, va):
-              total_insns += 1
-              m = ins.mnemonic
-              mnem_counts[m] += 1
-              if m == "call" and ins.op_str.startswith("0x"):
-                  try:
-                      tgt = int(ins.op_str, 16)
-                      if va <= tgt < va + len(code):
-                          calls.add(tgt)
-                  except ValueError:
-                      pass
-              if any(m.startswith(p) for p in ("xmm", "movss", "movsd", "movaps", "movups", "addss", "subss", "mulss", "divss", "comiss", "ucomiss", "cvts", "movq", "movd", "padd", "psub", "pmul", "pxor", "por", "pand", "emms", "prefetch", "sfence")):
-                  sse_mmx[m] += 1
-
-          print("\n=== IGI 2 .text CAPSTONE SCAN ===")
-          print(f"Total instructions : {total_insns:,}")
-          print(f"Unique direct calls: {len(calls):,} (estimated functions)")
-          print(f"Unique mnemonics   : {len(mnem_counts)}")
-          print("\n=== SSE / MMX OPCODES FOUND ===")
-          if sse_mmx:
-              for k, v in sse_mmx.most_common(30):
-                  print(f"  {k:<14}: {v:,}")
-          else:
-              print("  NONE! Pure x86 + x87 FPU (100% compatible with igi-recomp!)")
-          EOF
+          mkdir -p recomp_out
+          set +e
+          python3 /tmp/igi-recomp/tools/recomp/gen.py igi2.exe recomp_out 2>&1 | tee gen_log.txt
+          RC=${PIPESTATUS[0]}
+          set -e
+          echo "=== gen.py EXIT CODE: $RC ==="
+          echo "=== Generated files ==="
+          ls -lh recomp_out | head -n 40
+          du -sh recomp_out
+          echo "=== Unhandled / TODO / Error summary ==="
+          grep -h -o -E "unhandled[^;*]*|UNHANDLED[^;*]*" recomp_out/*.c 2>/dev/null | sort | uniq -c | sort -nr | head -n 30 || true
