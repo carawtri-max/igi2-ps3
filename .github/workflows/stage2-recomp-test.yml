@@ -21,7 +21,7 @@ jobs:
       - name: Install capstone & pefile
         run: pip install capstone pefile
 
-      - name: Patch analyze.py & Run gen.py on igi2.exe
+      - name: Patch analyze.py + gen.py & Lift igi2.exe to C
         run: |
           git clone --depth 1 https://github.com/HenryKun55/igi-recomp.git /tmp/igi-recomp
           python3 - << 'EOF'
@@ -29,9 +29,16 @@ jobs:
           src = open(p).read()
           old = "return self.md.reg_name(a)[-2:] == self.md.reg_name(b)[-2:]"
           new = "na, nb = self.md.reg_name(a), self.md.reg_name(b)\n        return bool(na and nb and na[-2:] == nb[-2:])"
-          assert old in src, "Target line not found in analyze.py!"
+          assert old in src
           open(p, "w").write(src.replace(old, new, 1))
-          print("Patched analyze.py _same_reg null-guard!")
+
+          gp = "/tmp/igi-recomp/tools/recomp/gen.py"
+          gsrc = open(gp).read()
+          old_g = "self.tick_mem, self.tick_imm, self.tick_slots = tick_rate.build(self.an)"
+          new_g = "self.tick_mem, self.tick_imm, self.tick_slots = {}, {}, {}"
+          assert old_g in gsrc
+          open(gp, "w").write(gsrc.replace(old_g, new_g, 1))
+          print("Patched analyze.py + bypassed IGI1 tick_rate.py!")
           EOF
 
           mkdir -p recomp_out
