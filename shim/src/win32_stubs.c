@@ -7,6 +7,7 @@
  *   - Walks directories with opendir() + case-insensitive match (fixes English/english, .qvm, .lod)
  *   - Full FindFirstFileA / FindNextFileA wildcard matching (languages, *.qvm, *.res)
  *   - Exact PS3 wall-clock QPC/QPF/timeGetTime/GetTickCount (no Jones slow-mo)
+ *   - MSVC 6.0 CRT, TLS, Registry, GDI32, OLE32, Winsock, Version & WinInet stubs
  *   - Logs missing files to /dev_hdd0/game/IGI200000/USRDIR/igi2_boot.log
  */
 
@@ -46,6 +47,13 @@ extern void     ps3_poll_input(void);
 #define BOOT_LOG    "/dev_hdd0/game/IGI200000/USRDIR/igi2_boot.log"
 
 static uint32_t g_last_err = 0;
+
+/* ---- MSVC6 CRT, TLS, Env & Registry State ---- */
+#define MAX_TLS_SLOTS 64
+static uint32_t g_tls_vals[MAX_TLS_SLOTS];
+static uint8_t  g_tls_used[MAX_TLS_SLOTS];
+static uint32_t g_env_va = 0;
+static uint32_t g_std_handles[3] = { 0x100u, 0x101u, 0x102u };
 
 /* ---- Guest String Helpers ---- */
 static void rd_cstr(uint32_t addr, char *out, size_t max_len) {
@@ -343,6 +351,100 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
     uint32_t a5 = RD32(esp + 20u);
 
     if (ci_cmp(dll, "KERNEL32.dll") == 0) {
+        /* MSVC 6.0 WinMainCRTStartup essentials */
+        if (strcmp(name, "GetVersion") == 0)          { *out_eax = 0x0A280105u; *io_esp += 4u; return 1; } /* WinXP 5.1 */
+        if (strcmp(name, "GetVersionExA") == 0) {
+            if (a1) { WR32(a1+4u, 5u); WR32(a1+8u, 1u); WR32(a1+12u, 2600u); WR32(a1+16u, 2u); }
+            *out_eax = 1u; *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "GetStartupInfoA") == 0) {
+            if (a1) { for (uint32_t i = 0; i < 68u; i += 4u) WR32(a1 + i, 0u); WR32(a1, 68u); }
+            *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "GetEnvironmentStrings") == 0 || strcmp(name, "GetEnvironmentStringsA") == 0) {
+            if (!g_env_va) {
+                g_env_va = guest_virt_alloc(64u);
+                wr_cstr(g_env_va, "PATH=C:\\IGI2\\pc", 32u);
+                WR8(g_env_va + 18u, 0u);
+            }
+            *out_eax = g_env_va; *io_esp += 4u; return 1;
+        }
+        if (strcmp(name, "FreeEnvironmentStringsA") == 0) { *out_eax = 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "GetACP") == 0 || strcmp(name, "GetOEMCP") == 0) { *out_eax = 1252u; *io_esp += 4u; return 1; }
+        if (strcmp(name, "GetCPInfo") == 0) {
+            if (a2) { WR32(a2, 1u); WR8(a2+4u, '?'); WR8(a2+5u, 0u); }
+            *out_eax = 1u; *io_esp += 12u; return 1;
+        }
+        if (strcmp(name, "GetStringTypeA") == 0 || strcmp(name, "GetStringTypeW") == 0) {
+            if (a5) { for (uint32_t i = 0; i < a4; i++) WR16(a5 + i * 2u, 0u); }
+            *out_eax = 1u; *io_esp += 24u; return 1;
+        }
+        if (strcmp(name, "LCMapStringA") == 0)        { *out_eax = 0u; *io_esp += 28u; return 1; }
+        if (strcmp(name, "MultiByteToWideChar") == 0 || strcmp(name, "WideCharToMultiByte") == 0) {
+            *out_eax = 0u;
+            *io_esp += (strcmp(name, "MultiByteToWideChar") == 0) ? 28u : 36u;
+            return 1;
+        }
+        if (strcmp(name, "GetStdHandle") == 0) {
+            uint32_t idx = (a1 == 0xFFFFFFF6u) ? 0u : (a1 == 0xFFFFFFF5u ? 1u : 2u);
+            *out_eax = g_std_handles[idx]; *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "GetFileType") == 0)         { *out_eax = 2u; *io_esp += 8u; return 1; } /* FILE_TYPE_CHAR */
+        if (strcmp(name, "SetHandleCount") == 0)      { *out_eax = a1; *io_esp += 8u; return 1; }
+        if (strcmp(name, "TlsAlloc") == 0) {
+            uint32_t slot = 0xFFFFFFFFu;
+            for (uint32_t i = 0; i < MAX_TLS_SLOTS; i++) {
+                if (!g_tls_used[i]) { g_tls_used[i] = 1u; g_tls_vals[i] = 0u; slot = i; break; }
+            }
+            *out_eax = slot; *io_esp += 4u; return 1;
+        }
+        if (strcmp(name, "TlsFree") == 0) {
+            if (a1 < MAX_TLS_SLOTS) g_tls_used[a1] = 0u;
+            *out_eax = 1u; *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "TlsGetValue") == 0) {
+            *out_eax = (a1 < MAX_TLS_SLOTS) ? g_tls_vals[a1] : 0u; *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "TlsSetValue") == 0) {
+            if (a1 < MAX_TLS_SLOTS) g_tls_vals[a1] = a2;
+            *out_eax = 1u; *io_esp += 12u; return 1;
+        }
+        if (strcmp(name, "GetCurrentThreadId") == 0)  { *out_eax = 1u; *io_esp += 4u; return 1; }
+        if (strcmp(name, "GetCurrentProcessId") == 0) { *out_eax = 100u; *io_esp += 4u; return 1; }
+        if (strcmp(name, "GetCurrentProcess") == 0)   { *out_eax = 0xFFFFFFFFu; *io_esp += 4u; return 1; }
+        if (strcmp(name, "InterlockedIncrement") == 0) {
+            uint32_t v = a1 ? (RD32(a1) + 1u) : 1u; if (a1) WR32(a1, v);
+            *out_eax = v; *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "InterlockedDecrement") == 0) {
+            uint32_t v = a1 ? (RD32(a1) - 1u) : 0u; if (a1) WR32(a1, v);
+            *out_eax = v; *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "InterlockedExchange") == 0) {
+            uint32_t old = a1 ? RD32(a1) : 0u; if (a1) WR32(a1, a2);
+            *out_eax = old; *io_esp += 12u; return 1;
+        }
+        if (strcmp(name, "GlobalMemoryStatus") == 0) {
+            if (a1) {
+                WR32(a1 +  0u, 32u);
+                WR32(a1 +  4u, 25u);
+                WR32(a1 +  8u, 128u * 1024u * 1024u);
+                WR32(a1 + 12u,  96u * 1024u * 1024u);
+                WR32(a1 + 16u, 256u * 1024u * 1024u);
+                WR32(a1 + 20u, 192u * 1024u * 1024u);
+                WR32(a1 + 24u, 256u * 1024u * 1024u);
+                WR32(a1 + 28u, 192u * 1024u * 1024u);
+            }
+            *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "SetUnhandledExceptionFilter") == 0) { *out_eax = 0u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "GetLocalTime") == 0 || strcmp(name, "GetSystemTime") == 0) {
+            if (a1) {
+                WR16(a1+0, 2003); WR16(a1+2, 1); WR16(a1+4, 5); WR16(a1+6, 31);
+                WR16(a1+8, 12); WR16(a1+10, 0); WR16(a1+12, 0); WR16(a1+14, 0);
+            }
+            *io_esp += 8u; return 1;
+        }
         if (strcmp(name, "GetLastError") == 0)         { *out_eax = g_last_err; *io_esp += 4u; return 1; }
         if (strcmp(name, "SetLastError") == 0)         { g_last_err = a1; *io_esp += 8u; return 1; }
         if (strcmp(name, "IsProcessorFeaturePresent") == 0) { *out_eax = 0u; *io_esp += 8u; return 1; }
@@ -536,6 +638,53 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
     if (ci_cmp(dll, "dinput8.dll") == 0 && strcmp(name, "DirectInput8Create") == 0) {
         *out_eax = dinput8_DirectInput8Create(a1, a2, a3, a4, a5);
         *io_esp += 24u; return 1;
+    }
+
+    /* ---- ADVAPI32.dll (Registry stubs) ---- */
+    if (ci_cmp(dll, "ADVAPI32.dll") == 0) {
+        if (strcmp(name, "RegOpenKeyExA") == 0)   { if (a5) WR32(a5, 0x3001u); *out_eax = 0u; *io_esp += 24u; return 1; }
+        if (strcmp(name, "RegCreateKeyExA") == 0) { *out_eax = 0u; *io_esp += 40u; return 1; }
+        if (strcmp(name, "RegQueryValueExA") == 0){ *out_eax = 2u; *io_esp += 28u; return 1; } /* ERROR_FILE_NOT_FOUND -> use defaults */
+        if (strcmp(name, "RegSetValueExA") == 0)  { *out_eax = 0u; *io_esp += 28u; return 1; }
+        if (strcmp(name, "RegCloseKey") == 0)     { *out_eax = 0u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "GetUserNameA") == 0) {
+            if (a1 && a2) { wr_cstr(a1, "JONES", RD32(a2)); WR32(a2, 6u); }
+            *out_eax = 1u; *io_esp += 12u; return 1;
+        }
+    }
+
+    /* ---- GDI32.dll ---- */
+    if (ci_cmp(dll, "GDI32.dll") == 0) {
+        if (strcmp(name, "GetDeviceCaps") == 0)   { *out_eax = (a2 == 12u) ? 32u : 0u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "GetStockObject") == 0)  { *out_eax = 0x80000000u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "SetBkMode") == 0)       { *out_eax = 1u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "DeleteObject") == 0 || strcmp(name, "DeleteDC") == 0) { *out_eax = 1u; *io_esp += 8u; return 1; }
+    }
+
+    /* ---- ole32.dll ---- */
+    if (ci_cmp(dll, "ole32.dll") == 0) {
+        if (strcmp(name, "CoInitialize") == 0)    { *out_eax = 0u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "CoUninitialize") == 0)  { *io_esp += 4u; return 1; }
+        if (strcmp(name, "CoCreateInstance") == 0){ *out_eax = 0x80040154u; *io_esp += 24u; return 1; }
+    }
+
+    /* ---- WSOCK32.dll (offline stub) ---- */
+    if (ci_cmp(dll, "WSOCK32.dll") == 0) {
+        if (strcmp(name, "WSAStartup") == 0)      { *out_eax = 0u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "WSACleanup") == 0)      { *out_eax = 0u; *io_esp += 4u; return 1; }
+        if (strcmp(name, "WSAGetLastError") == 0) { *out_eax = 10061u; *io_esp += 4u; return 1; }
+        if (strcmp(name, "gethostname") == 0)     { if (a1 && a2 > 0u) wr_cstr(a1, "PS3", a2); *out_eax = 0u; *io_esp += 12u; return 1; }
+    }
+
+    /* ---- VERSION.dll / WININET.dll ---- */
+    if (ci_cmp(dll, "VERSION.dll") == 0) {
+        if (strcmp(name, "GetFileVersionInfoSizeA") == 0) { *out_eax = 0u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "GetFileVersionInfoA") == 0)     { *out_eax = 0u; *io_esp += 20u; return 1; }
+        if (strcmp(name, "VerQueryValueA") == 0)          { *out_eax = 0u; *io_esp += 20u; return 1; }
+    }
+    if (ci_cmp(dll, "WININET.dll") == 0) {
+        if (strcmp(name, "InternetOpenA") == 0)            { *out_eax = 0u; *io_esp += 24u; return 1; }
+        if (strcmp(name, "InternetCloseHandle") == 0)      { *out_eax = 1u; *io_esp += 8u; return 1; }
     }
 
     return 0;
