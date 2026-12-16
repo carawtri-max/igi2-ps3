@@ -30,9 +30,11 @@ jobs:
 
       - name: Inspect Undefined Symbols & PKG Tools
         run: |
+          set +o pipefail
           echo "=== UNDEFINED SYMBOLS IN libigi2_recomp.a ==="
-          /opt/ps3dk-src/stage/ps3dev/ppu/bin/ppu-nm -u recomp_cache/libigi2_recomp.a | sort -u | head -n 60
+          /opt/ps3dk-src/stage/ps3dev/ppu/bin/ppu-nm -u recomp_cache/libigi2_recomp.a \
+            | awk '{print $NF}' | sort -u | grep -vE '^_(rest|save)[fg]pr' | head -n 80
           echo "=== recomp.h ==="
-          head -n 120 recomp_cache/include/recomp.h || true
+          head -n 140 recomp_cache/include/recomp.h || true
           echo "=== PKG / SFO TOOLS ==="
           find /opt/ps3dk-src /usr/local /usr/bin -iname "*pkg*" -o -iname "*sfo*" 2>/dev/null | head -n 40
