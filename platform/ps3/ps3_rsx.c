@@ -8,18 +8,22 @@
  *   - SafeTexFree (rsxFinish before rsxFree)
  *   - DepthAlwaysFix + full D3D8 Z/Blend/AlphaTest/Cull state translation
  *   - NegWClip guard for pre-transformed & 3D vertices
+ *   - Built-in FPS + Dark-Triangle / NaN / Zero-MVP / Bad-Texture Glitch Detector
  */
 
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
 #include <rsx/rsx.h>
 #include <sysutil/video.h>
 #include <sysutil/sysutil.h>
 
 /* ---- External Platform & D3D8 Shim Bridge ---- */
 extern void ps3_poll_input(void);
+extern uint32_t ps3_get_ticks_ms(void);
+extern void igi2_logf(const char *tag, const char *fmt, ...);
 
 #define D3D8_MAX_TEXTURES 1024
 #define D3D8_MAX_STAGES   8
@@ -40,6 +44,8 @@ extern void ps3_poll_input(void);
 #define D3DRS_ALPHAREF         24u
 #define D3DRS_ALPHAFUNC        25u
 #define D3DRS_ALPHABLENDENABLE 27u
+#define D3DRS_LIGHTING         137u
+#define D3DRS_AMBIENT          139u
 
 typedef struct D3D8Vert {
     float    px, py, pz, rhw;
@@ -108,6 +114,100 @@ static int             g_rsx_ready = 0;
 static u32             g_frame_count = 0;
 static u32             g_negw_clips = 0;
 static RsxTex          g_rsx_texs[D3D8_MAX_TEXTURES];
+
+/* ---- FPS + Dark-Triangle / Visual Glitch Detector (zero-overhead, 2s flush) ---- */
+static uint32_t g_diag_win_start_ms = 0;
+static uint32_t g_diag_last_frame_ms = 0;
+static uint32_t g_diag_win_frames = 0;
+static uint32_t g_diag_max_frame_ms = 0;
+static uint32_t g_diag_draws = 0;
+static uint32_t g_diag_tris = 0;
+static uint32_t g_diag_tex_uploads = 0;
+static uint32_t g_err_dark_tri = 0;
+static uint32_t g_err_nan_vert = 0;
+static uint32_t g_err_zero_mvp = 0;
+static uint32_t g_err_bad_tex = 0;
+static uint32_t g_err_zfix = 0;
+static uint32_t g_first_glitch_mask = 0;
+
+static uint32_t count_prims(uint32_t prim_type, uint32_t n) {
+    if (prim_type == 4u) return n / 3u;                  /* TRIANGLELIST */
+    if (prim_type == 5u || prim_type == 6u) return (n >= 3u) ? (n - 2u) : 0u; /* STRIP/FAN */
+    return 0u;
+}
+
+static int is_bad_f32(float v) {
+    return isnan(v) || isinf(v);
+}
+
+static void inspect_draw_glitches(uint32_t prim_type, const D3D8Vert *verts,
+                                  uint32_t num_verts, uint32_t num_indices,
+                                  const D3D8StateSnapshot *st) {
+    g_diag_draws++;
+    g_diag_tris += count_prims(prim_type, num_indices ? num_indices : num_verts);
+
+    /* 1. Bad / Unuploaded Texture Check (purple/green/white-box menu detector) */
+    int32_t t0 = st->bound_tex[0];
+    if (t0 >= 0 && (t0 >= D3D8_MAX_TEXTURES || !g_rsx_texs[t0].used)) {
+        g_err_bad_tex++;
+        if (!(g_first_glitch_mask & 1u)) {
+            g_first_glitch_mask |= 1u;
+            igi2_logf("GLITCH", "FIRST bad_tex: stage0=%d rhw=%u draws=%u",
+                      (int)t0, (unsigned)verts[0].is_rhw, (unsigned)g_diag_draws);
+        }
+    }
+
+    /* 2. Dark Triangle / Unlit Black Mesh Detector */
+    uint32_t lighting = st->rs[D3DRS_LIGHTING];
+    uint32_t ambient  = st->rs[D3DRS_AMBIENT];
+    uint32_t amb_lum  = ((ambient >> 16) & 0xFFu) + ((ambient >> 8) & 0xFFu) + (ambient & 0xFFu);
+    int dark_hit = 0;
+    if (verts[0].has_diffuse) {
+        uint32_t d = verts[0].diffuse;
+        uint32_t a = (d >> 24) & 0xFFu;
+        uint32_t lum = ((d >> 16) & 0xFFu) + ((d >> 8) & 0xFFu) + (d & 0xFFu);
+        if (a > 0u && lum < 24u) dark_hit = 1;
+    } else if (lighting && amb_lum < 24u) {
+        dark_hit = 1;
+    }
+    if (dark_hit) {
+        g_err_dark_tri++;
+        if (!(g_first_glitch_mask & 2u)) {
+            g_first_glitch_mask |= 2u;
+            igi2_logf("GLITCH", "FIRST dark_tri: diff=0x%08X light=%u amb=0x%08X tex0=%d rhw=%u",
+                      (unsigned)verts[0].diffuse, (unsigned)lighting,
+                      (unsigned)ambient, (int)t0, (unsigned)verts[0].is_rhw);
+        }
+    }
+
+    /* 3. NaN/Inf Vertex & Zero-MVP Matrix Detector (exploding polys / missing gun/world) */
+    if (is_bad_f32(verts[0].px) || is_bad_f32(verts[0].py) || is_bad_f32(verts[0].pz)) {
+        g_err_nan_vert++;
+        if (!(g_first_glitch_mask & 4u)) {
+            g_first_glitch_mask |= 4u;
+            igi2_logf("GLITCH", "FIRST nan_vert: rhw=%u nv=%u tex0=%d",
+                      (unsigned)verts[0].is_rhw, (unsigned)num_verts, (int)t0);
+        }
+    }
+    if (!verts[0].is_rhw) {
+        float sum = 0.0f;
+        int bad_m = 0;
+        for (int i = 0; i < 16; i++) {
+            if (is_bad_f32(st->mat_mvp[i])) { bad_m = 1; break; }
+            sum += fabsf(st->mat_mvp[i]);
+        }
+        if (bad_m) {
+            g_err_nan_vert++;
+        } else if (sum < 1e-6f) {
+            g_err_zero_mvp++;
+            if (!(g_first_glitch_mask & 8u)) {
+                g_first_glitch_mask |= 8u;
+                igi2_logf("GLITCH", "FIRST zero_mvp: 3D draw with all-zero MVP! nv=%u tex0=%d",
+                          (unsigned)num_verts, (int)t0);
+            }
+        }
+    }
+}
 
 /* ---- D3D8 -> RSX Enum Translators ---- */
 static u32 map_cmp_func(uint32_t d3d_cmp) {
@@ -201,7 +301,7 @@ static void rsx_on_init(uint32_t width, uint32_t height) {
     g_cur_buf = 0;
     rsx_bind_render_target(g_cur_buf);
     g_rsx_ready = 1;
-    printf("[IGI2-RSX] Initialized 1280x720 TripleBuf RSX backend!\n");
+    igi2_logf("RSX", "Initialized 1280x720 TripleBuf RSX backend");
 }
 
 static void rsx_on_clear(uint32_t flags, uint32_t argb, float z, uint32_t stencil) {
@@ -270,6 +370,7 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
     rt->pitch  = pitch;
     rt->d3dfmt = d3dfmt;
     rt->used   = 1;
+    g_diag_tex_uploads++;
 }
 
 static void rsx_on_tex_destroy(int32_t tex_id) {
@@ -293,7 +394,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     u32 z_en = (st->rs[D3DRS_ZENABLE] != 0u) ? GCM_TRUE : GCM_FALSE;
     u32 z_wr = (st->rs[D3DRS_ZWRITEENABLE] != 0u) ? GCM_TRUE : GCM_FALSE;
     u32 z_fn = map_cmp_func(st->rs[D3DRS_ZFUNC]);
-    if (!z_en && z_wr) { z_en = GCM_TRUE; z_fn = GCM_ALWAYS; } /* DepthAlwaysFix */
+    if (!z_en && z_wr) { z_en = GCM_TRUE; z_fn = GCM_ALWAYS; g_err_zfix++; } /* DepthAlwaysFix */
     rsxSetDepthTestEnable(g_ctx, z_en);
     rsxSetDepthWriteEnable(g_ctx, z_wr);
     rsxSetDepthFunc(g_ctx, z_fn);
@@ -320,6 +421,8 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         rsxSetCullFace(g_ctx, (cull == 2u) ? 0x0404u : 0x0405u);
     }
 
+    inspect_draw_glitches(prim_type, verts, num_verts, num_indices, st);
+
     /* NegWClip guard: reject behind-camera RHW vertices so cutscenes never stretch */
     if (verts[0].is_rhw) {
         for (uint32_t i = 0; i < num_verts; i++) {
@@ -337,6 +440,44 @@ static void rsx_on_present(void) {
     g_cur_buf = (u8)((g_cur_buf + 1u) % RSX_NUM_BUFS);
     rsx_bind_render_target(g_cur_buf);
     g_frame_count++;
+
+    uint32_t now_ms = ps3_get_ticks_ms();
+    if (g_diag_win_start_ms == 0u) {
+        g_diag_win_start_ms = now_ms;
+        g_diag_last_frame_ms = now_ms;
+    } else {
+        uint32_t dt = now_ms - g_diag_last_frame_ms;
+        if (dt > g_diag_max_frame_ms) g_diag_max_frame_ms = dt;
+        g_diag_last_frame_ms = now_ms;
+    }
+    g_diag_win_frames++;
+
+    uint32_t win_ms = now_ms - g_diag_win_start_ms;
+    if (win_ms >= 2000u) {
+        uint32_t fps_x10 = (g_diag_win_frames * 10000u) / (win_ms ? win_ms : 1u);
+        uint32_t avg_ms  = win_ms / (g_diag_win_frames ? g_diag_win_frames : 1u);
+        uint32_t dpf     = g_diag_draws / (g_diag_win_frames ? g_diag_win_frames : 1u);
+        uint32_t tpf     = g_diag_tris  / (g_diag_win_frames ? g_diag_win_frames : 1u);
+        igi2_logf("PERF",
+                  "fps=%u.%u avg=%ums max=%ums draws/f=%u tris/f=%u tex=%u | GLITCH dark_tri=%u nan=%u zero_mvp=%u bad_tex=%u neg_w=%u zfix=%u",
+                  (unsigned)(fps_x10 / 10u), (unsigned)(fps_x10 % 10u),
+                  (unsigned)avg_ms, (unsigned)g_diag_max_frame_ms,
+                  (unsigned)dpf, (unsigned)tpf, (unsigned)g_diag_tex_uploads,
+                  (unsigned)g_err_dark_tri, (unsigned)g_err_nan_vert,
+                  (unsigned)g_err_zero_mvp, (unsigned)g_err_bad_tex,
+                  (unsigned)g_negw_clips, (unsigned)g_err_zfix);
+        g_diag_win_start_ms = now_ms;
+        g_diag_win_frames = 0;
+        g_diag_max_frame_ms = 0;
+        g_diag_draws = 0;
+        g_diag_tris = 0;
+        g_err_dark_tri = 0;
+        g_err_nan_vert = 0;
+        g_err_zero_mvp = 0;
+        g_err_bad_tex = 0;
+        g_negw_clips = 0;
+        g_err_zfix = 0;
+    }
 
     cellSysutilCheckCallback();
     ps3_poll_input();
