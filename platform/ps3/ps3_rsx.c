@@ -1,13 +1,15 @@
 /*
  * platform/ps3/ps3_rsx.c
- * Direct RSX 720p Triple-Buffered Backend for I.G.I.-2: Covert Strike (PS3)
+ * Direct RSX 720p Triple-Buffered Hardware Renderer for I.G.I.-2: Covert Strike (PS3)
  *
- * Bakes in all proven IGI 1 v89 fixes from Build #1:
+ * Includes:
  *   - Triple-buffered 1280x720 X8R8G8B8 + Z24S8 VRAM surfaces
+ *   - Real NV40 Cg Vertex + Fragment Shaders (igi2_shaders.h)
+ *   - 8 MB Persistent RSX VRAM Vertex Ring Buffer (zero per-draw malloc)
+ *   - Unified 2D RHW (HUD/Menus/Cutscenes) + 3D MVP (World/Weapons) pipeline
+ *   - 1x1 White VRAM fallback texture for untextured draws
  *   - Exact A,R,G,B GCM_TEXTURE_REMAP (no purple/green menus) + DXT1/3/5 support
- *   - SafeTexFree (rsxFinish before rsxFree)
- *   - DepthAlwaysFix + full D3D8 Z/Blend/AlphaTest/Cull state translation
- *   - NegWClip guard for pre-transformed & 3D vertices
+ *   - SafeTexFree, DepthAlwaysFix, NegWClip guard
  *   - Built-in FPS + Dark-Triangle / NaN / Zero-MVP / Bad-Texture Glitch Detector
  */
 
@@ -19,11 +21,12 @@
 #include <rsx/rsx.h>
 #include <sysutil/video.h>
 #include <sysutil/sysutil.h>
+#include "igi2_shaders.h"
 
 /* ---- External Platform & D3D8 Shim Bridge ---- */
-extern void ps3_poll_input(void);
+extern void     ps3_poll_input(void);
 extern uint32_t ps3_get_ticks_ms(void);
-extern void igi2_logf(const char *tag, const char *fmt, ...);
+extern void     igi2_logf(const char *tag, const char *fmt, ...);
 
 #define D3D8_MAX_TEXTURES 1024
 #define D3D8_MAX_STAGES   8
@@ -46,6 +49,17 @@ extern void igi2_logf(const char *tag, const char *fmt, ...);
 #define D3DRS_ALPHABLENDENABLE 27u
 #define D3DRS_LIGHTING         137u
 #define D3DRS_AMBIENT          139u
+
+/* RSX hardware constants (avoid SDK header macro drift) */
+#define RSX_VTX_F32            2u   /* GCM_VERTEX_DATA_TYPE_F32 */
+#define RSX_PRIM_TRIANGLES     5u   /* GCM_TYPE_TRIANGLES */
+#define RSX_PRIM_TRI_STRIP     6u   /* GCM_TYPE_TRIANGLE_STRIP */
+#define RSX_PRIM_TRI_FAN       7u   /* GCM_TYPE_TRIANGLE_FAN */
+#define RSX_TEX_LINEAR         2u   /* GCM_TEXTURE_LINEAR */
+#define RSX_TEX_CONV_QUINCUNX  1u   /* GCM_TEXTURE_CONVOLUTION_QUINCUNX */
+#define RSX_TEX_WRAP_REPEAT    1u   /* GCM_TEXTURE_REPEAT */
+#define RSX_TEX_WRAP_CLAMP     3u   /* GCM_TEXTURE_CLAMP_TO_EDGE */
+#define RSX_INVALIDATE_TEX     1u   /* GCM_INVALIDATE_TEXTURE */
 
 typedef struct D3D8Vert {
     float    px, py, pz, rhw;
@@ -87,10 +101,17 @@ typedef struct D3D8BackendOps {
 
 extern void d3d8_register_backend(const D3D8BackendOps *ops);
 
-/* ---- RSX Display & Triple-Buffer State ---- */
-#define RSX_NUM_BUFS  3
-#define RSX_WIDTH     1280u
-#define RSX_HEIGHT    720u
+/* ---- RSX Display, Shaders & 8 MB Vertex Ring Buffer ---- */
+#define RSX_NUM_BUFS     3
+#define RSX_WIDTH        1280u
+#define RSX_HEIGHT       720u
+#define RSX_VRING_BYTES  (8u * 1024u * 1024u)
+
+typedef struct {
+    float x, y, z, w;
+    float r, g, b, a;
+    float u, v;
+} RsxGpuVert; /* 40 bytes */
 
 typedef struct {
     int        used;
@@ -115,6 +136,20 @@ static u32             g_frame_count = 0;
 static u32             g_negw_clips = 0;
 static RsxTex          g_rsx_texs[D3D8_MAX_TEXTURES];
 
+/* Shaders, 1x1 White Texture & Dynamic VRAM Vertex Ring */
+static rsxVertexProgram   *g_vp = NULL;
+static void               *g_vp_ucode = NULL;
+static rsxFragmentProgram *g_fp = NULL;
+static void               *g_fp_vram = NULL;
+static u32                 g_fp_offset = 0;
+static int                 g_shaders_ready = 0;
+
+static void               *g_vring_ptr = NULL;
+static u32                 g_vring_off = 0;
+static u32                 g_vring_cursor = 0;
+
+static RsxTex              g_white_tex;
+
 /* ---- FPS + Dark-Triangle / Visual Glitch Detector (zero-overhead, 2s flush) ---- */
 static uint32_t g_diag_win_start_ms = 0;
 static uint32_t g_diag_last_frame_ms = 0;
@@ -131,8 +166,8 @@ static uint32_t g_err_zfix = 0;
 static uint32_t g_first_glitch_mask = 0;
 
 static uint32_t count_prims(uint32_t prim_type, uint32_t n) {
-    if (prim_type == 4u) return n / 3u;                  /* TRIANGLELIST */
-    if (prim_type == 5u || prim_type == 6u) return (n >= 3u) ? (n - 2u) : 0u; /* STRIP/FAN */
+    if (prim_type == 4u) return n / 3u;
+    if (prim_type == 5u || prim_type == 6u) return (n >= 3u) ? (n - 2u) : 0u;
     return 0u;
 }
 
@@ -146,7 +181,6 @@ static void inspect_draw_glitches(uint32_t prim_type, const D3D8Vert *verts,
     g_diag_draws++;
     g_diag_tris += count_prims(prim_type, num_indices ? num_indices : num_verts);
 
-    /* 1. Bad / Unuploaded Texture Check (purple/green/white-box menu detector) */
     int32_t t0 = st->bound_tex[0];
     if (t0 >= 0 && (t0 >= D3D8_MAX_TEXTURES || !g_rsx_texs[t0].used)) {
         g_err_bad_tex++;
@@ -157,7 +191,6 @@ static void inspect_draw_glitches(uint32_t prim_type, const D3D8Vert *verts,
         }
     }
 
-    /* 2. Dark Triangle / Unlit Black Mesh Detector */
     uint32_t lighting = st->rs[D3DRS_LIGHTING];
     uint32_t ambient  = st->rs[D3DRS_AMBIENT];
     uint32_t amb_lum  = ((ambient >> 16) & 0xFFu) + ((ambient >> 8) & 0xFFu) + (ambient & 0xFFu);
@@ -180,7 +213,6 @@ static void inspect_draw_glitches(uint32_t prim_type, const D3D8Vert *verts,
         }
     }
 
-    /* 3. NaN/Inf Vertex & Zero-MVP Matrix Detector (exploding polys / missing gun/world) */
     if (is_bad_f32(verts[0].px) || is_bad_f32(verts[0].py) || is_bad_f32(verts[0].pz)) {
         g_err_nan_vert++;
         if (!(g_first_glitch_mask & 4u)) {
@@ -265,13 +297,99 @@ static void rsx_bind_render_target(u8 idx) {
     rsxSetScissor(g_ctx, 0, 0, RSX_WIDTH, RSX_HEIGHT);
 }
 
+static void rsx_init_shaders_and_ring(void) {
+    /* 1. 8 MB VRAM Vertex Ring Buffer */
+    g_vring_ptr = rsxMemalign(128u, RSX_VRING_BYTES);
+    if (g_vring_ptr) {
+        rsxAddressToOffset(g_vring_ptr, &g_vring_off);
+        g_vring_cursor = 0;
+    }
+
+    /* 2. 1x1 Pure-White Fallback Texture for untextured UI/3D draws */
+    memset(&g_white_tex, 0, sizeof(g_white_tex));
+    g_white_tex.vram_ptr = rsxMemalign(128u, 16u);
+    if (g_white_tex.vram_ptr) {
+        uint32_t *px = (uint32_t *)g_white_tex.vram_ptr;
+        px[0] = 0xFFFFFFFFu;
+        rsxAddressToOffset(g_white_tex.vram_ptr, &g_white_tex.vram_offset);
+        g_white_tex.gcm_tex.format    = (u8)(0x85u | 0x20u);
+        g_white_tex.gcm_tex.mipmap    = 1u;
+        g_white_tex.gcm_tex.dimension = 2u;
+        g_white_tex.gcm_tex.cubemap   = GCM_FALSE;
+        g_white_tex.gcm_tex.remap     = 0x0000AAE4u;
+        g_white_tex.gcm_tex.width     = 1u;
+        g_white_tex.gcm_tex.height    = 1u;
+        g_white_tex.gcm_tex.depth     = 1u;
+        g_white_tex.gcm_tex.location  = GCM_LOCATION_RSX;
+        g_white_tex.gcm_tex.pitch     = 4u;
+        g_white_tex.gcm_tex.offset    = g_white_tex.vram_offset;
+        g_white_tex.used = 1;
+    }
+
+    /* 3. Load Cg Vertex & Fragment Shaders */
+    u32 vp_size = 0, fp_size = 0;
+    void *fp_ucode = NULL;
+    g_vp = (rsxVertexProgram *)(void *)igi2_vp_vpo;
+    g_fp = (rsxFragmentProgram *)(void *)igi2_fp_fpo;
+    rsxVertexProgramGetUCode(g_vp, &g_vp_ucode, &vp_size);
+    rsxFragmentProgramGetUCode(g_fp, &fp_ucode, &fp_size);
+
+    if (g_vp_ucode && fp_ucode && fp_size > 0u) {
+        g_fp_vram = rsxMemalign(64u, fp_size);
+        if (g_fp_vram) {
+            memcpy(g_fp_vram, fp_ucode, fp_size);
+            rsxAddressToOffset(g_fp_vram, &g_fp_offset);
+            rsxLoadVertexProgram(g_ctx, g_vp, g_vp_ucode);
+            rsxLoadFragmentProgramLocation(g_ctx, g_fp, g_fp_offset, GCM_LOCATION_RSX);
+            g_shaders_ready = 1;
+            igi2_logf("RSX", "Shaders loaded OK (vp=%uB fp=%uB vring=8MB)",
+                      (unsigned)vp_size, (unsigned)fp_size);
+        }
+    }
+}
+
+/* ---- Vertex Pack (2D RHW & 3D MVP -> Clip-Space RsxGpuVert) ---- */
+static void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src, const D3D8StateSnapshot *st) {
+    if (src->is_rhw) {
+        float bw = (st->backbuf_w > 0u) ? (float)st->backbuf_w : (float)RSX_WIDTH;
+        float bh = (st->backbuf_h > 0u) ? (float)st->backbuf_h : (float)RSX_HEIGHT;
+        dst->x = (src->px / bw) * 2.0f - 1.0f;
+        dst->y = 1.0f - (src->py / bh) * 2.0f;
+        dst->z = src->pz * 2.0f - 1.0f;
+        dst->w = 1.0f;
+    } else {
+        const float *m = st->mat_mvp;
+        float x = src->px, y = src->py, z = src->pz;
+        float cx = x * m[0] + y * m[4] + z * m[8]  + m[12];
+        float cy = x * m[1] + y * m[5] + z * m[9]  + m[13];
+        float cz = x * m[2] + y * m[6] + z * m[10] + m[14];
+        float cw = x * m[3] + y * m[7] + z * m[11] + m[15];
+        /* Remap D3D Z [0, w] -> OpenGL/RSX Z [-w, w] */
+        dst->x = cx;
+        dst->y = cy;
+        dst->z = cz * 2.0f - cw;
+        dst->w = cw;
+    }
+
+    if (src->has_diffuse) {
+        uint32_t d = src->diffuse;
+        dst->a = (float)((d >> 24) & 0xFFu) * (1.0f / 255.0f);
+        dst->r = (float)((d >> 16) & 0xFFu) * (1.0f / 255.0f);
+        dst->g = (float)((d >>  8) & 0xFFu) * (1.0f / 255.0f);
+        dst->b = (float)(d & 0xFFu)         * (1.0f / 255.0f);
+    } else {
+        dst->r = 1.0f; dst->g = 1.0f; dst->b = 1.0f; dst->a = 1.0f;
+    }
+    dst->u = src->u0;
+    dst->v = src->v0;
+}
+
 /* ---- Backend Callbacks ---- */
 static void rsx_on_init(uint32_t width, uint32_t height) {
     (void)width; (void)height;
     if (g_rsx_ready) return;
     memset(g_rsx_texs, 0, sizeof(g_rsx_texs));
 
-    /* Configure 720p XRGB output */
     videoConfiguration vcfg;
     memset(&vcfg, 0, sizeof(vcfg));
     vcfg.resolution = VIDEO_RESOLUTION_720;
@@ -280,7 +398,6 @@ static void rsx_on_init(uint32_t width, uint32_t height) {
     vcfg.pitch      = g_color_pitch;
     videoConfigure(0, &vcfg, NULL, 0);
 
-    /* 1 MB host command FIFO */
     g_host_mem = malloc(0x100000u + 0x100000u);
     if (!g_host_mem) return;
     uintptr_t aligned = ((uintptr_t)g_host_mem + 0xFFFFFu) & ~(uintptr_t)0xFFFFFu;
@@ -288,7 +405,6 @@ static void rsx_on_init(uint32_t width, uint32_t height) {
 
     gcmSetFlipMode(GCM_FLIP_VSYNC);
 
-    /* Triple-buffered 720p color targets + Z24S8 depth buffer in RSX VRAM */
     u32 color_sz = g_color_pitch * RSX_HEIGHT;
     for (u8 i = 0; i < RSX_NUM_BUFS; i++) {
         g_color_buf[i] = rsxMemalign(64u, color_sz);
@@ -300,6 +416,7 @@ static void rsx_on_init(uint32_t width, uint32_t height) {
 
     g_cur_buf = 0;
     rsx_bind_render_target(g_cur_buf);
+    rsx_init_shaders_and_ring();
     g_rsx_ready = 1;
     igi2_logf("RSX", "Initialized 1280x720 TripleBuf RSX backend");
 }
@@ -339,7 +456,6 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
     memcpy(rt->vram_ptr, pixels, byte_size);
     rsxAddressToOffset(rt->vram_ptr, &rt->vram_offset);
 
-    /* RSX hardware texture format bits: A8R8G8B8=0x85, DXT1=0x86, DXT3=0x87, DXT5=0x88, LIN=0x20 */
     u8 gcm_fmt = (u8)(0x85u | 0x20u);
     u32 pitch  = w * 4u;
     if (d3dfmt == D3DFMT_DXT1) {
@@ -356,9 +472,9 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
     memset(&rt->gcm_tex, 0, sizeof(rt->gcm_tex));
     rt->gcm_tex.format    = gcm_fmt;
     rt->gcm_tex.mipmap    = 1u;
-    rt->gcm_tex.dimension = 2u; /* 2D */
+    rt->gcm_tex.dimension = 2u;
     rt->gcm_tex.cubemap   = GCM_FALSE;
-    rt->gcm_tex.remap     = 0x0000AAE4u; /* Identity A,R,G,B remap (no purple/green!) */
+    rt->gcm_tex.remap     = 0x0000AAE4u; /* Identity A,R,G,B remap */
     rt->gcm_tex.width     = (u16)w;
     rt->gcm_tex.height    = (u16)h;
     rt->gcm_tex.depth     = 1u;
@@ -371,6 +487,7 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
     rt->d3dfmt = d3dfmt;
     rt->used   = 1;
     g_diag_tex_uploads++;
+    rsxInvalidateTextureCache(g_ctx, RSX_INVALIDATE_TEX);
 }
 
 static void rsx_on_tex_destroy(int32_t tex_id) {
@@ -387,14 +504,12 @@ static void rsx_on_tex_destroy(int32_t tex_id) {
 static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_verts,
                         const uint16_t *indices, uint32_t num_indices,
                         const D3D8StateSnapshot *st) {
-    (void)prim_type; (void)indices; (void)num_indices;
     if (!g_rsx_ready || !verts || num_verts == 0u || !st) return;
 
-    /* Apply D3D8 Depth / Blend / AlphaTest / Cull States with DepthAlwaysFix */
     u32 z_en = (st->rs[D3DRS_ZENABLE] != 0u) ? GCM_TRUE : GCM_FALSE;
     u32 z_wr = (st->rs[D3DRS_ZWRITEENABLE] != 0u) ? GCM_TRUE : GCM_FALSE;
     u32 z_fn = map_cmp_func(st->rs[D3DRS_ZFUNC]);
-    if (!z_en && z_wr) { z_en = GCM_TRUE; z_fn = GCM_ALWAYS; g_err_zfix++; } /* DepthAlwaysFix */
+    if (!z_en && z_wr) { z_en = GCM_TRUE; z_fn = GCM_ALWAYS; g_err_zfix++; }
     rsxSetDepthTestEnable(g_ctx, z_en);
     rsxSetDepthWriteEnable(g_ctx, z_wr);
     rsxSetDepthFunc(g_ctx, z_fn);
@@ -423,12 +538,63 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
 
     inspect_draw_glitches(prim_type, verts, num_verts, num_indices, st);
 
-    /* NegWClip guard: reject behind-camera RHW vertices so cutscenes never stretch */
     if (verts[0].is_rhw) {
         for (uint32_t i = 0; i < num_verts; i++) {
             if (verts[i].rhw <= 0.0f) { g_negw_clips++; return; }
         }
     }
+
+    if (!g_shaders_ready || !g_vring_ptr) return;
+
+    /* Map D3D8 primitive type -> RSX primitive type */
+    u32 rsx_prim = RSX_PRIM_TRIANGLES;
+    if (prim_type == 5u)      rsx_prim = RSX_PRIM_TRI_STRIP;
+    else if (prim_type == 6u) rsx_prim = RSX_PRIM_TRI_FAN;
+    else if (prim_type != 4u) return;
+
+    uint32_t draw_verts = indices ? num_indices : num_verts;
+    if (draw_verts < 3u) return;
+
+    u32 need_bytes = draw_verts * (u32)sizeof(RsxGpuVert);
+    if (need_bytes >= RSX_VRING_BYTES) return;
+    if (g_vring_cursor + need_bytes > RSX_VRING_BYTES) {
+        g_vring_cursor = 0;
+    }
+
+    u32 base_off = g_vring_off + g_vring_cursor;
+    RsxGpuVert *out = (RsxGpuVert *)((uint8_t *)g_vring_ptr + g_vring_cursor);
+    g_vring_cursor = (g_vring_cursor + need_bytes + 15u) & ~15u;
+
+    if (indices) {
+        for (uint32_t i = 0; i < draw_verts; i++) {
+            uint16_t vi = indices[i];
+            if (vi >= num_verts) vi = 0;
+            pack_vertex(&out[i], &verts[vi], st);
+        }
+    } else {
+        for (uint32_t i = 0; i < draw_verts; i++) {
+            pack_vertex(&out[i], &verts[i], st);
+        }
+    }
+
+    /* Bind Texture 0 (or 1x1 white fallback if untextured) */
+    int32_t t0 = st->bound_tex[0];
+    const gcmTexture *tex = (t0 >= 0 && t0 < D3D8_MAX_TEXTURES && g_rsx_texs[t0].used)
+                            ? &g_rsx_texs[t0].gcm_tex
+                            : &g_white_tex.gcm_tex;
+    rsxLoadTexture(g_ctx, 0u, tex);
+    rsxTextureControl(g_ctx, 0u, GCM_TRUE, 0u, 12u << 8, 0u);
+    rsxTextureFilter(g_ctx, 0u, 0u, RSX_TEX_LINEAR, RSX_TEX_LINEAR, RSX_TEX_CONV_QUINCUNX);
+    rsxTextureWrapMode(g_ctx, 0u, RSX_TEX_WRAP_REPEAT, RSX_TEX_WRAP_REPEAT,
+                       RSX_TEX_WRAP_CLAMP, 0u, 1u, 0u);
+
+    /* Bind vertex streams: attr 0=POSITION, 3=COLOR0, 8=TEXCOORD0 */
+    u8 stride = (u8)sizeof(RsxGpuVert);
+    rsxBindVertexArrayAttrib(g_ctx, 0u, 0u, base_off + 0u,  stride, 4u, RSX_VTX_F32, GCM_LOCATION_RSX);
+    rsxBindVertexArrayAttrib(g_ctx, 3u, 0u, base_off + 16u, stride, 4u, RSX_VTX_F32, GCM_LOCATION_RSX);
+    rsxBindVertexArrayAttrib(g_ctx, 8u, 0u, base_off + 32u, stride, 2u, RSX_VTX_F32, GCM_LOCATION_RSX);
+
+    rsxDrawVertexArray(g_ctx, rsx_prim, 0u, draw_verts);
 }
 
 static void rsx_on_present(void) {
@@ -439,6 +605,7 @@ static void rsx_on_present(void) {
 
     g_cur_buf = (u8)((g_cur_buf + 1u) % RSX_NUM_BUFS);
     rsx_bind_render_target(g_cur_buf);
+    g_vring_cursor = 0;
     g_frame_count++;
 
     uint32_t now_ms = ps3_get_ticks_ms();
