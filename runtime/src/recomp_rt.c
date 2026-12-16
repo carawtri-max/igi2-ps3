@@ -8,6 +8,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <math.h>
+#include <setjmp.h>
 
 #define IGI2_BOOT_LOG_PATH "/dev_hdd0/game/IGI200000/USRDIR/igi2_boot.log"
 static FILE *g_log_fp = NULL;
@@ -32,7 +34,7 @@ void igi2_logf(const char *tag, const char *fmt, ...) {
     putchar('\n');
 }
 
-#define MAX_SEEN_MISS 64
+#define MAX_SEEN_MISS 128
 static uint32_t g_seen_icall[MAX_SEEN_MISS];
 static uint32_t g_seen_icall_n = 0;
 static uint32_t g_seen_imp[MAX_SEEN_MISS];
@@ -46,7 +48,17 @@ static int seen_before(uint32_t *arr, uint32_t *cnt, uint32_t key) {
     return 0;
 }
 
-/* Exact ABI from recomp_cache/include/recomp.h (self-contained to avoid Stage-1 header clash) */
+static uint32_t hash_str(const char *s) {
+    uint32_t h = 2166136261u;
+    if (!s) return h;
+    while (*s) {
+        h ^= (uint8_t)(*s++);
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* Exact ABI from recomp_cache/include/recomp.h */
 typedef struct Ctx {
     uint32_t r[8];
     uint32_t df;
@@ -74,6 +86,7 @@ typedef struct GuestImport {
     GuestFn fn;
 } GuestImport;
 
+/* Strong extern references force ld to pull dispatch_table.o from libigi2_recomp.a */
 extern const GuestFunc   g_guest_funcs[];
 extern const uint32_t    g_guest_func_count;
 extern const GuestFunc   g_guest_func_hash[];
@@ -100,14 +113,7 @@ extern uint64_t ps3_get_qpc(void);
 
 /* Flat base pointer symbol expected by recomp.h (unused when sparse macros are active) */
 uint8_t *g_mem = NULL;
-
-/* ---- Weak Fallbacks in case recomp_cache symbols are queried ---- */
-__attribute__((weak)) const GuestFunc   g_guest_funcs[]     = { {0, NULL, NULL} };
-__attribute__((weak)) const uint32_t    g_guest_func_count  = 0;
-__attribute__((weak)) const GuestFunc   g_guest_func_hash[] = { {0, NULL, NULL} };
-__attribute__((weak)) const uint32_t    g_guest_func_hash_mask = 0;
-__attribute__((weak)) const GuestImport g_guest_imports[]   = { {0, NULL, NULL, NULL} };
-__attribute__((weak)) const uint32_t    g_guest_import_count = 0;
+uint32_t g_current_thunk = 0;
 
 /* ---- Synthetic IAT Import Thunk Table (0x7F000000 .. 0x7F0FFFFF) ---- */
 #define IAT_THUNK_BASE 0x7F000000u
@@ -120,7 +126,52 @@ void igi2_init_iat_thunks(void) {
             igi2_wr32(slot, IAT_THUNK_BASE + i * 4u);
         }
     }
-    printf("[IGI2-RT] Bound %u IAT import thunks\n", (unsigned)g_guest_import_count);
+    igi2_logf("BOOT", "Recomp table: %u funcs, %u imports (hash_mask=0x%X)",
+              (unsigned)g_guest_func_count,
+              (unsigned)g_guest_import_count,
+              (unsigned)g_guest_func_hash_mask);
+}
+
+static int route_import_by_name(Ctx *c, const char *dll, const char *name, uint32_t tag_va) {
+    uint32_t eax_out = c->r[0];
+    uint32_t esp_io  = c->r[4];
+    int handled = 0;
+
+    if (dll && (strcmp(dll, "mss32.dll") == 0 || strcmp(dll, "MSS32.DLL") == 0)) {
+        handled = mss32_dispatch(name, &esp_io, &eax_out);
+    }
+    if (!handled && dll && name) {
+        handled = win32_dispatch(dll, name, &esp_io, &eax_out);
+    }
+
+    if (!handled) {
+        uint32_t key = hash_str(dll) ^ (hash_str(name) * 31u);
+        if (!seen_before(g_seen_imp, &g_seen_imp_n, key)) {
+            igi2_logf("IMPORT_MISS", "%s!%s (va=0x%08X esp=0x%08X)",
+                      dll ? dll : "?", name ? name : "?",
+                      (unsigned)tag_va, (unsigned)c->r[4]);
+        }
+        eax_out = 0;
+        esp_io += 4u; /* pop return address safely */
+    }
+    c->r[0] = eax_out;
+    c->r[4] = esp_io;
+    return 1;
+}
+
+/* Called by weak stubs in import_stubs.c (e.g. "KERNEL32.dll!CreateFileA") */
+void rt_missing_import(Ctx *c, const char *full_name) {
+    char dll_buf[64];
+    const char *bang = full_name ? strchr(full_name, '!') : NULL;
+    if (bang) {
+        size_t dlen = (size_t)(bang - full_name);
+        if (dlen >= sizeof(dll_buf)) dlen = sizeof(dll_buf) - 1;
+        memcpy(dll_buf, full_name, dlen);
+        dll_buf[dlen] = '\0';
+        route_import_by_name(c, dll_buf, bang + 1, 0u);
+    } else {
+        route_import_by_name(c, "?", full_name ? full_name : "?", 0u);
+    }
 }
 
 static int dispatch_iat_thunk(Ctx *c, uint32_t va) {
@@ -129,32 +180,12 @@ static int dispatch_iat_thunk(Ctx *c, uint32_t va) {
     if (idx >= g_guest_import_count) return 0;
 
     const GuestImport *imp = &g_guest_imports[idx];
+    g_current_thunk = va;
     if (imp->fn) {
         imp->fn(c);
         return 1;
     }
-
-    uint32_t eax_out = c->r[0];
-    uint32_t esp_io  = c->r[4];
-    int handled = 0;
-
-    if (imp->dll && (strcmp(imp->dll, "mss32.dll") == 0 || strcmp(imp->dll, "MSS32.DLL") == 0)) {
-        handled = mss32_dispatch(imp->name, &esp_io, &eax_out);
-    }
-    if (!handled && imp->dll && imp->name) {
-        handled = win32_dispatch(imp->dll, imp->name, &esp_io, &eax_out);
-    }
-
-    if (!handled) {
-        if (!seen_before(g_seen_imp, &g_seen_imp_n, idx)) {
-            igi2_logf("IMPORT_MISS", "%s!%s (va=0x%08X)", imp->dll ? imp->dll : "?", imp->name ? imp->name : "?", (unsigned)va);
-        }
-        eax_out = 0;
-        esp_io += 4u; /* pop return address safely */
-    }
-    c->r[0] = eax_out;
-    c->r[4] = esp_io;
-    return 1;
+    return route_import_by_name(c, imp->dll, imp->name, va);
 }
 
 /* ---- Guest Function Hash Lookup ---- */
@@ -210,16 +241,24 @@ void rt_dispatch(Ctx *c, uint32_t target) {
     }
 
     if (!seen_before(g_seen_icall, &g_seen_icall_n, target)) {
-        igi2_logf("ICALL_MISS", "target=0x%08X esp=0x%08X", (unsigned)target, (unsigned)c->r[4]);
+        igi2_logf("ICALL_MISS", "target=0x%08X esp=0x%08X (funcs=%u)",
+                  (unsigned)target, (unsigned)c->r[4], (unsigned)g_guest_func_count);
     }
     c->r[4] += 4u; /* pop return address */
 }
 
-void rt_icall(Ctx *c, uint32_t target) {
-    rt_dispatch(c, target);
-}
-
-uint64_t rt_icall_fast(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint32_t target) {
+uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx, uint32_t eax,
+                             const GuestFunc **ic) {
+    if (ic && *ic && (*ic)->addr == target && (*ic)->fast) {
+        return (*ic)->fast(c, esp, ecx, eax);
+    }
+    if (target < IAT_THUNK_BASE) {
+        const GuestFunc *gf = lookup_guest_func(target);
+        if (gf && gf->fast) {
+            if (ic) *ic = gf;
+            return gf->fast(c, esp, ecx, eax);
+        }
+    }
     c->r[4] = esp;
     c->r[1] = ecx;
     c->r[0] = eax;
@@ -227,6 +266,19 @@ uint64_t rt_icall_fast(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint32_
     return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
 }
 
+uint64_t rt_call_indirect(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx, uint32_t eax) {
+    return rt_call_indirect_ic(c, target, esp, ecx, eax, NULL);
+}
+
+void rt_icall(Ctx *c, uint32_t target) {
+    rt_dispatch(c, target);
+}
+
+uint64_t rt_icall_fast(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint32_t target) {
+    return rt_call_indirect_ic(c, target, esp, ecx, eax, NULL);
+}
+
+/* ---- x86 / x87 Support Helpers Expected by Generated Code ---- */
 void rt_cpuid(Ctx *c) {
     uint32_t leaf = c->r[0];
     if (leaf == 0u) {
@@ -235,11 +287,11 @@ void rt_cpuid(Ctx *c) {
         c->r[2] = 0x49656E69u; /* "ineI" */
         c->r[1] = 0x6C65746Eu; /* "ntel" */
     } else {
-        /* Report FPU only — zero MMX/SSE/3DNow bits so IGI2 uses scalar x87 path! */
+        /* Report FPU only - zero MMX/SSE/3DNow bits so IGI2 uses scalar x87 path */
         c->r[0] = 0x00000681u;
         c->r[3] = 0u;
         c->r[1] = 0u;
-        c->r[2] = 0x00000001u; /* x87 FPU bit only */
+        c->r[2] = 0x00000001u;
     }
 }
 
@@ -249,6 +301,194 @@ void rt_rdtsc(Ctx *c) {
     c->r[2] = (uint32_t)(t >> 32);
 }
 
+double rt_ld80(uint32_t a) {
+    uint32_t lo = igi2_rd32(a);
+    uint32_t hi = igi2_rd32(a + 4u);
+    uint16_t se = igi2_rd16(a + 8u);
+    int sign = (se >> 15) & 1;
+    int exp  = se & 0x7FFF;
+    uint64_t mant = ((uint64_t)hi << 32) | (uint64_t)lo;
+    if (exp == 0 && mant == 0) return sign ? -0.0 : 0.0;
+    if (exp == 0x7FFF) {
+        if ((mant & 0x7FFFFFFFFFFFFFFFULL) == 0) return sign ? -INFINITY : INFINITY;
+        return NAN;
+    }
+    double val = ldexp((double)mant, exp - 16383 - 63);
+    return sign ? -val : val;
+}
+
+void rt_st80(uint32_t a, double v) {
+    uint16_t se = 0;
+    uint64_t mant = 0;
+    int sign = signbit(v) ? 1 : 0;
+    double av = fabs(v);
+    if (isnan(v)) {
+        se = (uint16_t)((sign << 15) | 0x7FFF);
+        mant = 0xC000000000000000ULL;
+    } else if (isinf(v)) {
+        se = (uint16_t)((sign << 15) | 0x7FFF);
+        mant = 0x8000000000000000ULL;
+    } else if (av == 0.0) {
+        se = (uint16_t)(sign << 15);
+        mant = 0;
+    } else {
+        int e = 0;
+        double f = frexp(av, &e);
+        int exp80 = e + 16382;
+        if (exp80 < 0) exp80 = 0;
+        if (exp80 > 0x7FFE) exp80 = 0x7FFE;
+        se = (uint16_t)((sign << 15) | (exp80 & 0x7FFF));
+        mant = (uint64_t)ldexp(f, 64);
+    }
+    igi2_wr32(a,      (uint32_t)(mant & 0xFFFFFFFFu));
+    igi2_wr32(a + 4u, (uint32_t)(mant >> 32));
+    igi2_wr16(a + 8u, se);
+}
+
+uint32_t rt_fxam(uint32_t sw, double v) {
+    sw &= ~0x4700u;
+    if (signbit(v)) sw |= 0x0200u; /* C1 */
+    if (isnan(v))        sw |= 0x0100u; /* C0 */
+    else if (isinf(v))   sw |= 0x0500u; /* C2|C0 */
+    else if (v == 0.0)   sw |= 0x4000u; /* C3 */
+    else                 sw |= 0x0400u; /* C2 (normal) */
+    return sw;
+}
+
+void rt_fninit(Ctx *c) {
+    c->fcw = 0x037Fu;
+    c->fsw = 0u;
+    c->ftop = 0u;
+}
+
+void rt_fnstenv(Ctx *c, uint32_t a) {
+    igi2_wr32(a + 0u,  c->fcw);
+    igi2_wr32(a + 4u,  c->fsw | ((c->ftop & 7u) << 11));
+    igi2_wr32(a + 8u,  0xFFFFu);
+    igi2_wr32(a + 12u, 0u);
+    igi2_wr32(a + 16u, 0u);
+    igi2_wr32(a + 20u, 0u);
+    igi2_wr32(a + 24u, 0u);
+}
+
+void rt_fldenv(Ctx *c, uint32_t a) {
+    c->fcw = igi2_rd32(a + 0u) & 0xFFFFu;
+    uint32_t sw = igi2_rd32(a + 4u) & 0xFFFFu;
+    c->fsw = sw;
+    c->ftop = (sw >> 11) & 7u;
+}
+
+void rt_fnsave(Ctx *c, uint32_t a) {
+    rt_fnstenv(c, a);
+    for (uint32_t i = 0; i < 8u; i++) {
+        rt_st80(a + 28u + i * 10u, c->st[(c->ftop + i) & 7u]);
+    }
+    rt_fninit(c);
+}
+
+void rt_frstor(Ctx *c, uint32_t a) {
+    rt_fldenv(c, a);
+    for (uint32_t i = 0; i < 8u; i++) {
+        c->st[(c->ftop + i) & 7u] = rt_ld80(a + 28u + i * 10u);
+    }
+}
+
+static double round_by_fcw(const Ctx *c, double v) {
+    uint32_t rc = (c->fcw >> 10) & 3u;
+    switch (rc) {
+        case 0u: return nearbyint(v);
+        case 1u: return floor(v);
+        case 2u: return ceil(v);
+        default: return trunc(v);
+    }
+}
+
+int64_t rt_fist64_slow(const Ctx *c, double v) {
+    if (isnan(v) || v >= 9223372036854775808.0 || v < -9223372036854775808.0) {
+        return (int64_t)0x8000000000000000ULL;
+    }
+    return (int64_t)round_by_fcw(c, v);
+}
+
+int32_t rt_fist32_slow(const Ctx *c, double v) {
+    if (isnan(v) || v >= 2147483648.0 || v < -2147483648.0) {
+        return (int32_t)0x80000000u;
+    }
+    return (int32_t)round_by_fcw(c, v);
+}
+
+int16_t rt_fist16_slow(const Ctx *c, double v) {
+    if (isnan(v) || v >= 32768.0 || v < -32768.0) {
+        return (int16_t)0x8000u;
+    }
+    return (int16_t)round_by_fcw(c, v);
+}
+
+uint32_t rt_rcl(uint32_t d, uint32_t n, int bits, int *cf, int *of) {
+    uint32_t mask = (bits == 32) ? 0xFFFFFFFFu : ((1u << bits) - 1u);
+    uint32_t cnt = n % (uint32_t)(bits + 1);
+    uint32_t val = d & mask;
+    int carry = cf ? (*cf & 1) : 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        int msb = (int)((val >> (bits - 1)) & 1u);
+        val = ((val << 1) | (uint32_t)carry) & mask;
+        carry = msb;
+    }
+    if (cf) *cf = carry;
+    if (of && cnt == 1u) *of = (int)(((val >> (bits - 1)) & 1u) ^ (uint32_t)carry);
+    return val;
+}
+
+uint32_t rt_rcr(uint32_t d, uint32_t n, int bits, int *cf, int *of) {
+    uint32_t mask = (bits == 32) ? 0xFFFFFFFFu : ((1u << bits) - 1u);
+    uint32_t cnt = n % (uint32_t)(bits + 1);
+    uint32_t val = d & mask;
+    int carry = cf ? (*cf & 1) : 0;
+    if (of && cnt == 1u) *of = (int)(((val >> (bits - 1)) & 1u) ^ (uint32_t)carry);
+    for (uint32_t i = 0; i < cnt; i++) {
+        int lsb = (int)(val & 1u);
+        val = (val >> 1) | ((uint32_t)carry << (bits - 1));
+        carry = lsb;
+    }
+    if (cf) *cf = carry;
+    return val;
+}
+
+void rt_copy_fwd(uint8_t *d, const uint8_t *s, uint32_t b) {
+    if (d && s && b) memmove(d, s, b);
+}
+
+void rt_fill_fwd(uint8_t *d, uint32_t v, uint32_t b) {
+    if (d && b) memset(d, (int)(v & 0xFFu), b);
+}
+
+/* ---- Guest setjmp / longjmp Bridge ---- */
+#define MAX_JMPBUFS 64
+static uint32_t g_jmp_guest[MAX_JMPBUFS];
+static jmp_buf  g_jmp_host[MAX_JMPBUFS];
+static uint32_t g_jmp_count = 0;
+
+jmp_buf *rt_jmpbuf(uint32_t guest_buf) {
+    for (uint32_t i = 0; i < g_jmp_count; i++) {
+        if (g_jmp_guest[i] == guest_buf) return &g_jmp_host[i];
+    }
+    uint32_t idx = (g_jmp_count < MAX_JMPBUFS) ? g_jmp_count++ : (MAX_JMPBUFS - 1u);
+    g_jmp_guest[idx] = guest_buf;
+    return &g_jmp_host[idx];
+}
+
+void rt_longjmp(Ctx *c, uint32_t guest_buf) {
+    (void)c;
+    for (uint32_t i = 0; i < g_jmp_count; i++) {
+        if (g_jmp_guest[i] == guest_buf) {
+            longjmp(g_jmp_host[i], 1);
+        }
+    }
+    igi2_logf("FATAL", "rt_longjmp target 0x%08X not found", (unsigned)guest_buf);
+    exit(1);
+}
+
+/* ---- Diagnostic & Fault Hooks ---- */
 void rt_unimplemented(Ctx *c, uint32_t eip, const char *insn) {
     (void)c;
     if (!seen_before(g_seen_icall, &g_seen_icall_n, eip)) {
@@ -256,13 +496,40 @@ void rt_unimplemented(Ctx *c, uint32_t eip, const char *insn) {
     }
 }
 
+void rt_x87_mismatch(Ctx *c, uint32_t addr, uint32_t expect) {
+    (void)c;
+    if (!seen_before(g_seen_icall, &g_seen_icall_n, addr ^ 0x87000000u)) {
+        igi2_logf("X87_MISMATCH", "addr=0x%08X expect=%u", (unsigned)addr, (unsigned)expect);
+    }
+}
+
+void rt_probe(Ctx *c, uint32_t func) {
+    (void)c;
+    (void)func;
+}
+
+void rt_divide_error(Ctx *c, uint32_t addr) {
+    (void)c;
+    if (!seen_before(g_seen_icall, &g_seen_icall_n, addr ^ 0xD1000000u)) {
+        igi2_logf("DIV_ZERO", "addr=0x%08X", (unsigned)addr);
+    }
+}
+
+void rt_noreturn(Ctx *c, uint32_t addr) {
+    (void)c;
+    igi2_logf("NORETURN", "addr=0x%08X", (unsigned)addr);
+}
+
+/* ---- Entrypoint Launcher ---- */
 void igi2_run_entrypoint(uint32_t entry_va) {
     Ctx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.fcw = 0x037Fu;
+
     /* Allocate 2 MB guest stack */
     uint32_t stack_base = guest_virt_alloc(0x200000u);
     ctx.r[4] = stack_base + 0x1FFF00u;
+
     /* Allocate 4 KB TEB/TIB at fs_base */
     ctx.fs_base = guest_virt_alloc(0x1000u);
     igi2_wr32(ctx.fs_base + 0x18u, ctx.fs_base);
@@ -274,7 +541,7 @@ void igi2_run_entrypoint(uint32_t entry_va) {
     igi2_wr32(ctx.r[4], 0u);
 
     igi2_init_iat_thunks();
-    printf("[IGI2-RT] Jumping to entry point 0x%08X (ESP=0x%08X)\n",
-           (unsigned)entry_va, (unsigned)ctx.r[4]);
+    igi2_logf("BOOT", "Jumping to entry 0x%08X (ESP=0x%08X)",
+              (unsigned)entry_va, (unsigned)ctx.r[4]);
     rt_dispatch(&ctx, entry_va);
 }
