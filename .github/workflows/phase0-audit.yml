@@ -1,0 +1,33 @@
+name: Phase 0 - IGI2 PE Audit
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'tools/audit_pe.py'
+      - 'gamedata/**'
+      - '*.exe'
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python & pefile
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install pefile
+        run: pip install pefile
+
+      - name: Run IGI2 PE Audit
+        run: python3 tools/audit_pe.py
+
+      - name: Upload Audit Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: igi2-pe-audit-report
+          path: pe_audit_report.txt
