@@ -32,6 +32,7 @@ jobs:
       - name: Configure and build igi2.elf
         run: |
           export PS3DEV=/opt/ps3dk-src/stage/ps3dev
+          export PS3DK=/opt/ps3dk-src/stage/ps3dev/ps3dk
           export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$PATH"
           cmake -S . -B build \
             -DCMAKE_C_COMPILER="$PS3DEV/ppu/bin/ppu-gcc" \
@@ -44,6 +45,7 @@ jobs:
       - name: Build EBOOT.BIN, PARAM.SFO and IGI200000.pkg
         run: |
           export PS3DEV=/opt/ps3dk-src/stage/ps3dev
+          export PS3DK=/opt/ps3dk-src/stage/ps3dev/ps3dk
           mkdir -p pkg_root/USRDIR
           "$PS3DEV/bin/make_self" build/igi2.elf pkg_root/USRDIR/EBOOT.BIN
           python3 - << 'EOF'
