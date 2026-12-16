@@ -75,8 +75,6 @@ static uint32_t read_le32(const uint8_t *p) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-/* Copies only raw PE headers & initialized section bytes into guest RAM.
- * The 127.78 MB zero-initialized .data BSS stays UNALLOCATED until touched! */
 int guest_mem_load_pe(const char *exe_path) {
     FILE *f = fopen(exe_path, "rb");
     if (!f) {
@@ -96,12 +94,10 @@ int guest_mem_load_pe(const char *exe_path) {
     uint32_t img_base = read_le32(hdr + pe_off + 24 + 28);
     uint32_t hdr_sz   = read_le32(hdr + pe_off + 24 + 60);
 
-    /* Copy PE headers */
     for (uint32_t i = 0; i < hdr_sz && i < sizeof(hdr); i++) {
         WR8(img_base + i, hdr[i]);
     }
 
-    /* Copy ONLY raw initialized bytes of each section (skip zero BSS!) */
     uint32_t sec_off = pe_off + 24 + opt_sz;
     uint8_t *tmp = (uint8_t *)malloc(65536);
     if (!tmp) { fclose(f); return -3; }
@@ -142,14 +138,14 @@ uint32_t guest_virt_alloc(uint32_t size) {
 }
 
 void guest_virt_free(uint32_t va) {
-    (void)va; /* Phase 1 bump allocator; upgrade to free-list in Phase 2 */
+    (void)va;
 }
 
 void guest_mem_log_stats(const char *tag) {
     char buf[256];
 #ifdef __lv2ppu__
     sys_memory_info_t info;
-    sysMemoryGetUserMemorySize(&info);
+    sys_memory_get_user_memory_size(&info);
     snprintf(buf, sizeof(buf),
              "[%s] guest_committed=%u MB | ps3_xdr_free=%u MB / total=%u MB",
              tag, g_guest_committed_pages,
