@@ -7,7 +7,80 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#include "recomp.h"
+#include <stdarg.h>
+
+#define IGI2_BOOT_LOG_PATH "/dev_hdd0/game/IGI200000/USRDIR/igi2_boot.log"
+static FILE *g_log_fp = NULL;
+
+void igi2_logf(const char *tag, const char *fmt, ...) {
+    if (!g_log_fp) {
+        g_log_fp = fopen(IGI2_BOOT_LOG_PATH, "a");
+    }
+    va_list ap;
+    if (g_log_fp) {
+        fprintf(g_log_fp, "[%s] ", tag ? tag : "IGI2");
+        va_start(ap, fmt);
+        vfprintf(g_log_fp, fmt, ap);
+        va_end(ap);
+        fputc('\n', g_log_fp);
+        fflush(g_log_fp);
+    }
+    printf("[%s] ", tag ? tag : "IGI2");
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    putchar('\n');
+}
+
+#define MAX_SEEN_MISS 64
+static uint32_t g_seen_icall[MAX_SEEN_MISS];
+static uint32_t g_seen_icall_n = 0;
+static uint32_t g_seen_imp[MAX_SEEN_MISS];
+static uint32_t g_seen_imp_n = 0;
+
+static int seen_before(uint32_t *arr, uint32_t *cnt, uint32_t key) {
+    for (uint32_t i = 0; i < *cnt; i++) {
+        if (arr[i] == key) return 1;
+    }
+    if (*cnt < MAX_SEEN_MISS) arr[(*cnt)++] = key;
+    return 0;
+}
+
+/* Exact ABI from recomp_cache/include/recomp.h (self-contained to avoid Stage-1 header clash) */
+typedef struct Ctx {
+    uint32_t r[8];
+    uint32_t df;
+    uint32_t eflags_extra;
+    uint32_t fs_base;
+    double st[8];
+    uint32_t ftop;
+    uint32_t fcw;
+    uint32_t fsw;
+} Ctx;
+
+typedef void (*GuestFn)(Ctx *c);
+typedef uint64_t (*GuestFastFn)(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax);
+
+typedef struct GuestFunc {
+    uint32_t addr;
+    GuestFn fn;
+    GuestFastFn fast;
+} GuestFunc;
+
+typedef struct GuestImport {
+    uint32_t slot;
+    const char *dll;
+    const char *name;
+    GuestFn fn;
+} GuestImport;
+
+extern const GuestFunc   g_guest_funcs[];
+extern const uint32_t    g_guest_func_count;
+extern const GuestFunc   g_guest_func_hash[];
+extern const uint32_t    g_guest_func_hash_mask;
+#define GUEST_FUNC_HASH(a) (((a) * 0x9E3779B1u) >> 16)
+extern const GuestImport g_guest_imports[];
+extern const uint32_t    g_guest_import_count;
 
 /* ---- Sparse Guest RAM (runtime/src/guest_mem.c) ---- */
 extern uint8_t  igi2_rd8(uint32_t addr);
@@ -73,8 +146,9 @@ static int dispatch_iat_thunk(Ctx *c, uint32_t va) {
     }
 
     if (!handled) {
-        printf("[IGI2-RT] Unhandled import %s!%s\n",
-               imp->dll ? imp->dll : "?", imp->name ? imp->name : "?");
+        if (!seen_before(g_seen_imp, &g_seen_imp_n, idx)) {
+            igi2_logf("IMPORT_MISS", "%s!%s (va=0x%08X)", imp->dll ? imp->dll : "?", imp->name ? imp->name : "?", (unsigned)va);
+        }
         eax_out = 0;
         esp_io += 4u; /* pop return address safely */
     }
@@ -135,7 +209,9 @@ void rt_dispatch(Ctx *c, uint32_t target) {
         return;
     }
 
-    printf("[IGI2-RT] Unresolved indirect target 0x%08X\n", (unsigned)target);
+    if (!seen_before(g_seen_icall, &g_seen_icall_n, target)) {
+        igi2_logf("ICALL_MISS", "target=0x%08X esp=0x%08X", (unsigned)target, (unsigned)c->r[4]);
+    }
     c->r[4] += 4u; /* pop return address */
 }
 
@@ -175,7 +251,9 @@ void rt_rdtsc(Ctx *c) {
 
 void rt_unimplemented(Ctx *c, uint32_t eip, const char *insn) {
     (void)c;
-    printf("[IGI2-RT] Unimplemented insn at 0x%08X: %s\n", (unsigned)eip, insn ? insn : "?");
+    if (!seen_before(g_seen_icall, &g_seen_icall_n, eip)) {
+        igi2_logf("UNIMP_INSN", "eip=0x%08X insn=%s", (unsigned)eip, insn ? insn : "?");
+    }
 }
 
 void igi2_run_entrypoint(uint32_t entry_va) {
