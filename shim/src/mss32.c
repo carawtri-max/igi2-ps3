@@ -108,12 +108,11 @@ static float u32_to_f32(uint32_t u) {
     return f;
 }
 
-/* ---- 48 kHz Stereo Software Mixer (called by PS3 audio thread) ---- */
+/* ---- 48 kHz Stereo Float Software Mixer (called directly by PS3 cellAudio thread) ---- */
 void mss32_mix_block(float *out_lr, uint32_t frames) {
     memset(out_lr, 0, frames * 2u * sizeof(float));
     if (!g_mss_started) return;
 
-    /* Mix 2D + 3D voices */
     for (int pass = 0; pass < 2; pass++) {
         MssVoice *arr = (pass == 0) ? g_v2d : g_v3d;
         int count = (pass == 0) ? MSS_MAX_2D : MSS_MAX_3D;
@@ -169,15 +168,22 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
         }
     }
 
-    /* Soft clip */
     for (uint32_t i = 0; i < frames * 2u; i++) {
         if (out_lr[i] > 1.0f) out_lr[i] = 1.0f;
         else if (out_lr[i] < -1.0f) out_lr[i] = -1.0f;
     }
 }
 
-/* ---- Master Dispatcher for All 46 mss32.dll Imports ---- */
-int mss32_dispatch(const char *name, const uint32_t *a, uint32_t *ret_out) {
+/* ---- Master Dispatcher for All 46 mss32.dll Imports (Exact stdcall io_esp ABI) ---- */
+int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
+    if (!name || !io_esp) return 0;
+    uint32_t esp = *io_esp;
+    uint32_t a[6] = {
+        RD32(esp +  4u), RD32(esp +  8u), RD32(esp + 12u),
+        RD32(esp + 16u), RD32(esp + 20u), RD32(esp + 24u)
+    };
+    const char *at = strrchr(name, '@');
+    uint32_t arg_bytes = at ? (uint32_t)atoi(at + 1) : 0u;
     uint32_t r = 0;
 
     if (!strcmp(name, "_AIL_startup@0")) {
@@ -194,7 +200,7 @@ int mss32_dispatch(const char *name, const uint32_t *a, uint32_t *ret_out) {
     } else if (!strcmp(name, "_AIL_set_redist_directory@4")) {
         r = a[0];
     } else if (!strcmp(name, "_AIL_open_digital_driver@16")) {
-        r = 0xD1600001u; /* Non-null HDIGDRIVER handle */
+        r = 0xD1600001u;
     } else if (!strcmp(name, "_AIL_allocate_sample_handle@4")) {
         for (int i = 0; i < MSS_MAX_2D; i++) {
             if (!g_v2d[i].used) {
@@ -252,9 +258,7 @@ int mss32_dispatch(const char *name, const uint32_t *a, uint32_t *ret_out) {
     } else if (!strcmp(name, "_AIL_set_named_sample_file@20")) {
         MssVoice *v = get_2d(a[0]);
         if (v) { v->guest_addr = a[2]; v->byte_len = a[3]; v->pos_frames = 0.0; r = 1; }
-    }
-    /* ---- 3D Provider & 3D Voices ---- */
-    else if (!strcmp(name, "_AIL_enumerate_3D_providers@12")) {
+    } else if (!strcmp(name, "_AIL_enumerate_3D_providers@12")) {
         uint32_t idx = a[0] ? RD32(a[0]) : 1u;
         if (idx == 0u) {
             WR32(a[0], 1u);
@@ -264,11 +268,11 @@ int mss32_dispatch(const char *name, const uint32_t *a, uint32_t *ret_out) {
             r = 0;
         }
     } else if (!strcmp(name, "_AIL_open_3D_provider@4")) {
-        r = 0; /* M3D_NOERR */
+        r = 0;
     } else if (!strcmp(name, "_AIL_close_3D_provider@4")) {
         r = 0;
     } else if (!strcmp(name, "_AIL_3D_speaker_type@4")) {
-        r = 2; /* AIL_3D_2_SPEAKER */
+        r = 2;
     } else if (!strcmp(name, "_AIL_set_3D_speaker_type@8")) {
         r = 0;
     } else if (!strcmp(name, "_AIL_allocate_3D_sample_handle@4")) {
@@ -293,7 +297,6 @@ int mss32_dispatch(const char *name, const uint32_t *a, uint32_t *ret_out) {
     } else if (!strcmp(name, "_AIL_set_3D_sample_info@8")) {
         MssVoice *v = get_3d(a[0]);
         if (v && a[1]) {
-            /* AILSOUNDINFO: format(+0), data_ptr(+4), data_len(+8), rate(+12), bits(+16), channels(+20) */
             v->guest_addr = RD32(a[1] + 4u);
             v->byte_len   = RD32(a[1] + 8u);
             v->rate       = RD32(a[1] + 12u);
@@ -339,9 +342,7 @@ int mss32_dispatch(const char *name, const uint32_t *a, uint32_t *ret_out) {
     } else if (!strcmp(name, "_AIL_3D_sample_status@4")) {
         MssVoice *v = get_3d(a[0]);
         r = v ? v->status : MSS_SMP_DONE;
-    }
-    /* ---- Music Streams (_AIL_open_stream etc.) ---- */
-    else if (!strcmp(name, "_AIL_open_stream@12")) {
+    } else if (!strcmp(name, "_AIL_open_stream@12")) {
         char wpath[256], ppath[512];
         read_guest_cstr(a[1], wpath, sizeof(wpath));
         map_ps3_path(wpath, ppath, sizeof(ppath));
@@ -378,9 +379,10 @@ int mss32_dispatch(const char *name, const uint32_t *a, uint32_t *ret_out) {
         MssStream *s = get_stream(a[0]);
         r = s ? s->status : MSS_SMP_DONE;
     } else {
-        return 0; /* Not matched */
+        return 0;
     }
 
-    if (ret_out) *ret_out = r;
+    if (out_eax) *out_eax = r;
+    *io_esp += 4u + arg_bytes;
     return 1;
 }
