@@ -5,8 +5,7 @@
  * on first write (zero-page fast path on untouched reads). Prevents IGI 2's
  * 127.78 MB zero-BSS tail from exhausting PS3's 256 MB XDR RAM.
  *
- * All multi-byte reads/writes are explicit little-endian and cross-page safe
- * for Cell PPU (big-endian PowerPC64).
+ * Exports g_guest_pages[4096] and guest_page_fault() for libigi2_recomp.a (igi2_gptr).
  */
 
 #include "recomp.h"
@@ -14,14 +13,37 @@
 #include <string.h>
 #include <stdio.h>
 
-static uint8_t *g_pages[GUEST_NUM_PAGES];
+/* Exported directly for libigi2_recomp.a inline igi2_gptr() */
+uint8_t *g_guest_pages[GUEST_NUM_PAGES];
 static uint32_t g_committed_pages = 0;
 static uint32_t g_heap_cursor = IGI2_HEAP_BASE;
 
+uint8_t *guest_page_fault(uint32_t page_idx) {
+    if (page_idx >= GUEST_NUM_PAGES) {
+        page_idx >>= GUEST_PAGE_SHIFT;
+    }
+    if (g_guest_pages[page_idx]) return g_guest_pages[page_idx];
+    if (g_committed_pages >= GUEST_MAX_PHYS_MB) {
+        printf("[IGI2-MEM] OOM: reached %u MB cap (page=0x%03X)\n",
+               (unsigned)GUEST_MAX_PHYS_MB, (unsigned)page_idx);
+        return g_guest_pages[0];
+    }
+    uint8_t *p = (uint8_t *)calloc(1u, GUEST_PAGE_SIZE);
+    if (!p) {
+        printf("[IGI2-MEM] calloc failed for 1 MB page 0x%03X\n", (unsigned)page_idx);
+        return g_guest_pages[0];
+    }
+    g_guest_pages[page_idx] = p;
+    g_committed_pages++;
+    return p;
+}
+
 int guest_mem_init(void) {
-    memset(g_pages, 0, sizeof(g_pages));
+    memset(g_guest_pages, 0, sizeof(g_guest_pages));
     g_committed_pages = 0;
     g_heap_cursor = IGI2_HEAP_BASE;
+    /* Pre-allocate page 0 as safe zeroed guard page */
+    guest_page_fault(0u);
     guest_mem_log_stats("init");
     return 0;
 }
@@ -32,32 +54,15 @@ void guest_mem_log_stats(const char *tag) {
            (unsigned)GUEST_MAX_PHYS_MB, (unsigned)g_heap_cursor);
 }
 
-static uint8_t *guest_page_fault(uint32_t page_idx) {
-    if (g_pages[page_idx]) return g_pages[page_idx];
-    if (g_committed_pages >= GUEST_MAX_PHYS_MB) {
-        printf("[IGI2-MEM] OOM: reached %u MB cap (page=0x%03X)\n",
-               (unsigned)GUEST_MAX_PHYS_MB, (unsigned)page_idx);
-        return NULL;
-    }
-    uint8_t *p = (uint8_t *)calloc(1u, GUEST_PAGE_SIZE);
-    if (!p) {
-        printf("[IGI2-MEM] calloc failed for 1 MB page 0x%03X\n", (unsigned)page_idx);
-        return NULL;
-    }
-    g_pages[page_idx] = p;
-    g_committed_pages++;
-    return p;
-}
-
 uint8_t igi2_rd8(uint32_t addr) {
-    uint8_t *p = g_pages[addr >> GUEST_PAGE_SHIFT];
+    uint8_t *p = g_guest_pages[addr >> GUEST_PAGE_SHIFT];
     return p ? p[addr & GUEST_PAGE_MASK] : 0u;
 }
 
 uint16_t igi2_rd16(uint32_t addr) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     if (off <= GUEST_PAGE_SIZE - 2u) {
-        uint8_t *p = g_pages[addr >> GUEST_PAGE_SHIFT];
+        uint8_t *p = g_guest_pages[addr >> GUEST_PAGE_SHIFT];
         if (!p) return 0u;
         return (uint16_t)p[off] | ((uint16_t)p[off + 1u] << 8);
     }
@@ -67,7 +72,7 @@ uint16_t igi2_rd16(uint32_t addr) {
 uint32_t igi2_rd32(uint32_t addr) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     if (off <= GUEST_PAGE_SIZE - 4u) {
-        uint8_t *p = g_pages[addr >> GUEST_PAGE_SHIFT];
+        uint8_t *p = g_guest_pages[addr >> GUEST_PAGE_SHIFT];
         if (!p) return 0u;
         return (uint32_t)p[off] |
                ((uint32_t)p[off + 1u] << 8) |
@@ -88,7 +93,7 @@ uint64_t igi2_rd64(uint32_t addr) {
 
 void igi2_wr8(uint32_t addr, uint8_t val) {
     uint32_t idx = addr >> GUEST_PAGE_SHIFT;
-    uint8_t *p = g_pages[idx];
+    uint8_t *p = g_guest_pages[idx];
     if (!p) {
         if (val == 0u) return; /* zero write to unmapped page is a no-op */
         p = guest_page_fault(idx);
@@ -101,7 +106,7 @@ void igi2_wr16(uint32_t addr, uint16_t val) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     if (off <= GUEST_PAGE_SIZE - 2u) {
         uint32_t idx = addr >> GUEST_PAGE_SHIFT;
-        uint8_t *p = g_pages[idx];
+        uint8_t *p = g_guest_pages[idx];
         if (!p) {
             if (val == 0u) return;
             p = guest_page_fault(idx);
@@ -119,7 +124,7 @@ void igi2_wr32(uint32_t addr, uint32_t val) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     if (off <= GUEST_PAGE_SIZE - 4u) {
         uint32_t idx = addr >> GUEST_PAGE_SHIFT;
-        uint8_t *p = g_pages[idx];
+        uint8_t *p = g_guest_pages[idx];
         if (!p) {
             if (val == 0u) return;
             p = guest_page_fault(idx);
