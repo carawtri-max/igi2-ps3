@@ -28,6 +28,9 @@ jobs:
             exit 1
           fi
           ls -lh recomp_cache/libigi2_recomp.a
+          ls -la recomp_cache recomp_cache/include 2>/dev/null || true
+          echo "=== igi2_gptr in cached recomp.h ==="
+          grep -n -C 15 "igi2_gptr" recomp_cache/include/recomp.h 2>/dev/null || true
 
       - name: Compile RSX Shaders (NV40 asm)
         run: |
@@ -59,6 +62,10 @@ jobs:
             -DPREBUILT_RECOMP_LIB="$PWD/recomp_cache/libigi2_recomp.a"
           cmake --build build -j4
           "$PS3DEV/ppu/bin/ppu-size" build/igi2.elf
+          echo "=== Disasm igi2_gptr ==="
+          "$PS3DEV/ppu/bin/ppu-objdump" -d --disassemble=igi2_gptr build/igi2.elf | head -n 40 || true
+          echo "=== Disasm f_0065DDED (first 50 insns) ==="
+          "$PS3DEV/ppu/bin/ppu-objdump" -d --disassemble=f_0065DDED build/igi2.elf | head -n 60 || true
 
       - name: Build NPDRM EBOOT.BIN, PARAM.SFO and IGI200000.pkg
         run: |
