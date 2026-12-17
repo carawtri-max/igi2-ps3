@@ -39,6 +39,8 @@ static uint32_t g_seen_icall[MAX_SEEN_MISS];
 static uint32_t g_seen_icall_n = 0;
 static uint32_t g_seen_imp[MAX_SEEN_MISS];
 static uint32_t g_seen_imp_n = 0;
+static uint32_t g_api_trace_n = 0;
+#define MAX_API_TRACE 80u
 
 static int seen_before(uint32_t *arr, uint32_t *cnt, uint32_t key) {
     for (uint32_t i = 0; i < *cnt; i++) {
@@ -127,7 +129,11 @@ uint32_t g_current_thunk = 0;
 #define IAT_THUNK_BASE 0x7F000000u
 #define IAT_THUNK_END  0x7F0FFFFFu
 
+static int g_iat_bound = 0;
+
 void igi2_init_iat_thunks(void) {
+    if (g_iat_bound) return;
+    g_iat_bound = 1;
     for (uint32_t i = 0; i < g_guest_import_count; i++) {
         uint32_t slot = g_guest_imports[i].slot;
         if (slot) {
@@ -142,7 +148,8 @@ void igi2_init_iat_thunks(void) {
 
 static int route_import_by_name(Ctx *c, const char *dll, const char *name, uint32_t tag_va) {
     uint32_t eax_out = c->r[0];
-    uint32_t esp_io  = c->r[4];
+    uint32_t esp_in  = c->r[4];
+    uint32_t esp_io  = esp_in;
     int handled = 0;
 
     if (dll && (strcmp(dll, "mss32.dll") == 0 || strcmp(dll, "MSS32.DLL") == 0)) {
@@ -157,10 +164,16 @@ static int route_import_by_name(Ctx *c, const char *dll, const char *name, uint3
         if (!seen_before(g_seen_imp, &g_seen_imp_n, key)) {
             igi2_logf("IMPORT_MISS", "%s!%s (va=0x%08X esp=0x%08X)",
                       dll ? dll : "?", name ? name : "?",
-                      (unsigned)tag_va, (unsigned)c->r[4]);
+                      (unsigned)tag_va, (unsigned)esp_in);
         }
         eax_out = 0;
         esp_io += 4u; /* pop return address safely */
+    } else if (g_api_trace_n < MAX_API_TRACE) {
+        g_api_trace_n++;
+        igi2_logf("API", "#%u %s!%s -> eax=0x%08X esp:0x%08X->0x%08X",
+                  (unsigned)g_api_trace_n,
+                  dll ? dll : "?", name ? name : "?",
+                  (unsigned)eax_out, (unsigned)esp_in, (unsigned)esp_io);
     }
     c->r[0] = eax_out;
     c->r[4] = esp_io;
@@ -224,11 +237,11 @@ void rt_dispatch(Ctx *c, uint32_t target) {
 
     /* 3. Dynamic GetProcAddress thunks (Direct3DCreate8 / DirectInput8Create) */
     if (target == 0x7F0F0001u) {
-        win32_dispatch("d3d8.dll", "Direct3DCreate8", &c->r[4], &c->r[0]);
+        route_import_by_name(c, "d3d8.dll", "Direct3DCreate8", target);
         return;
     }
     if (target == 0x7F0F0002u) {
-        win32_dispatch("dinput8.dll", "DirectInput8Create", &c->r[4], &c->r[0]);
+        route_import_by_name(c, "dinput8.dll", "DirectInput8Create", target);
         return;
     }
 
@@ -633,4 +646,6 @@ void igi2_run_entrypoint(uint32_t entry_va) {
     igi2_logf("BOOT", "Jumping to entry 0x%08X (ESP=0x%08X)",
               (unsigned)entry_va, (unsigned)ctx.r[4]);
     rt_dispatch(&ctx, entry_va);
+    igi2_logf("BOOT", "Entry returned (eax=0x%08X esp=0x%08X api_calls=%u)",
+              (unsigned)ctx.r[0], (unsigned)ctx.r[4], (unsigned)g_api_trace_n);
 }
