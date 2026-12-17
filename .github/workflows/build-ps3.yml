@@ -63,6 +63,42 @@ jobs:
 
           mkdir -p recomp_out recomp_cache/include
           python3 /tmp/igi-recomp/tools/recomp/gen.py igi2.exe recomp_out
+
+          python3 - << 'EOF'
+          import glob, re
+          total_fixed = 0
+          for path in sorted(glob.glob("recomp_out/funcs_*.c")):
+              src = open(path).read()
+              parts = re.split(r'(?m)(?=^(?:static\s+)?(?:void|uint32_t|int)\s+(?:f|ff)_[0-9A-Fa-f]+\w*\s*\()', src)
+              out = []
+              changed = False
+              for chunk in parts:
+                  m = re.match(r'^(?:static\s+)?(void|uint32_t|int)\s+(?:f|ff)_[0-9A-Fa-f]+\w*\s*\(([^\n)]*)', chunk)
+                  if not m:
+                      out.append(chunk)
+                      continue
+                  ret_type, params = m.group(1), m.group(2)
+                  used = set(re.findall(r'\bgoto\s+(L_[0-9A-Fa-f]+)\s*;', chunk))
+                  defined = set(re.findall(r'\b(L_[0-9A-Fa-f]+)\s*:', chunk))
+                  missing = sorted(used - defined)
+                  if missing:
+                      idx = chunk.rfind('\n}')
+                      if idx != -1:
+                          ret_stmt = "return;" if ret_type == "void" else "return 0;"
+                          ctx_arg = "c" if "Ctx *c" in params else "0"
+                          inject = "\n" + "\n".join(
+                              f'{lbl}: rt_unimplemented({ctx_arg}, 0x{lbl[2:]}u, "missing_label"); {ret_stmt}'
+                              for lbl in missing
+                          )
+                          chunk = chunk[:idx] + inject + chunk[idx:]
+                          total_fixed += len(missing)
+                          changed = True
+                  out.append(chunk)
+              if changed:
+                  open(path, "w").write("".join(out))
+          print(f"[SANITIZE] Auto-stubbed {total_fixed} missing goto labels across recomp_out/funcs_*.c")
+          EOF
+
           cp -r /tmp/igi-recomp/runtime/include/* recomp_cache/include/
 
           cat << 'EOF' >> recomp_cache/include/recomp.h
@@ -228,7 +264,7 @@ jobs:
           find recomp_out -maxdepth 1 -name '*.c' | sort | xargs -P4 -I{} bash -c '
             src="$1"
             base=$(basename "$src" .c)
-            "$PS3DEV/ppu/bin/ppu-gcc" -O2 -std=c11 -Wno-unused-variable -Wno-unused-function -I./recomp_cache/include -I./recomp_out -c "$src" -o "recomp_obj/${base}.o"
+            "$PS3DEV/ppu/bin/ppu-gcc" -O2 -std=c11 -Wno-unused-variable -Wno-unused-function -Wno-unused-label -I./recomp_cache/include -I./recomp_out -c "$src" -o "recomp_obj/${base}.o"
           ' _ {}
 
           "$PS3DEV/ppu/bin/ppu-ar" rcs recomp_cache/libigi2_recomp.a recomp_obj/*.o
