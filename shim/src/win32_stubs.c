@@ -1,14 +1,14 @@
 /*
  * shim/src/win32_stubs.c - Win32 API Shim for I.G.I.-2: Covert Strike (PS3)
  *
- * Includes Day-1 PS3 Case-Insensitive File Resolver:
- *   - Converts '\' -> '/', strips drive letters / ".\" / "LOCAL:" / "COMMON:"
- *   - Searches both /dev_hdd0/game/IGI200000/USRDIR/pc/ and USRDIR/
- *   - Walks directories with opendir() + case-insensitive match (fixes English/english, .qvm, .lod)
- *   - Full FindFirstFileA / FindNextFileA wildcard matching (languages, *.qvm, *.res)
- *   - Exact PS3 wall-clock QPC/QPF/timeGetTime/GetTickCount (no Jones slow-mo)
- *   - MSVC 6.0 CRT, TLS, Registry, GDI32, OLE32, Winsock, Version & WinInet stubs
- *   - Logs missing files to /dev_hdd0/game/IGI200000/USRDIR/igi2_boot.log
+ * Includes:
+ *   - Day-1 PS3 Case-Insensitive File Resolver + FindFirstFileA wildcard matcher
+ *   - Exact MSVC 6.0 CRT startup (GetStringTypeW 4-arg fix, LCMapStringW, GetLocaleInfoA,
+ *     GetEnvironmentStringsW, HeapSize/HeapReAlloc tracking)
+ *   - CreateMutexA / Event / CriticalSection / TLS / Registry / File I/O
+ *   - MessageBoxA/W logging directly to igi2_boot.log
+ *   - Exact PS3 wall-clock QPC/QPF/timeGetTime/GetTickCount
+ *   - USER32, GDI32, ADVAPI32, WINMM, OLE32, VERSION, WSOCK32, WININET, D3D8, DINPUT8
  */
 
 #include <stdint.h>
@@ -48,12 +48,55 @@ extern void     ps3_poll_input(void);
 
 static uint32_t g_last_err = 0;
 
-/* ---- MSVC6 CRT, TLS, Env & Registry State ---- */
+/* ---- MSVC6 CRT, TLS, Env, Heap & Handle State ---- */
 #define MAX_TLS_SLOTS 64
 static uint32_t g_tls_vals[MAX_TLS_SLOTS];
 static uint8_t  g_tls_used[MAX_TLS_SLOTS];
 static uint32_t g_env_va = 0;
+static uint32_t g_cmdline_va = 0;
 static uint32_t g_std_handles[3] = { 0x100u, 0x101u, 0x102u };
+static uint32_t g_next_sync_handle = 0x55550001u;
+static uint32_t g_main_hwnd = 0x00010001u;
+static uint32_t g_main_hdc  = 0x00020001u;
+static uint32_t g_wndproc_va = 0;
+
+/* Track HeapAlloc sizes for HeapSize / HeapReAlloc */
+#define MAX_HEAP_TRACK 4096
+typedef struct { uint32_t va; uint32_t sz; } HeapRec;
+static HeapRec g_heap_recs[MAX_HEAP_TRACK];
+static uint32_t g_heap_rec_n = 0;
+
+static uint32_t heap_alloc_tracked(uint32_t flags, uint32_t sz) {
+    uint32_t alloc_sz = sz ? sz : 16u;
+    uint32_t va = guest_virt_alloc(alloc_sz);
+    if (!va) return 0u;
+    if (flags & 0x00000008u) { /* HEAP_ZERO_MEMORY */
+        for (uint32_t i = 0; i < alloc_sz; i++) WR8(va + i, 0u);
+    }
+    if (g_heap_rec_n < MAX_HEAP_TRACK) {
+        g_heap_recs[g_heap_rec_n].va = va;
+        g_heap_recs[g_heap_rec_n].sz = alloc_sz;
+        g_heap_rec_n++;
+    }
+    return va;
+}
+
+static uint32_t heap_get_size(uint32_t va) {
+    for (uint32_t i = g_heap_rec_n; i > 0; i--) {
+        if (g_heap_recs[i - 1].va == va) return g_heap_recs[i - 1].sz;
+    }
+    return 0x1000u;
+}
+
+static uint32_t heap_realloc_tracked(uint32_t flags, uint32_t old_va, uint32_t new_sz) {
+    uint32_t old_sz = old_va ? heap_get_size(old_va) : 0u;
+    uint32_t new_va = heap_alloc_tracked(flags, new_sz);
+    if (!new_va) return 0u;
+    uint32_t cp = old_sz < new_sz ? old_sz : new_sz;
+    for (uint32_t i = 0; i < cp; i++) WR8(new_va + i, RD8(old_va + i));
+    if (old_va) guest_virt_free(old_va);
+    return new_va;
+}
 
 /* ---- Guest String Helpers ---- */
 static void rd_cstr(uint32_t addr, char *out, size_t max_len) {
@@ -151,19 +194,19 @@ static void normalize_win_rel(const char *win_path, char *out_rel, size_t max_le
     if (ci_ncmp(p, "igi2/", 5) == 0) p += 5;
     if (ci_ncmp(p, "pc/", 3) == 0)   p += 3;
 
-    snprintf(out_rel, max_len, "%s", p);
+    snprintf(out_rel, max_len, "%.*s", (int)(max_len - 1), p);
 }
 
 static int resolve_ci_under(const char *root, const char *rel, char *out_abs, size_t max_len, int for_write) {
     char cur[512];
-    snprintf(cur, sizeof(cur), "%s", root);
+    snprintf(cur, sizeof(cur), "%.*s", (int)(sizeof(cur) - 1), root);
     if (!rel[0]) {
-        snprintf(out_abs, max_len, "%s", cur);
+        snprintf(out_abs, max_len, "%.*s", (int)(max_len - 1), cur);
         return 1;
     }
 
     char copy[512];
-    snprintf(copy, sizeof(copy), "%s", rel);
+    snprintf(copy, sizeof(copy), "%.*s", (int)(sizeof(copy) - 1), rel);
     char *tok = copy;
     while (*tok) {
         while (*tok == '/') tok++;
@@ -172,21 +215,19 @@ static int resolve_ci_under(const char *root, const char *rel, char *out_abs, si
         if (slash) *slash = 0;
         int is_last = (slash == NULL);
 
-        /* Fast exact check first */
         char exact[1024];
-        snprintf(exact, sizeof(exact), "%s/%s", cur, tok);
+        snprintf(exact, sizeof(exact), "%.480s/%.255s", cur, tok);
         struct stat st;
         if (stat(exact, &st) == 0) {
             snprintf(cur, sizeof(cur), "%.*s", (int)(sizeof(cur) - 1), exact);
         } else {
-            /* Case-insensitive scan via opendir */
             DIR *d = opendir(cur);
             int found = 0;
             if (d) {
                 struct dirent *de;
                 while ((de = readdir(d)) != NULL) {
                     if (ci_cmp(de->d_name, tok) == 0) {
-                        snprintf(exact, sizeof(exact), "%s/%s", cur, de->d_name);
+                        snprintf(exact, sizeof(exact), "%.480s/%.255s", cur, de->d_name);
                         snprintf(cur, sizeof(cur), "%.*s", (int)(sizeof(cur) - 1), exact);
                         found = 1;
                         break;
@@ -196,7 +237,7 @@ static int resolve_ci_under(const char *root, const char *rel, char *out_abs, si
             }
             if (!found) {
                 if (for_write && is_last) {
-                    snprintf(out_abs, max_len, "%s/%s", cur, tok);
+                    snprintf(out_abs, max_len, "%.350s/%.150s", cur, tok);
                     return 1;
                 }
                 return 0;
@@ -205,7 +246,7 @@ static int resolve_ci_under(const char *root, const char *rel, char *out_abs, si
         if (!slash) break;
         tok = slash + 1;
     }
-    snprintf(out_abs, max_len, "%s", cur);
+    snprintf(out_abs, max_len, "%.*s", (int)(max_len - 1), cur);
     return 1;
 }
 
@@ -214,7 +255,7 @@ static int resolve_ps3_path(const char *win_path, char *out_abs, size_t max_len,
     normalize_win_rel(win_path, rel, sizeof(rel));
     if (resolve_ci_under(USRDIR_PC, rel, out_abs, max_len, for_write)) return 1;
     if (resolve_ci_under(USRDIR_BASE, rel, out_abs, max_len, for_write)) return 1;
-    snprintf(out_abs, max_len, "%s/%s", USRDIR_PC, rel);
+    snprintf(out_abs, max_len, "%.120s/%.380s", USRDIR_PC, rel);
     return 0;
 }
 
@@ -263,13 +304,13 @@ static uint32_t win32_create_file(uint32_t lpFileName, uint32_t dwAccess, uint32
 }
 
 static void fill_find_data(uint32_t lpFindData, const char *name, const char *full_dir) {
-    char full[512];
-    snprintf(full, sizeof(full), "%s/%s", full_dir, name);
+    char full[768];
+    snprintf(full, sizeof(full), "%.480s/%.255s", full_dir, name);
     struct stat st;
-    uint32_t attrs = 0x80u; /* FILE_ATTRIBUTE_NORMAL */
+    uint32_t attrs = 0x80u;
     uint32_t sz = 0u;
     if (stat(full, &st) == 0) {
-        if (S_ISDIR(st.st_mode)) attrs = 0x10u; /* FILE_ATTRIBUTE_DIRECTORY */
+        if (S_ISDIR(st.st_mode)) attrs = 0x10u;
         else sz = (uint32_t)st.st_size;
     }
     for (uint32_t i = 0; i < 320u; i++) WR8(lpFindData + i, 0);
@@ -312,7 +353,7 @@ static uint32_t win32_find_first(uint32_t lpPattern, uint32_t lpFindData) {
                 if (!g_finds[i].used) {
                     g_finds[i].used = 1;
                     g_finds[i].dir = d;
-                    snprintf(g_finds[i].dir_path, sizeof(g_finds[i].dir_path), "%s", dir_abs);
+                    snprintf(g_finds[i].dir_path, sizeof(g_finds[i].dir_path), "%.*s", (int)(sizeof(g_finds[i].dir_path) - 1), dir_abs);
                     snprintf(g_finds[i].pat, sizeof(g_finds[i].pat), "%.*s", (int)(sizeof(g_finds[i].pat) - 1), pat);
                     fill_find_data(lpFindData, de->d_name, dir_abs);
                     return FIND_HANDLE_BASE + (uint32_t)i;
@@ -322,7 +363,7 @@ static uint32_t win32_find_first(uint32_t lpPattern, uint32_t lpFindData) {
         }
     }
     closedir(d);
-    g_last_err = 18u; /* ERROR_NO_MORE_FILES */
+    g_last_err = 18u;
     return 0xFFFFFFFFu;
 }
 
@@ -342,17 +383,14 @@ static uint32_t win32_find_next(uint32_t hFind, uint32_t lpFindData) {
     return 0u;
 }
 
-/* ---- Dynamic Library Hooks (d3d8.dll / dinput8.dll) ---- */
-static uint32_t g_cmdline_va = 0;
-
 int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t *out_eax) {
     uint32_t esp = *io_esp;
     uint32_t a1 = RD32(esp + 4u), a2 = RD32(esp + 8u), a3 = RD32(esp + 12u), a4 = RD32(esp + 16u);
     uint32_t a5 = RD32(esp + 20u);
 
     if (ci_cmp(dll, "KERNEL32.dll") == 0) {
-        /* MSVC 6.0 WinMainCRTStartup essentials */
-        if (strcmp(name, "GetVersion") == 0)          { *out_eax = 0x0A280105u; *io_esp += 4u; return 1; } /* WinXP 5.1 */
+        /* ---- Version & Startup ---- */
+        if (strcmp(name, "GetVersion") == 0)          { *out_eax = 0x0A280105u; *io_esp += 4u; return 1; }
         if (strcmp(name, "GetVersionExA") == 0) {
             if (a1) { WR32(a1+4u, 5u); WR32(a1+8u, 1u); WR32(a1+12u, 2600u); WR32(a1+16u, 2u); }
             *out_eax = 1u; *io_esp += 8u; return 1;
@@ -360,6 +398,13 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         if (strcmp(name, "GetStartupInfoA") == 0) {
             if (a1) { for (uint32_t i = 0; i < 68u; i += 4u) WR32(a1 + i, 0u); WR32(a1, 68u); }
             *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "GetCommandLineA") == 0) {
+            if (!g_cmdline_va) {
+                g_cmdline_va = guest_virt_alloc(64u);
+                wr_cstr(g_cmdline_va, "igi2.exe", 64u);
+            }
+            *out_eax = g_cmdline_va; *io_esp += 4u; return 1;
         }
         if (strcmp(name, "GetEnvironmentStrings") == 0 || strcmp(name, "GetEnvironmentStringsA") == 0) {
             if (!g_env_va) {
@@ -369,37 +414,181 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             }
             *out_eax = g_env_va; *io_esp += 4u; return 1;
         }
-        if (strcmp(name, "FreeEnvironmentStringsA") == 0) { *out_eax = 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "GetEnvironmentStringsW") == 0) {
+            /* Return NULL so MSVC6 CRT cleanly falls back to ANSI GetEnvironmentStrings */
+            *out_eax = 0u; *io_esp += 4u; return 1;
+        }
+        if (strcmp(name, "FreeEnvironmentStringsA") == 0 || strcmp(name, "FreeEnvironmentStringsW") == 0) {
+            *out_eax = 1u; *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "GetEnvironmentVariableA") == 0) { *out_eax = 0u; *io_esp += 16u; return 1; }
         if (strcmp(name, "GetACP") == 0 || strcmp(name, "GetOEMCP") == 0) { *out_eax = 1252u; *io_esp += 4u; return 1; }
         if (strcmp(name, "GetCPInfo") == 0) {
             if (a2) { WR32(a2, 1u); WR8(a2+4u, '?'); WR8(a2+5u, 0u); }
             *out_eax = 1u; *io_esp += 12u; return 1;
         }
-        if (strcmp(name, "GetStringTypeA") == 0 || strcmp(name, "GetStringTypeW") == 0) {
-            if (a5) { for (uint32_t i = 0; i < a4; i++) WR16(a5 + i * 2u, 0u); }
+        if (strcmp(name, "GetStringTypeA") == 0) {
+            /* 5 args: Locale, dwInfoType, lpSrcStr, cchSrc, lpCharType */
+            if (a5 && (int32_t)a4 > 0 && a4 < 65536u) {
+                for (uint32_t i = 0; i < a4; i++) WR16(a5 + i * 2u, 0u);
+            }
             *out_eax = 1u; *io_esp += 24u; return 1;
         }
-        if (strcmp(name, "LCMapStringA") == 0)        { *out_eax = 0u; *io_esp += 28u; return 1; }
-        if (strcmp(name, "MultiByteToWideChar") == 0 || strcmp(name, "WideCharToMultiByte") == 0) {
-            *out_eax = 0u;
-            *io_esp += (strcmp(name, "MultiByteToWideChar") == 0) ? 28u : 36u;
-            return 1;
+        if (strcmp(name, "GetStringTypeW") == 0) {
+            /* 4 args: dwInfoType, lpSrcStr, cchSrc, lpCharType */
+            if (a4 && (int32_t)a3 > 0 && a3 < 65536u) {
+                for (uint32_t i = 0; i < a3; i++) WR16(a4 + i * 2u, 0u);
+            }
+            *out_eax = 1u; *io_esp += 20u; return 1;
         }
+        if (strcmp(name, "LCMapStringA") == 0 || strcmp(name, "LCMapStringW") == 0) {
+            /* 6 args */
+            *out_eax = 0u; *io_esp += 28u; return 1;
+        }
+        if (strcmp(name, "GetLocaleInfoA") == 0) {
+            /* 4 args: Locale, LCType, lpLCData, cchData */
+            const char *val = "1252";
+            uint32_t need = 5u;
+            if (a4 == 0u) {
+                *out_eax = need;
+            } else if (a3) {
+                wr_cstr(a3, val, a4);
+                *out_eax = (a4 < need) ? a4 : need;
+            } else {
+                *out_eax = 0u;
+            }
+            *io_esp += 20u; return 1;
+        }
+        if (strcmp(name, "GetLocaleInfoW") == 0) {
+            *out_eax = 0u; *io_esp += 20u; return 1;
+        }
+        if (strcmp(name, "MultiByteToWideChar") == 0) { *out_eax = 0u; *io_esp += 28u; return 1; }
+        if (strcmp(name, "WideCharToMultiByte") == 0) { *out_eax = 0u; *io_esp += 36u; return 1; }
+        if (strcmp(name, "IsValidCodePage") == 0)     { *out_eax = 1u; *io_esp += 8u;  return 1; }
+        if (strcmp(name, "IsValidLocale") == 0)       { *out_eax = 1u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "GetUserDefaultLCID") == 0 || strcmp(name, "GetSystemDefaultLCID") == 0) {
+            *out_eax = 0x0409u; *io_esp += 4u; return 1;
+        }
+
+        /* ---- Std Handles & Errors ---- */
         if (strcmp(name, "GetStdHandle") == 0) {
             uint32_t idx = (a1 == 0xFFFFFFF6u) ? 0u : (a1 == 0xFFFFFFF5u ? 1u : 2u);
             *out_eax = g_std_handles[idx]; *io_esp += 8u; return 1;
         }
-        if (strcmp(name, "GetFileType") == 0)         { *out_eax = 2u; *io_esp += 8u; return 1; } /* FILE_TYPE_CHAR */
-        if (strcmp(name, "SetHandleCount") == 0)      { *out_eax = a1; *io_esp += 8u; return 1; }
-        if (strcmp(name, "TlsAlloc") == 0) {
-            uint32_t slot = 0xFFFFFFFFu;
-            for (uint32_t i = 0; i < MAX_TLS_SLOTS; i++) {
-                if (!g_tls_used[i]) { g_tls_used[i] = 1u; g_tls_vals[i] = 0u; slot = i; break; }
+        if (strcmp(name, "SetHandleCount") == 0)      { *out_eax = a1 ? a1 : 32u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "GetFileType") == 0)         { *out_eax = (a1 >= 0x100u && a1 <= 0x102u) ? 2u : 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "GetLastError") == 0)        { *out_eax = g_last_err; *io_esp += 4u; return 1; }
+        if (strcmp(name, "SetLastError") == 0)        { g_last_err = a1; *io_esp += 8u; return 1; }
+        if (strcmp(name, "SetUnhandledExceptionFilter") == 0) { *out_eax = 0u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "UnhandledExceptionFilter") == 0)    { *out_eax = 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "OutputDebugStringA") == 0) {
+            char msg[256]; rd_cstr(a1, msg, sizeof(msg)); boot_log("DBG:", msg);
+            *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "IsDebuggerPresent") == 0)   { *out_eax = 0u; *io_esp += 4u; return 1; }
+        if (strcmp(name, "ExitProcess") == 0 || strcmp(name, "TerminateProcess") == 0) {
+            boot_log("EXIT:", name);
+            *out_eax = 0u;
+            *io_esp += (strcmp(name, "ExitProcess") == 0) ? 8u : 12u;
+            return 1;
+        }
+
+        /* ---- Heap & Virtual Memory ---- */
+        if (strcmp(name, "GetProcessHeap") == 0)      { *out_eax = 0x11110000u; *io_esp += 4u;  return 1; }
+        if (strcmp(name, "HeapCreate") == 0)          { *out_eax = 0x11110000u; *io_esp += 16u; return 1; }
+        if (strcmp(name, "HeapDestroy") == 0)         { *out_eax = 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "HeapAlloc") == 0)           { *out_eax = heap_alloc_tracked(a2, a3); *io_esp += 16u; return 1; }
+        if (strcmp(name, "HeapReAlloc") == 0)         { *out_eax = heap_realloc_tracked(a2, a3, a4); *io_esp += 20u; return 1; }
+        if (strcmp(name, "HeapFree") == 0)            { if (a3) guest_virt_free(a3); *out_eax = 1u; *io_esp += 16u; return 1; }
+        if (strcmp(name, "HeapSize") == 0)            { *out_eax = heap_get_size(a3); *io_esp += 16u; return 1; }
+        if (strcmp(name, "HeapValidate") == 0)        { *out_eax = 1u; *io_esp += 16u; return 1; }
+        if (strcmp(name, "VirtualAlloc") == 0)        { *out_eax = heap_alloc_tracked(8u, a2); *io_esp += 20u; return 1; }
+        if (strcmp(name, "VirtualFree") == 0)         { if (a1) guest_virt_free(a1); *out_eax = 1u; *io_esp += 16u; return 1; }
+        if (strcmp(name, "VirtualProtect") == 0)      { if (a4) WR32(a4, 0x40u); *out_eax = 1u; *io_esp += 20u; return 1; }
+        if (strcmp(name, "GlobalAlloc") == 0)         { *out_eax = heap_alloc_tracked(8u, a2); *io_esp += 12u; return 1; }
+        if (strcmp(name, "GlobalFree") == 0)          { if (a1) guest_virt_free(a1); *out_eax = 0u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "GlobalLock") == 0)          { *out_eax = a1; *io_esp += 8u; return 1; }
+        if (strcmp(name, "GlobalUnlock") == 0)        { *out_eax = 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "GlobalMemoryStatus") == 0) {
+            if (a1) {
+                WR32(a1 +  0u, 32u);
+                WR32(a1 +  4u, 25u);
+                WR32(a1 +  8u, 256u * 1024u * 1024u);
+                WR32(a1 + 12u, 192u * 1024u * 1024u);
+                WR32(a1 + 16u, 512u * 1024u * 1024u);
+                WR32(a1 + 20u, 384u * 1024u * 1024u);
+                WR32(a1 + 24u, 0x7FFFFFFFu);
+                WR32(a1 + 28u, 0x40000000u);
             }
-            *out_eax = slot; *io_esp += 4u; return 1;
+            *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "LocalAlloc") == 0)          { *out_eax = heap_alloc_tracked(8u, a2); *io_esp += 12u; return 1; }
+        if (strcmp(name, "LocalFree") == 0)           { if (a1) guest_virt_free(a1); *out_eax = 0u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "IsBadReadPtr") == 0 || strcmp(name, "IsBadWritePtr") == 0) { *out_eax = 0u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "IsBadCodePtr") == 0)        { *out_eax = 0u; *io_esp += 8u; return 1; }
+
+        /* ---- Modules & Dynamic DLLs ---- */
+        if (strcmp(name, "GetModuleHandleA") == 0)    { *out_eax = 0x00400000u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "GetModuleFileNameA") == 0) {
+            const char *exe = "C:\\IGI2\\pc\\igi2.exe";
+            wr_cstr(a2, exe, a3);
+            *out_eax = (uint32_t)strlen(exe);
+            *io_esp += 16u; return 1;
+        }
+        if (strcmp(name, "LoadLibraryA") == 0) {
+            char lib[128]; rd_cstr(a1, lib, sizeof(lib));
+            boot_log("LOADLIB:", lib);
+            if (ci_cmp(lib, "d3d8.dll") == 0 || ci_cmp(lib, "d3d8") == 0)          *out_eax = 0x7E000001u;
+            else if (ci_cmp(lib, "dinput8.dll") == 0 || ci_cmp(lib, "dinput8") == 0) *out_eax = 0x7E000002u;
+            else if (ci_cmp(lib, "mss32.dll") == 0 || ci_cmp(lib, "mss32") == 0)     *out_eax = 0x7E000003u;
+            else *out_eax = 0x7E000000u;
+            *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "FreeLibrary") == 0)         { *out_eax = 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "GetProcAddress") == 0) {
+            char proc[128];
+            if (a2 < 0x10000u) snprintf(proc, sizeof(proc), "#%u", a2);
+            else rd_cstr(a2, proc, sizeof(proc));
+            boot_log("GETPROC:", proc);
+            if (strcmp(proc, "Direct3DCreate8") == 0)        *out_eax = 0x7D000001u;
+            else if (strcmp(proc, "DirectInput8Create") == 0) *out_eax = 0x7D000002u;
+            else *out_eax = 0u;
+            *io_esp += 12u; return 1;
+        }
+
+        /* ---- Synchronization, Threads & TLS ---- */
+        if (strcmp(name, "CreateMutexA") == 0 || strcmp(name, "CreateMutexW") == 0) {
+            g_last_err = 0u; /* ERROR_SUCCESS (not already running) */
+            *out_eax = g_next_sync_handle++;
+            *io_esp += 16u; return 1;
+        }
+        if (strcmp(name, "OpenMutexA") == 0)          { g_last_err = 2u; *out_eax = 0u; *io_esp += 16u; return 1; }
+        if (strcmp(name, "ReleaseMutex") == 0)        { *out_eax = 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "CreateEventA") == 0)        { g_last_err = 0u; *out_eax = g_next_sync_handle++; *io_esp += 20u; return 1; }
+        if (strcmp(name, "SetEvent") == 0 || strcmp(name, "ResetEvent") == 0) { *out_eax = 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "WaitForSingleObject") == 0) { *out_eax = 0u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "WaitForMultipleObjects") == 0) { *out_eax = 0u; *io_esp += 20u; return 1; }
+        if (strcmp(name, "InitializeCriticalSection") == 0 ||
+            strcmp(name, "EnterCriticalSection") == 0 ||
+            strcmp(name, "LeaveCriticalSection") == 0 ||
+            strcmp(name, "DeleteCriticalSection") == 0) { *io_esp += 8u; return 1; }
+        if (strcmp(name, "InterlockedIncrement") == 0) {
+            uint32_t v = RD32(a1) + 1u; WR32(a1, v); *out_eax = v; *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "InterlockedDecrement") == 0) {
+            uint32_t v = RD32(a1) - 1u; WR32(a1, v); *out_eax = v; *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "InterlockedExchange") == 0) {
+            uint32_t old = RD32(a1); WR32(a1, a2); *out_eax = old; *io_esp += 12u; return 1;
+        }
+        if (strcmp(name, "TlsAlloc") == 0) {
+            for (uint32_t i = 0; i < MAX_TLS_SLOTS; i++) {
+                if (!g_tls_used[i]) { g_tls_used[i] = 1; g_tls_vals[i] = 0; *out_eax = i; *io_esp += 4u; return 1; }
+            }
+            *out_eax = 0xFFFFFFFFu; *io_esp += 4u; return 1;
         }
         if (strcmp(name, "TlsFree") == 0) {
-            if (a1 < MAX_TLS_SLOTS) g_tls_used[a1] = 0u;
+            if (a1 < MAX_TLS_SLOTS) g_tls_used[a1] = 0;
             *out_eax = 1u; *io_esp += 8u; return 1;
         }
         if (strcmp(name, "TlsGetValue") == 0) {
@@ -410,45 +599,14 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             *out_eax = 1u; *io_esp += 12u; return 1;
         }
         if (strcmp(name, "GetCurrentThreadId") == 0)  { *out_eax = 1u; *io_esp += 4u; return 1; }
-        if (strcmp(name, "GetCurrentProcessId") == 0) { *out_eax = 100u; *io_esp += 4u; return 1; }
+        if (strcmp(name, "GetCurrentProcessId") == 0) { *out_eax = 1u; *io_esp += 4u; return 1; }
         if (strcmp(name, "GetCurrentProcess") == 0)   { *out_eax = 0xFFFFFFFFu; *io_esp += 4u; return 1; }
-        if (strcmp(name, "InterlockedIncrement") == 0) {
-            uint32_t v = a1 ? (RD32(a1) + 1u) : 1u; if (a1) WR32(a1, v);
-            *out_eax = v; *io_esp += 8u; return 1;
-        }
-        if (strcmp(name, "InterlockedDecrement") == 0) {
-            uint32_t v = a1 ? (RD32(a1) - 1u) : 0u; if (a1) WR32(a1, v);
-            *out_eax = v; *io_esp += 8u; return 1;
-        }
-        if (strcmp(name, "InterlockedExchange") == 0) {
-            uint32_t old = a1 ? RD32(a1) : 0u; if (a1) WR32(a1, a2);
-            *out_eax = old; *io_esp += 12u; return 1;
-        }
-        if (strcmp(name, "GlobalMemoryStatus") == 0) {
-            if (a1) {
-                WR32(a1 +  0u, 32u);
-                WR32(a1 +  4u, 25u);
-                WR32(a1 +  8u, 128u * 1024u * 1024u);
-                WR32(a1 + 12u,  96u * 1024u * 1024u);
-                WR32(a1 + 16u, 256u * 1024u * 1024u);
-                WR32(a1 + 20u, 192u * 1024u * 1024u);
-                WR32(a1 + 24u, 256u * 1024u * 1024u);
-                WR32(a1 + 28u, 192u * 1024u * 1024u);
-            }
-            *io_esp += 8u; return 1;
-        }
-        if (strcmp(name, "SetUnhandledExceptionFilter") == 0) { *out_eax = 0u; *io_esp += 8u; return 1; }
-        if (strcmp(name, "GetLocalTime") == 0 || strcmp(name, "GetSystemTime") == 0) {
-            if (a1) {
-                WR16(a1+0, 2003); WR16(a1+2, 1); WR16(a1+4, 5); WR16(a1+6, 31);
-                WR16(a1+8, 12); WR16(a1+10, 0); WR16(a1+12, 0); WR16(a1+14, 0);
-            }
-            *io_esp += 8u; return 1;
-        }
-        if (strcmp(name, "GetLastError") == 0)         { *out_eax = g_last_err; *io_esp += 4u; return 1; }
-        if (strcmp(name, "SetLastError") == 0)         { g_last_err = a1; *io_esp += 8u; return 1; }
-        if (strcmp(name, "IsProcessorFeaturePresent") == 0) { *out_eax = 0u; *io_esp += 8u; return 1; }
-        if (strcmp(name, "GetTickCount") == 0)         { *out_eax = ps3_get_ticks_ms(); *io_esp += 4u; return 1; }
+        if (strcmp(name, "GetCurrentThread") == 0)    { *out_eax = 0xFFFFFFFEu; *io_esp += 4u; return 1; }
+        if (strcmp(name, "SetThreadPriority") == 0)   { *out_eax = 1u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "SetPriorityClass") == 0)    { *out_eax = 1u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "Sleep") == 0)               { *io_esp += 8u; return 1; }
+
+        /* ---- Timing ---- */
         if (strcmp(name, "QueryPerformanceFrequency") == 0) {
             if (a1) wr_u64(a1, ps3_get_qpf());
             *out_eax = 1u; *io_esp += 8u; return 1;
@@ -457,138 +615,134 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             if (a1) wr_u64(a1, ps3_get_qpc());
             *out_eax = 1u; *io_esp += 8u; return 1;
         }
-        if (strcmp(name, "Sleep") == 0)                { *io_esp += 8u; return 1; }
-        if (strcmp(name, "GetCommandLineA") == 0) {
-            if (!g_cmdline_va) {
-                g_cmdline_va = guest_virt_alloc(64u);
-                wr_cstr(g_cmdline_va, "igi2.exe", 64u);
+        if (strcmp(name, "GetTickCount") == 0)        { *out_eax = ps3_get_ticks_ms(); *io_esp += 4u; return 1; }
+        if (strcmp(name, "GetLocalTime") == 0 || strcmp(name, "GetSystemTime") == 0) {
+            if (a1) {
+                for (uint32_t i = 0; i < 16u; i += 2u) WR16(a1 + i, 0u);
+                WR16(a1 + 0u, 2003u); WR16(a1 + 2u, 2u); WR16(a1 + 6u, 15u);
             }
-            *out_eax = g_cmdline_va; *io_esp += 4u; return 1;
-        }
-        if (strcmp(name, "GetModuleFileNameA") == 0) {
-            if (a2 && a3 > 0) wr_cstr(a2, "C:\\IGI2\\pc\\igi2.exe", a3);
-            *out_eax = 19u; *io_esp += 16u; return 1;
-        }
-        if (strcmp(name, "GetCurrentDirectoryA") == 0) {
-            if (a2 && a1 > 0) wr_cstr(a2, "C:\\IGI2\\pc", a1);
-            *out_eax = 10u; *io_esp += 12u; return 1;
-        }
-        if (strcmp(name, "SetCurrentDirectoryA") == 0) { *out_eax = 1u; *io_esp += 8u; return 1; }
-        if (strcmp(name, "GetModuleHandleA") == 0)     { *out_eax = 0x00400000u; *io_esp += 8u; return 1; }
-        if (strcmp(name, "LoadLibraryA") == 0) {
-            char lib[128]; rd_cstr(a1, lib, sizeof(lib));
-            if (ci_cmp(lib, "d3d8.dll") == 0 || ci_cmp(lib, "d3d8") == 0)        *out_eax = 0x7E010000u;
-            else if (ci_cmp(lib, "dinput8.dll") == 0 || ci_cmp(lib, "dinput8") == 0) *out_eax = 0x7E020000u;
-            else *out_eax = 0x7E000000u;
             *io_esp += 8u; return 1;
         }
-        if (strcmp(name, "GetProcAddress") == 0) {
-            char fn[128]; rd_cstr(a2, fn, sizeof(fn));
-            if (strcmp(fn, "Direct3DCreate8") == 0)        *out_eax = 0x7F0F0001u;
-            else if (strcmp(fn, "DirectInput8Create") == 0) *out_eax = 0x7F0F0002u;
-            else *out_eax = 0u;
-            *io_esp += 12u; return 1;
+        if (strcmp(name, "GetSystemTimeAsFileTime") == 0) {
+            if (a1) wr_u64(a1, 126890000000000000ULL);
+            *io_esp += 8u; return 1;
         }
-        if (strcmp(name, "VirtualAlloc") == 0) {
-            *out_eax = guest_virt_alloc(a2 ? a2 : 4096u);
-            *io_esp += 20u; return 1;
+        if (strcmp(name, "GetTimeZoneInformation") == 0) {
+            if (a1) { for (uint32_t i = 0; i < 172u; i += 4u) WR32(a1 + i, 0u); }
+            *out_eax = 0u; *io_esp += 8u; return 1;
         }
-        if (strcmp(name, "VirtualFree") == 0) {
-            if (a1 && (a3 & 0x8000u)) guest_virt_free(a1);
-            *out_eax = 1u; *io_esp += 16u; return 1;
-        }
-        if (strcmp(name, "HeapCreate") == 0)  { *out_eax = 0x11110000u; *io_esp += 16u; return 1; }
-        if (strcmp(name, "HeapAlloc") == 0)   { *out_eax = guest_virt_alloc(a3 ? a3 : 64u); *io_esp += 16u; return 1; }
-        if (strcmp(name, "HeapReAlloc") == 0) { *out_eax = guest_virt_alloc(a4 ? a4 : 64u); *io_esp += 20u; return 1; }
-        if (strcmp(name, "HeapFree") == 0)    { *out_eax = 1u; *io_esp += 16u; return 1; }
+
+        /* ---- File I/O ---- */
         if (strcmp(name, "CreateFileA") == 0) {
             *out_eax = win32_create_file(a1, a2, a5);
             *io_esp += 32u; return 1;
         }
         if (strcmp(name, "ReadFile") == 0) {
-            uint32_t idx = a1 - FILE_HANDLE_BASE;
-            uint32_t got = 0;
-            if (a1 >= FILE_HANDLE_BASE && idx < MAX_FILES && g_files[idx] && a2 && a3 > 0) {
-                uint8_t *buf = (uint8_t *)malloc(a3);
-                if (buf) {
-                    got = (uint32_t)fread(buf, 1, a3, g_files[idx]);
-                    for (uint32_t i = 0; i < got; i++) WR8(a2 + i, buf[i]);
-                    free(buf);
+            uint32_t got = 0u;
+            if (a1 >= FILE_HANDLE_BASE && a1 < FILE_HANDLE_BASE + MAX_FILES && g_files[a1 - FILE_HANDLE_BASE]) {
+                FILE *fp = g_files[a1 - FILE_HANDLE_BASE];
+                uint8_t buf[4096];
+                uint32_t rem = a3, dst = a2;
+                while (rem > 0u) {
+                    uint32_t chunk = rem > sizeof(buf) ? (uint32_t)sizeof(buf) : rem;
+                    size_t n = fread(buf, 1, chunk, fp);
+                    if (n == 0) break;
+                    for (size_t i = 0; i < n; i++) WR8(dst + (uint32_t)i, buf[i]);
+                    dst += (uint32_t)n; got += (uint32_t)n; rem -= (uint32_t)n;
                 }
+                if (a4) WR32(a4, got);
+                *out_eax = 1u;
+            } else {
+                if (a4) WR32(a4, 0u);
+                *out_eax = 0u;
             }
-            if (a4) WR32(a4, got);
-            *out_eax = 1u; *io_esp += 24u; return 1;
+            *io_esp += 24u; return 1;
         }
         if (strcmp(name, "WriteFile") == 0) {
-            uint32_t idx = a1 - FILE_HANDLE_BASE;
-            uint32_t put = 0;
-            if (a1 >= FILE_HANDLE_BASE && idx < MAX_FILES && g_files[idx] && a2 && a3 > 0) {
-                uint8_t *buf = (uint8_t *)malloc(a3);
-                if (buf) {
-                    for (uint32_t i = 0; i < a3; i++) buf[i] = RD8(a2 + i);
-                    put = (uint32_t)fwrite(buf, 1, a3, g_files[idx]);
-                    free(buf);
+            uint32_t put = 0u;
+            if (a1 >= 0x100u && a1 <= 0x102u) {
+                put = a3;
+                if (a4) WR32(a4, put);
+                *out_eax = 1u;
+            } else if (a1 >= FILE_HANDLE_BASE && a1 < FILE_HANDLE_BASE + MAX_FILES && g_files[a1 - FILE_HANDLE_BASE]) {
+                FILE *fp = g_files[a1 - FILE_HANDLE_BASE];
+                uint8_t buf[4096];
+                uint32_t rem = a3, src = a2;
+                while (rem > 0u) {
+                    uint32_t chunk = rem > sizeof(buf) ? (uint32_t)sizeof(buf) : rem;
+                    for (uint32_t i = 0; i < chunk; i++) buf[i] = RD8(src + i);
+                    size_t n = fwrite(buf, 1, chunk, fp);
+                    src += (uint32_t)n; put += (uint32_t)n; rem -= (uint32_t)n;
+                    if (n < chunk) break;
                 }
+                if (a4) WR32(a4, put);
+                *out_eax = 1u;
+            } else {
+                if (a4) WR32(a4, 0u);
+                *out_eax = 0u;
             }
-            if (a4) WR32(a4, put);
-            *out_eax = 1u; *io_esp += 24u; return 1;
+            *io_esp += 24u; return 1;
         }
         if (strcmp(name, "SetFilePointer") == 0) {
-            uint32_t idx = a1 - FILE_HANDLE_BASE;
-            if (a1 >= FILE_HANDLE_BASE && idx < MAX_FILES && g_files[idx]) {
+            if (a1 >= FILE_HANDLE_BASE && a1 < FILE_HANDLE_BASE + MAX_FILES && g_files[a1 - FILE_HANDLE_BASE]) {
+                FILE *fp = g_files[a1 - FILE_HANDLE_BASE];
                 int whence = (a4 == 1u) ? SEEK_CUR : (a4 == 2u ? SEEK_END : SEEK_SET);
-                fseek(g_files[idx], (long)(int32_t)a2, whence);
-                *out_eax = (uint32_t)ftell(g_files[idx]);
-            } else *out_eax = 0xFFFFFFFFu;
+                fseek(fp, (long)(int32_t)a2, whence);
+                long pos = ftell(fp);
+                *out_eax = (pos >= 0) ? (uint32_t)pos : 0xFFFFFFFFu;
+            } else {
+                *out_eax = 0xFFFFFFFFu;
+            }
             *io_esp += 20u; return 1;
         }
         if (strcmp(name, "GetFileSize") == 0) {
-            uint32_t idx = a1 - FILE_HANDLE_BASE;
-            if (a1 >= FILE_HANDLE_BASE && idx < MAX_FILES && g_files[idx]) {
-                long cur = ftell(g_files[idx]);
-                fseek(g_files[idx], 0, SEEK_END);
-                long sz = ftell(g_files[idx]);
-                fseek(g_files[idx], cur, SEEK_SET);
-                *out_eax = (uint32_t)sz;
-            } else *out_eax = 0xFFFFFFFFu;
+            if (a1 >= FILE_HANDLE_BASE && a1 < FILE_HANDLE_BASE + MAX_FILES && g_files[a1 - FILE_HANDLE_BASE]) {
+                FILE *fp = g_files[a1 - FILE_HANDLE_BASE];
+                long cur = ftell(fp);
+                fseek(fp, 0, SEEK_END);
+                long sz = ftell(fp);
+                fseek(fp, cur, SEEK_SET);
+                if (a2) WR32(a2, 0u);
+                *out_eax = (sz >= 0) ? (uint32_t)sz : 0xFFFFFFFFu;
+            } else {
+                *out_eax = 0xFFFFFFFFu;
+            }
             *io_esp += 12u; return 1;
         }
         if (strcmp(name, "CloseHandle") == 0) {
-            if (a1 >= FILE_HANDLE_BASE && a1 < FILE_HANDLE_BASE + MAX_FILES) {
-                uint32_t idx = a1 - FILE_HANDLE_BASE;
-                if (g_files[idx]) { fclose(g_files[idx]); g_files[idx] = NULL; }
+            if (a1 >= FILE_HANDLE_BASE && a1 < FILE_HANDLE_BASE + MAX_FILES && g_files[a1 - FILE_HANDLE_BASE]) {
+                fclose(g_files[a1 - FILE_HANDLE_BASE]);
+                g_files[a1 - FILE_HANDLE_BASE] = NULL;
+            }
+            *out_eax = 1u; *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "FlushFileBuffers") == 0) {
+            if (a1 >= FILE_HANDLE_BASE && a1 < FILE_HANDLE_BASE + MAX_FILES && g_files[a1 - FILE_HANDLE_BASE]) {
+                fflush(g_files[a1 - FILE_HANDLE_BASE]);
+            }
+            *out_eax = 1u; *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "SetEndOfFile") == 0)        { *out_eax = 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "FindFirstFileA") == 0)      { *out_eax = win32_find_first(a1, a2); *io_esp += 12u; return 1; }
+        if (strcmp(name, "FindNextFileA") == 0)       { *out_eax = win32_find_next(a1, a2); *io_esp += 12u; return 1; }
+        if (strcmp(name, "FindClose") == 0) {
+            if (a1 >= FIND_HANDLE_BASE && a1 < FIND_HANDLE_BASE + MAX_FINDS && g_finds[a1 - FIND_HANDLE_BASE].used) {
+                closedir(g_finds[a1 - FIND_HANDLE_BASE].dir);
+                g_finds[a1 - FIND_HANDLE_BASE].used = 0;
             }
             *out_eax = 1u; *io_esp += 8u; return 1;
         }
         if (strcmp(name, "GetFileAttributesA") == 0) {
             char wname[512], ps3_path[512];
             rd_cstr(a1, wname, sizeof(wname));
-            if (resolve_ps3_path(wname, ps3_path, sizeof(ps3_path), 0)) {
-                struct stat st;
-                if (stat(ps3_path, &st) == 0) {
-                    *out_eax = S_ISDIR(st.st_mode) ? 0x10u : 0x80u;
-                    *io_esp += 8u; return 1;
-                }
+            struct stat st;
+            if (resolve_ps3_path(wname, ps3_path, sizeof(ps3_path), 0) && stat(ps3_path, &st) == 0) {
+                *out_eax = S_ISDIR(st.st_mode) ? 0x10u : 0x80u;
+            } else {
+                g_last_err = 2u;
+                *out_eax = 0xFFFFFFFFu;
             }
-            *out_eax = 0xFFFFFFFFu; *io_esp += 8u; return 1;
-        }
-        if (strcmp(name, "FindFirstFileA") == 0) {
-            *out_eax = win32_find_first(a1, a2);
-            *io_esp += 12u; return 1;
-        }
-        if (strcmp(name, "FindNextFileA") == 0) {
-            *out_eax = win32_find_next(a1, a2);
-            *io_esp += 12u; return 1;
-        }
-        if (strcmp(name, "FindClose") == 0) {
-            if (a1 >= FIND_HANDLE_BASE && a1 < FIND_HANDLE_BASE + MAX_FINDS) {
-                uint32_t idx = a1 - FIND_HANDLE_BASE;
-                if (g_finds[idx].used) {
-                    if (g_finds[idx].dir) closedir(g_finds[idx].dir);
-                    g_finds[idx].used = 0;
-                }
-            }
-            *out_eax = 1u; *io_esp += 8u; return 1;
+            *io_esp += 8u; return 1;
         }
         if (strcmp(name, "CreateDirectoryA") == 0) {
             char wname[512], ps3_path[512];
@@ -597,40 +751,187 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             mkdir(ps3_path, 0777);
             *out_eax = 1u; *io_esp += 12u; return 1;
         }
-        if (strcmp(name, "InitializeCriticalSection") == 0 ||
-            strcmp(name, "DeleteCriticalSection") == 0 ||
-            strcmp(name, "EnterCriticalSection") == 0 ||
-            strcmp(name, "LeaveCriticalSection") == 0) {
+        if (strcmp(name, "DeleteFileA") == 0) {
+            char wname[512], ps3_path[512];
+            rd_cstr(a1, wname, sizeof(wname));
+            if (resolve_ps3_path(wname, ps3_path, sizeof(ps3_path), 0)) remove(ps3_path);
+            *out_eax = 1u; *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "GetCurrentDirectoryA") == 0) {
+            const char *cwd = "C:\\IGI2\\pc";
+            wr_cstr(a2, cwd, a1);
+            *out_eax = (uint32_t)strlen(cwd);
+            *io_esp += 12u; return 1;
+        }
+        if (strcmp(name, "SetCurrentDirectoryA") == 0) { *out_eax = 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "GetFullPathNameA") == 0) {
+            char wname[512]; rd_cstr(a1, wname, sizeof(wname));
+            wr_cstr(a3, wname, a2);
+            if (a4) WR32(a4, a3);
+            *out_eax = (uint32_t)strlen(wname);
+            *io_esp += 20u; return 1;
+        }
+        if (strcmp(name, "GetDriveTypeA") == 0)       { *out_eax = 3u; *io_esp += 8u; return 1; } /* DRIVE_FIXED */
+        if (strcmp(name, "GetDiskFreeSpaceExA") == 0) {
+            if (a2) wr_u64(a2, 4ULL * 1024ULL * 1024ULL * 1024ULL);
+            if (a3) wr_u64(a3, 16ULL * 1024ULL * 1024ULL * 1024ULL);
+            if (a4) wr_u64(a4, 4ULL * 1024ULL * 1024ULL * 1024ULL);
+            *out_eax = 1u; *io_esp += 20u; return 1;
+        }
+        if (strcmp(name, "GetSystemInfo") == 0) {
+            if (a1) {
+                for (uint32_t i = 0; i < 36u; i += 4u) WR32(a1 + i, 0u);
+                WR32(a1 + 4u, 4096u);
+                WR32(a1 + 20u, 1u);
+            }
             *io_esp += 8u; return 1;
         }
-        if (strcmp(name, "ExitProcess") == 0) { exit((int)a1); }
+        if (strcmp(name, "SetErrorMode") == 0)        { *out_eax = 0u; *io_esp += 8u; return 1; }
     }
 
+    /* ---- USER32.dll ---- */
     if (ci_cmp(dll, "USER32.dll") == 0) {
-        if (strcmp(name, "PeekMessageA") == 0) {
-            ps3_poll_input();
-            *out_eax = 0u; *io_esp += 24u; return 1;
+        if (strcmp(name, "MessageBoxA") == 0 || strcmp(name, "MessageBoxW") == 0) {
+            char text[256], title[128];
+            rd_cstr(a2, text, sizeof(text));
+            rd_cstr(a3, title, sizeof(title));
+            FILE *f = fopen(BOOT_LOG, "a");
+            if (f) { fprintf(f, "[MSGBOX] title=\"%s\" text=\"%s\"\n", title, text); fclose(f); }
+            *out_eax = 1u; /* IDOK */
+            *io_esp += 20u; return 1;
         }
+        if (strcmp(name, "RegisterClassA") == 0 || strcmp(name, "RegisterClassExA") == 0) {
+            if (a1) g_wndproc_va = RD32(a1 + (strcmp(name, "RegisterClassExA") == 0 ? 8u : 4u));
+            *out_eax = 0xC001u; *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "CreateWindowExA") == 0)     { *out_eax = g_main_hwnd; *io_esp += 52u; return 1; }
+        if (strcmp(name, "DestroyWindow") == 0)       { *out_eax = 1u; *io_esp += 8u;  return 1; }
+        if (strcmp(name, "ShowWindow") == 0)          { *out_eax = 1u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "UpdateWindow") == 0)        { *out_eax = 1u; *io_esp += 8u;  return 1; }
+        if (strcmp(name, "SetFocus") == 0 || strcmp(name, "SetForegroundWindow") == 0 || strcmp(name, "BringWindowToTop") == 0) {
+            *out_eax = g_main_hwnd; *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "GetActiveWindow") == 0 || strcmp(name, "GetForegroundWindow") == 0 || strcmp(name, "GetDesktopWindow") == 0) {
+            *out_eax = g_main_hwnd; *io_esp += 4u; return 1;
+        }
+        if (strcmp(name, "GetClientRect") == 0 || strcmp(name, "GetWindowRect") == 0) {
+            if (a2) { WR32(a2+0u, 0u); WR32(a2+4u, 0u); WR32(a2+8u, 1280u); WR32(a2+12u, 720u); }
+            *out_eax = 1u; *io_esp += 12u; return 1;
+        }
+        if (strcmp(name, "AdjustWindowRect") == 0)    { *out_eax = 1u; *io_esp += 16u; return 1; }
+        if (strcmp(name, "AdjustWindowRectEx") == 0)  { *out_eax = 1u; *io_esp += 20u; return 1; }
+        if (strcmp(name, "SetWindowPos") == 0)        { *out_eax = 1u; *io_esp += 32u; return 1; }
+        if (strcmp(name, "MoveWindow") == 0)          { *out_eax = 1u; *io_esp += 28u; return 1; }
+        if (strcmp(name, "SetWindowLongA") == 0)      { *out_eax = 0u; *io_esp += 16u; return 1; }
+        if (strcmp(name, "GetWindowLongA") == 0)      { *out_eax = 0u; *io_esp += 12u; return 1; }
         if (strcmp(name, "GetSystemMetrics") == 0) {
             *out_eax = (a1 == 0u) ? 1280u : (a1 == 1u ? 720u : 0u);
             *io_esp += 8u; return 1;
         }
-        if (strcmp(name, "CreateWindowExA") == 0) { *out_eax = 0x00010001u; *io_esp += 52u; return 1; }
-        if (strcmp(name, "ShowWindow") == 0 || strcmp(name, "UpdateWindow") == 0 ||
-            strcmp(name, "SetFocus") == 0) { *out_eax = 1u; *io_esp += (strcmp(name, "ShowWindow")==0 ? 12u : 8u); return 1; }
-        if (strcmp(name, "GetClientRect") == 0 || strcmp(name, "GetWindowRect") == 0) {
-            if (a2) { WR32(a2,0); WR32(a2+4,0); WR32(a2+8,1280); WR32(a2+12,720); }
+        if (strcmp(name, "PeekMessageA") == 0) {
+            ps3_poll_input();
+            *out_eax = 0u; *io_esp += 24u; return 1;
+        }
+        if (strcmp(name, "GetMessageA") == 0)         { ps3_poll_input(); *out_eax = 0u; *io_esp += 20u; return 1; }
+        if (strcmp(name, "TranslateMessage") == 0 || strcmp(name, "DispatchMessageA") == 0) { *out_eax = 0u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "DefWindowProcA") == 0)      { *out_eax = 0u; *io_esp += 20u; return 1; }
+        if (strcmp(name, "PostQuitMessage") == 0)     { *io_esp += 8u; return 1; }
+        if (strcmp(name, "ShowCursor") == 0)          { *out_eax = 0u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "SetCursor") == 0)           { *out_eax = 0u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "SetCursorPos") == 0)        { *out_eax = 1u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "GetCursorPos") == 0)        { if (a1) { WR32(a1, 640u); WR32(a1+4u, 360u); } *out_eax = 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "ClipCursor") == 0)          { *out_eax = 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "LoadCursorA") == 0 || strcmp(name, "LoadIconA") == 0) { *out_eax = 0x1001u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "GetDC") == 0)               { *out_eax = g_main_hdc; *io_esp += 8u; return 1; }
+        if (strcmp(name, "ReleaseDC") == 0)           { *out_eax = 1u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "GetAsyncKeyState") == 0 || strcmp(name, "GetKeyState") == 0) { *out_eax = 0u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "SystemParametersInfoA") == 0) { *out_eax = 1u; *io_esp += 20u; return 1; }
+        if (strcmp(name, "ClientToScreen") == 0)      { *out_eax = 1u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "SetWindowTextA") == 0)      { *out_eax = 1u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "FindWindowA") == 0)         { *out_eax = 0u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "wsprintfA") == 0) {
+            /* cdecl! caller cleans stack; just pop return address */
+            if (a1 && a2) { char fmt[256]; rd_cstr(a2, fmt, sizeof(fmt)); wr_cstr(a1, fmt, 256u); *out_eax = (uint32_t)strlen(fmt); }
+            else *out_eax = 0u;
+            *io_esp += 4u; return 1;
+        }
+    }
+
+    /* ---- GDI32.dll ---- */
+    if (ci_cmp(dll, "GDI32.dll") == 0) {
+        if (strcmp(name, "GetDeviceCaps") == 0)       { *out_eax = (a2 == 12u) ? 32u : 60u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "GetStockObject") == 0)      { *out_eax = 0x3001u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "DeleteObject") == 0)        { *out_eax = 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "SelectObject") == 0)        { *out_eax = 0x3001u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "CreateCompatibleDC") == 0)  { *out_eax = g_main_hdc; *io_esp += 8u; return 1; }
+        if (strcmp(name, "DeleteDC") == 0)            { *out_eax = 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "SetDeviceGammaRamp") == 0 || strcmp(name, "GetDeviceGammaRamp") == 0) { *out_eax = 1u; *io_esp += 12u; return 1; }
+    }
+
+    /* ---- ADVAPI32.dll ---- */
+    if (ci_cmp(dll, "ADVAPI32.dll") == 0) {
+        if (strcmp(name, "RegOpenKeyExA") == 0)       { if (a5) WR32(a5, 0x4001u); *out_eax = 0u; *io_esp += 24u; return 1; }
+        if (strcmp(name, "RegCreateKeyExA") == 0)     { *out_eax = 0u; *io_esp += 40u; return 1; }
+        if (strcmp(name, "RegQueryValueExA") == 0)    { *out_eax = 2u; *io_esp += 28u; return 1; } /* ERROR_FILE_NOT_FOUND */
+        if (strcmp(name, "RegSetValueExA") == 0)      { *out_eax = 0u; *io_esp += 28u; return 1; }
+        if (strcmp(name, "RegCloseKey") == 0)         { *out_eax = 0u; *io_esp += 8u;  return 1; }
+        if (strcmp(name, "GetUserNameA") == 0) {
+            if (a1) wr_cstr(a1, "Jones", 16u);
+            if (a2) WR32(a2, 6u);
             *out_eax = 1u; *io_esp += 12u; return 1;
         }
     }
 
+    /* ---- WINMM.dll ---- */
     if (ci_cmp(dll, "WINMM.dll") == 0) {
-        if (strcmp(name, "timeGetTime") == 0)    { *out_eax = ps3_get_ticks_ms(); *io_esp += 4u; return 1; }
-        if (strcmp(name, "timeBeginPeriod") == 0 || strcmp(name, "timeEndPeriod") == 0) {
+        if (strcmp(name, "timeGetTime") == 0)         { *out_eax = ps3_get_ticks_ms(); *io_esp += 4u; return 1; }
+        if (strcmp(name, "timeBeginPeriod") == 0 || strcmp(name, "timeEndPeriod") == 0) { *out_eax = 0u; *io_esp += 8u; return 1; }
+    }
+
+    /* ---- OLE32.dll ---- */
+    if (ci_cmp(dll, "OLE32.dll") == 0) {
+        if (strcmp(name, "CoInitialize") == 0)        { *out_eax = 0u; *io_esp += 8u;  return 1; }
+        if (strcmp(name, "CoInitializeEx") == 0)      { *out_eax = 0u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "CoUninitialize") == 0)      { *io_esp += 4u; return 1; }
+        if (strcmp(name, "CoCreateInstance") == 0)    { *out_eax = 0x80004005u; *io_esp += 24u; return 1; }
+    }
+
+    /* ---- VERSION.dll ---- */
+    if (ci_cmp(dll, "VERSION.dll") == 0) {
+        if (strcmp(name, "GetFileVersionInfoSizeA") == 0) { *out_eax = 0u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "GetFileVersionInfoA") == 0)     { *out_eax = 0u; *io_esp += 20u; return 1; }
+        if (strcmp(name, "VerQueryValueA") == 0)          { *out_eax = 0u; *io_esp += 20u; return 1; }
+    }
+
+    /* ---- WSOCK32.dll & WININET.dll (Offline Single-Player Stubs) ---- */
+    if (ci_cmp(dll, "WSOCK32.dll") == 0) {
+        if (strcmp(name, "WSAStartup") == 0)          { *out_eax = 0u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "WSACleanup") == 0)          { *out_eax = 0u; *io_esp += 4u;  return 1; }
+        if (strcmp(name, "WSAGetLastError") == 0)     { *out_eax = 10050u; *io_esp += 4u; return 1; }
+        if (strcmp(name, "closesocket") == 0)         { *out_eax = 0u; *io_esp += 8u;  return 1; }
+        if (strcmp(name, "socket") == 0)              { *out_eax = 0xFFFFFFFFu; *io_esp += 16u; return 1; }
+        if (strcmp(name, "htons") == 0 || strcmp(name, "ntohs") == 0) {
+            *out_eax = ((a1 & 0xFFu) << 8) | ((a1 >> 8) & 0xFFu);
+            *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "htonl") == 0 || strcmp(name, "ntohl") == 0) {
+            *out_eax = ((a1 & 0xFFu) << 24) | ((a1 & 0xFF00u) << 8) | ((a1 >> 8) & 0xFF00u) | ((a1 >> 24) & 0xFFu);
+            *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "gethostname") == 0) {
+            if (a1 && a2) wr_cstr(a1, "PS3", a2);
+            *out_eax = 0u; *io_esp += 12u; return 1;
+        }
+        if (strcmp(name, "gethostbyname") == 0 || strcmp(name, "inet_addr") == 0) {
             *out_eax = 0u; *io_esp += 8u; return 1;
         }
     }
+    if (ci_cmp(dll, "WININET.dll") == 0) {
+        if (strcmp(name, "InternetOpenA") == 0)       { *out_eax = 0u; *io_esp += 24u; return 1; }
+        if (strcmp(name, "InternetCloseHandle") == 0) { *out_eax = 1u; *io_esp += 8u;  return 1; }
+    }
 
+    /* ---- D3D8 & DINPUT8 Direct Exports ---- */
     if (ci_cmp(dll, "d3d8.dll") == 0 && strcmp(name, "Direct3DCreate8") == 0) {
         *out_eax = d3d8_Direct3DCreate8(a1);
         *io_esp += 8u; return 1;
@@ -638,53 +939,6 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
     if (ci_cmp(dll, "dinput8.dll") == 0 && strcmp(name, "DirectInput8Create") == 0) {
         *out_eax = dinput8_DirectInput8Create(a1, a2, a3, a4, a5);
         *io_esp += 24u; return 1;
-    }
-
-    /* ---- ADVAPI32.dll (Registry stubs) ---- */
-    if (ci_cmp(dll, "ADVAPI32.dll") == 0) {
-        if (strcmp(name, "RegOpenKeyExA") == 0)   { if (a5) WR32(a5, 0x3001u); *out_eax = 0u; *io_esp += 24u; return 1; }
-        if (strcmp(name, "RegCreateKeyExA") == 0) { *out_eax = 0u; *io_esp += 40u; return 1; }
-        if (strcmp(name, "RegQueryValueExA") == 0){ *out_eax = 2u; *io_esp += 28u; return 1; } /* ERROR_FILE_NOT_FOUND -> use defaults */
-        if (strcmp(name, "RegSetValueExA") == 0)  { *out_eax = 0u; *io_esp += 28u; return 1; }
-        if (strcmp(name, "RegCloseKey") == 0)     { *out_eax = 0u; *io_esp += 8u; return 1; }
-        if (strcmp(name, "GetUserNameA") == 0) {
-            if (a1 && a2) { wr_cstr(a1, "JONES", RD32(a2)); WR32(a2, 6u); }
-            *out_eax = 1u; *io_esp += 12u; return 1;
-        }
-    }
-
-    /* ---- GDI32.dll ---- */
-    if (ci_cmp(dll, "GDI32.dll") == 0) {
-        if (strcmp(name, "GetDeviceCaps") == 0)   { *out_eax = (a2 == 12u) ? 32u : 0u; *io_esp += 12u; return 1; }
-        if (strcmp(name, "GetStockObject") == 0)  { *out_eax = 0x80000000u; *io_esp += 8u; return 1; }
-        if (strcmp(name, "SetBkMode") == 0)       { *out_eax = 1u; *io_esp += 12u; return 1; }
-        if (strcmp(name, "DeleteObject") == 0 || strcmp(name, "DeleteDC") == 0) { *out_eax = 1u; *io_esp += 8u; return 1; }
-    }
-
-    /* ---- ole32.dll ---- */
-    if (ci_cmp(dll, "ole32.dll") == 0) {
-        if (strcmp(name, "CoInitialize") == 0)    { *out_eax = 0u; *io_esp += 8u; return 1; }
-        if (strcmp(name, "CoUninitialize") == 0)  { *io_esp += 4u; return 1; }
-        if (strcmp(name, "CoCreateInstance") == 0){ *out_eax = 0x80040154u; *io_esp += 24u; return 1; }
-    }
-
-    /* ---- WSOCK32.dll (offline stub) ---- */
-    if (ci_cmp(dll, "WSOCK32.dll") == 0) {
-        if (strcmp(name, "WSAStartup") == 0)      { *out_eax = 0u; *io_esp += 12u; return 1; }
-        if (strcmp(name, "WSACleanup") == 0)      { *out_eax = 0u; *io_esp += 4u; return 1; }
-        if (strcmp(name, "WSAGetLastError") == 0) { *out_eax = 10061u; *io_esp += 4u; return 1; }
-        if (strcmp(name, "gethostname") == 0)     { if (a1 && a2 > 0u) wr_cstr(a1, "PS3", a2); *out_eax = 0u; *io_esp += 12u; return 1; }
-    }
-
-    /* ---- VERSION.dll / WININET.dll ---- */
-    if (ci_cmp(dll, "VERSION.dll") == 0) {
-        if (strcmp(name, "GetFileVersionInfoSizeA") == 0) { *out_eax = 0u; *io_esp += 12u; return 1; }
-        if (strcmp(name, "GetFileVersionInfoA") == 0)     { *out_eax = 0u; *io_esp += 20u; return 1; }
-        if (strcmp(name, "VerQueryValueA") == 0)          { *out_eax = 0u; *io_esp += 20u; return 1; }
-    }
-    if (ci_cmp(dll, "WININET.dll") == 0) {
-        if (strcmp(name, "InternetOpenA") == 0)            { *out_eax = 0u; *io_esp += 24u; return 1; }
-        if (strcmp(name, "InternetCloseHandle") == 0)      { *out_eax = 1u; *io_esp += 8u; return 1; }
     }
 
     return 0;
