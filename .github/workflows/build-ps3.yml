@@ -136,6 +136,35 @@ jobs:
               uint64_t u; memcpy(&u, &d, 8); igi2_wr64(a, u);
           }
 
+          static inline RtStr igi2_rep_movs(uint8_t *m, uint32_t df, uint32_t cx, uint32_t si, uint32_t di, uint32_t sz) {
+              (void)m;
+              int32_t step = df ? -(int32_t)sz : (int32_t)sz;
+              while (cx) {
+                  if (sz == 1u)      igi2_wr8 (di, igi2_rd8 (si));
+                  else if (sz == 2u) igi2_wr16(di, igi2_rd16(si));
+                  else               igi2_wr32(di, igi2_rd32(si));
+                  si += (uint32_t)step;
+                  di += (uint32_t)step;
+                  cx--;
+              }
+              RtStr r = { 0u, si, di };
+              return r;
+          }
+
+          static inline RtStr igi2_rep_stos(uint8_t *m, uint32_t df, uint32_t cx, uint32_t di, uint32_t ax, uint32_t sz) {
+              (void)m;
+              int32_t step = df ? -(int32_t)sz : (int32_t)sz;
+              while (cx) {
+                  if (sz == 1u)      igi2_wr8 (di, (uint8_t)ax);
+                  else if (sz == 2u) igi2_wr16(di, (uint16_t)ax);
+                  else               igi2_wr32(di, ax);
+                  di += (uint32_t)step;
+                  cx--;
+              }
+              RtStr r = { 0u, 0u, di };
+              return r;
+          }
+
           #define IGI2_P2A(p)   ((uint32_t)((uintptr_t)(p) - (uintptr_t)g_mem))
 
           #undef GRD8
@@ -190,8 +219,8 @@ jobs:
 
           #undef rt_rep_movs
           #undef rt_rep_stos
-          #define rt_rep_movs(c, s, d, f, z) rt_rep_movs_slow((c), (s), (d), (f), (z))
-          #define rt_rep_stos(c, a, d, f, z) rt_rep_stos_slow((c), (a), (d), (f), (z))
+          #define rt_rep_movs(m, df, cx, si, di, sz) igi2_rep_movs((m), (df), (cx), (si), (di), (sz))
+          #define rt_rep_stos(m, df, cx, di, ax, sz) igi2_rep_stos((m), (df), (cx), (di), (ax), (sz))
           #endif /* IGI2_PS3_MEM_OVERRIDE */
           EOF
 
