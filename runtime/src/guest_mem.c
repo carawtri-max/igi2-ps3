@@ -1,11 +1,11 @@
 /*
  * runtime/src/guest_mem.c - 1 MB Sparse Demand-Paged Guest RAM for I.G.I.-2 (PS3)
  *
- * Maps the 4 GB 32-bit x86 virtual address space into 4096 x 1 MB pages allocated
- * on first write (zero-page fast path on untouched reads). Prevents IGI 2's
- * 127.78 MB zero-BSS tail from exhausting PS3's 256 MB XDR RAM.
- *
- * Exports g_guest_pages[4096] and guest_page_fault() for libigi2_recomp.a (igi2_gptr).
+ * Matches recomp_cache/include/recomp.h ABI exactly:
+ *   - 256 x 1 MB pages (0x00000000 .. 0x0FFFFFFF), index = (addr >> 20) & 255
+ *   - Heap/stack starts at 0x09000000 (pages 144..255), cleanly above igi2.exe
+ *     (0x00400000 .. 0x086761D6) with zero wrap-around aliasing.
+ *   - Exports g_guest_pages[256] and guest_page_fault() for libigi2_recomp.a.
  */
 
 #include "recomp.h"
@@ -13,24 +13,26 @@
 #include <string.h>
 #include <stdio.h>
 
+#define IGI2_VM_PAGES      256u
+#define IGI2_VM_PAGE_MASK  (IGI2_VM_PAGES - 1u)
+#define IGI2_SAFE_HEAP     0x09000000u /* pages 144..255: 112 MB clean virtual space */
+
 /* Exported directly for libigi2_recomp.a inline igi2_gptr() */
-uint8_t *g_guest_pages[GUEST_NUM_PAGES];
+uint8_t *g_guest_pages[IGI2_VM_PAGES];
 static uint32_t g_committed_pages = 0;
-static uint32_t g_heap_cursor = IGI2_HEAP_BASE;
+static uint32_t g_heap_cursor = IGI2_SAFE_HEAP;
 
 uint8_t *guest_page_fault(uint32_t page_idx) {
-    if (page_idx >= GUEST_NUM_PAGES) {
-        page_idx >>= GUEST_PAGE_SHIFT;
-    }
+    page_idx &= IGI2_VM_PAGE_MASK;
     if (g_guest_pages[page_idx]) return g_guest_pages[page_idx];
     if (g_committed_pages >= GUEST_MAX_PHYS_MB) {
-        printf("[IGI2-MEM] OOM: reached %u MB cap (page=0x%03X)\n",
+        printf("[IGI2-MEM] OOM: reached %u MB cap (page=0x%02X)\n",
                (unsigned)GUEST_MAX_PHYS_MB, (unsigned)page_idx);
         return g_guest_pages[0];
     }
     uint8_t *p = (uint8_t *)calloc(1u, GUEST_PAGE_SIZE);
     if (!p) {
-        printf("[IGI2-MEM] calloc failed for 1 MB page 0x%03X\n", (unsigned)page_idx);
+        printf("[IGI2-MEM] calloc failed for 1 MB page 0x%02X\n", (unsigned)page_idx);
         return g_guest_pages[0];
     }
     g_guest_pages[page_idx] = p;
@@ -41,7 +43,7 @@ uint8_t *guest_page_fault(uint32_t page_idx) {
 int guest_mem_init(void) {
     memset(g_guest_pages, 0, sizeof(g_guest_pages));
     g_committed_pages = 0;
-    g_heap_cursor = IGI2_HEAP_BASE;
+    g_heap_cursor = IGI2_SAFE_HEAP;
     /* Pre-allocate page 0 as safe zeroed guard page */
     guest_page_fault(0u);
     guest_mem_log_stats("init");
@@ -55,14 +57,14 @@ void guest_mem_log_stats(const char *tag) {
 }
 
 uint8_t igi2_rd8(uint32_t addr) {
-    uint8_t *p = g_guest_pages[addr >> GUEST_PAGE_SHIFT];
+    uint8_t *p = g_guest_pages[(addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK];
     return p ? p[addr & GUEST_PAGE_MASK] : 0u;
 }
 
 uint16_t igi2_rd16(uint32_t addr) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     if (off <= GUEST_PAGE_SIZE - 2u) {
-        uint8_t *p = g_guest_pages[addr >> GUEST_PAGE_SHIFT];
+        uint8_t *p = g_guest_pages[(addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK];
         if (!p) return 0u;
         return (uint16_t)p[off] | ((uint16_t)p[off + 1u] << 8);
     }
@@ -72,7 +74,7 @@ uint16_t igi2_rd16(uint32_t addr) {
 uint32_t igi2_rd32(uint32_t addr) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     if (off <= GUEST_PAGE_SIZE - 4u) {
-        uint8_t *p = g_guest_pages[addr >> GUEST_PAGE_SHIFT];
+        uint8_t *p = g_guest_pages[(addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK];
         if (!p) return 0u;
         return (uint32_t)p[off] |
                ((uint32_t)p[off + 1u] << 8) |
@@ -92,10 +94,10 @@ uint64_t igi2_rd64(uint32_t addr) {
 }
 
 void igi2_wr8(uint32_t addr, uint8_t val) {
-    uint32_t idx = addr >> GUEST_PAGE_SHIFT;
+    uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
     uint8_t *p = g_guest_pages[idx];
     if (!p) {
-        if (val == 0u) return; /* zero write to unmapped page is a no-op */
+        if (val == 0u) return;
         p = guest_page_fault(idx);
         if (!p) return;
     }
@@ -105,7 +107,7 @@ void igi2_wr8(uint32_t addr, uint8_t val) {
 void igi2_wr16(uint32_t addr, uint16_t val) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     if (off <= GUEST_PAGE_SIZE - 2u) {
-        uint32_t idx = addr >> GUEST_PAGE_SHIFT;
+        uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
         uint8_t *p = g_guest_pages[idx];
         if (!p) {
             if (val == 0u) return;
@@ -123,7 +125,7 @@ void igi2_wr16(uint32_t addr, uint16_t val) {
 void igi2_wr32(uint32_t addr, uint32_t val) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     if (off <= GUEST_PAGE_SIZE - 4u) {
-        uint32_t idx = addr >> GUEST_PAGE_SHIFT;
+        uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
         uint8_t *p = g_guest_pages[idx];
         if (!p) {
             if (val == 0u) return;
@@ -150,6 +152,10 @@ void igi2_wr64(uint32_t addr, uint64_t val) {
 uint32_t guest_virt_alloc(uint32_t size) {
     if (size == 0u) size = 16u;
     uint32_t aligned = (size + 15u) & ~15u;
+    if (g_heap_cursor + aligned >= 0x0FF00000u) {
+        printf("[IGI2-MEM] WARN: virtual heap near 256 MB ceiling (0x%08X)\n",
+               (unsigned)g_heap_cursor);
+    }
     uint32_t base = g_heap_cursor;
     g_heap_cursor += aligned;
     return base;
