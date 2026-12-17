@@ -13,7 +13,7 @@
 #include <sys/systime.h>
 
 /* ---- External Shim Hooks ---- */
-extern void mss32_mix_block(int16_t *out_stereo, int num_frames);
+extern void mss32_mix_block(float *out_lr, uint32_t frames);
 extern void dinput8_set_key(uint8_t dik_code, int down);
 extern void dinput8_add_mouse_delta(int32_t dx, int32_t dy, int32_t dz);
 extern void dinput8_set_mouse_button(int btn_idx, int down);
@@ -46,7 +46,6 @@ static sys_ppu_thread_t g_audio_tid     = 0;
 
 static void ps3_audio_thread(void *arg) {
     (void)arg;
-    int16_t pcm16[AUDIO_BLOCK_SAMPLES * 2];
     u32 last_block = 0xFFFFFFFFu;
     float *ring = (float *)(uintptr_t)g_audio_cfg.audioDataStart;
     volatile u32 *read_idx_ptr = (volatile u32 *)(uintptr_t)g_audio_cfg.readIndex;
@@ -57,11 +56,8 @@ static void ps3_audio_thread(void *arg) {
         u32 write_blk = (cur_read + 1u) % num_blocks;
         if (write_blk != last_block) {
             last_block = write_blk;
-            mss32_mix_block(pcm16, AUDIO_BLOCK_SAMPLES);
             float *dst = ring + (size_t)write_blk * AUDIO_BLOCK_SAMPLES * 2u;
-            for (int i = 0; i < AUDIO_BLOCK_SAMPLES * 2; i++) {
-                dst[i] = (float)pcm16[i] * (1.0f / 32768.0f);
-            }
+            mss32_mix_block(dst, AUDIO_BLOCK_SAMPLES);
         } else {
             sysUsleep(1000); /* 1 ms sleep, zero CPU waste */
         }
