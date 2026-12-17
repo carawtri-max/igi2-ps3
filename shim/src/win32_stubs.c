@@ -415,7 +415,6 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             *out_eax = g_env_va; *io_esp += 4u; return 1;
         }
         if (strcmp(name, "GetEnvironmentStringsW") == 0) {
-            /* Return NULL so MSVC6 CRT cleanly falls back to ANSI GetEnvironmentStrings */
             *out_eax = 0u; *io_esp += 4u; return 1;
         }
         if (strcmp(name, "FreeEnvironmentStringsA") == 0 || strcmp(name, "FreeEnvironmentStringsW") == 0) {
@@ -428,25 +427,21 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             *out_eax = 1u; *io_esp += 12u; return 1;
         }
         if (strcmp(name, "GetStringTypeA") == 0) {
-            /* 5 args: Locale, dwInfoType, lpSrcStr, cchSrc, lpCharType */
             if (a5 && (int32_t)a4 > 0 && a4 < 65536u) {
                 for (uint32_t i = 0; i < a4; i++) WR16(a5 + i * 2u, 0u);
             }
             *out_eax = 1u; *io_esp += 24u; return 1;
         }
         if (strcmp(name, "GetStringTypeW") == 0) {
-            /* 4 args: dwInfoType, lpSrcStr, cchSrc, lpCharType */
             if (a4 && (int32_t)a3 > 0 && a3 < 65536u) {
                 for (uint32_t i = 0; i < a3; i++) WR16(a4 + i * 2u, 0u);
             }
             *out_eax = 1u; *io_esp += 20u; return 1;
         }
         if (strcmp(name, "LCMapStringA") == 0 || strcmp(name, "LCMapStringW") == 0) {
-            /* 6 args */
             *out_eax = 0u; *io_esp += 28u; return 1;
         }
         if (strcmp(name, "GetLocaleInfoA") == 0) {
-            /* 4 args: Locale, LCType, lpLCData, cchData */
             const char *val = "1252";
             uint32_t need = 5u;
             if (a4 == 0u) {
@@ -538,7 +533,7 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         if (strcmp(name, "LoadLibraryA") == 0) {
             char lib[128]; rd_cstr(a1, lib, sizeof(lib));
             boot_log("LOADLIB:", lib);
-            if (ci_cmp(lib, "d3d8.dll") == 0 || ci_cmp(lib, "d3d8") == 0)          *out_eax = 0x7E000001u;
+            if (ci_cmp(lib, "d3d8.dll") == 0 || ci_cmp(lib, "d3d8") == 0)            *out_eax = 0x7E000001u;
             else if (ci_cmp(lib, "dinput8.dll") == 0 || ci_cmp(lib, "dinput8") == 0) *out_eax = 0x7E000002u;
             else if (ci_cmp(lib, "mss32.dll") == 0 || ci_cmp(lib, "mss32") == 0)     *out_eax = 0x7E000003u;
             else *out_eax = 0x7E000000u;
@@ -550,15 +545,15 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             if (a2 < 0x10000u) snprintf(proc, sizeof(proc), "#%u", a2);
             else rd_cstr(a2, proc, sizeof(proc));
             boot_log("GETPROC:", proc);
-            if (strcmp(proc, "Direct3DCreate8") == 0)        *out_eax = 0x7D000001u;
-            else if (strcmp(proc, "DirectInput8Create") == 0) *out_eax = 0x7D000002u;
+            if (strcmp(proc, "Direct3DCreate8") == 0)        *out_eax = 0x7F0F0001u;
+            else if (strcmp(proc, "DirectInput8Create") == 0) *out_eax = 0x7F0F0002u;
             else *out_eax = 0u;
             *io_esp += 12u; return 1;
         }
 
         /* ---- Synchronization, Threads & TLS ---- */
         if (strcmp(name, "CreateMutexA") == 0 || strcmp(name, "CreateMutexW") == 0) {
-            g_last_err = 0u; /* ERROR_SUCCESS (not already running) */
+            g_last_err = 0u;
             *out_eax = g_next_sync_handle++;
             *io_esp += 16u; return 1;
         }
@@ -771,7 +766,7 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             *out_eax = (uint32_t)strlen(wname);
             *io_esp += 20u; return 1;
         }
-        if (strcmp(name, "GetDriveTypeA") == 0)       { *out_eax = 3u; *io_esp += 8u; return 1; } /* DRIVE_FIXED */
+        if (strcmp(name, "GetDriveTypeA") == 0)       { *out_eax = 3u; *io_esp += 8u; return 1; }
         if (strcmp(name, "GetDiskFreeSpaceExA") == 0) {
             if (a2) wr_u64(a2, 4ULL * 1024ULL * 1024ULL * 1024ULL);
             if (a3) wr_u64(a3, 16ULL * 1024ULL * 1024ULL * 1024ULL);
@@ -797,7 +792,7 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             rd_cstr(a3, title, sizeof(title));
             FILE *f = fopen(BOOT_LOG, "a");
             if (f) { fprintf(f, "[MSGBOX] title=\"%s\" text=\"%s\"\n", title, text); fclose(f); }
-            *out_eax = 1u; /* IDOK */
+            *out_eax = 1u;
             *io_esp += 20u; return 1;
         }
         if (strcmp(name, "RegisterClassA") == 0 || strcmp(name, "RegisterClassExA") == 0) {
@@ -850,7 +845,6 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         if (strcmp(name, "SetWindowTextA") == 0)      { *out_eax = 1u; *io_esp += 12u; return 1; }
         if (strcmp(name, "FindWindowA") == 0)         { *out_eax = 0u; *io_esp += 12u; return 1; }
         if (strcmp(name, "wsprintfA") == 0) {
-            /* cdecl! caller cleans stack; just pop return address */
             if (a1 && a2) { char fmt[256]; rd_cstr(a2, fmt, sizeof(fmt)); wr_cstr(a1, fmt, 256u); *out_eax = (uint32_t)strlen(fmt); }
             else *out_eax = 0u;
             *io_esp += 4u; return 1;
@@ -872,7 +866,7 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
     if (ci_cmp(dll, "ADVAPI32.dll") == 0) {
         if (strcmp(name, "RegOpenKeyExA") == 0)       { if (a5) WR32(a5, 0x4001u); *out_eax = 0u; *io_esp += 24u; return 1; }
         if (strcmp(name, "RegCreateKeyExA") == 0)     { *out_eax = 0u; *io_esp += 40u; return 1; }
-        if (strcmp(name, "RegQueryValueExA") == 0)    { *out_eax = 2u; *io_esp += 28u; return 1; } /* ERROR_FILE_NOT_FOUND */
+        if (strcmp(name, "RegQueryValueExA") == 0)    { *out_eax = 2u; *io_esp += 28u; return 1; }
         if (strcmp(name, "RegSetValueExA") == 0)      { *out_eax = 0u; *io_esp += 28u; return 1; }
         if (strcmp(name, "RegCloseKey") == 0)         { *out_eax = 0u; *io_esp += 8u;  return 1; }
         if (strcmp(name, "GetUserNameA") == 0) {
@@ -903,7 +897,7 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         if (strcmp(name, "VerQueryValueA") == 0)          { *out_eax = 0u; *io_esp += 20u; return 1; }
     }
 
-    /* ---- WSOCK32.dll & WININET.dll (Offline Single-Player Stubs) ---- */
+    /* ---- WSOCK32.dll & WININET.dll ---- */
     if (ci_cmp(dll, "WSOCK32.dll") == 0) {
         if (strcmp(name, "WSAStartup") == 0)          { *out_eax = 0u; *io_esp += 12u; return 1; }
         if (strcmp(name, "WSACleanup") == 0)          { *out_eax = 0u; *io_esp += 4u;  return 1; }
