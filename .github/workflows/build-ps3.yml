@@ -134,47 +134,57 @@ jobs:
               uint64_t u; memcpy(&u, &d, 8); igi2_wr64(a, u);
           }
 
+          #define IGI2_P2A(p)   ((uint32_t)((uintptr_t)(p) - (uintptr_t)g_mem))
+
           #undef GRD8
           #undef GRD16
           #undef GRD32
           #undef GRD64
+          #undef GRDF32
+          #undef GRDF64
           #undef GWR8
           #undef GWR16
           #undef GWR32
           #undef GWR64
+          #undef GWRF32
+          #undef GWRF64
           #define GRD8(a)       igi2_rd8((uint32_t)(a))
           #define GRD16(a)      igi2_rd16((uint32_t)(a))
           #define GRD32(a)      igi2_rd32((uint32_t)(a))
           #define GRD64(a)      igi2_rd64((uint32_t)(a))
+          #define GRDF32(a)     igi2_rdf32((uint32_t)(a))
+          #define GRDF64(a)     igi2_rdf64((uint32_t)(a))
           #define GWR8(a,v)     igi2_wr8((uint32_t)(a), (uint8_t)(v))
           #define GWR16(a,v)    igi2_wr16((uint32_t)(a), (uint16_t)(v))
           #define GWR32(a,v)    igi2_wr32((uint32_t)(a), (uint32_t)(v))
           #define GWR64(a,v)    igi2_wr64((uint32_t)(a), (uint64_t)(v))
+          #define GWRF32(a,v)   igi2_wrf32((uint32_t)(a), (float)(v))
+          #define GWRF64(a,v)   igi2_wrf64((uint32_t)(a), (double)(v))
 
           #undef PRD8
           #undef PRD16
           #undef PRD32
           #undef PRD64
+          #undef PRDF32
+          #undef PRDF64
           #undef PWR8
           #undef PWR16
           #undef PWR32
           #undef PWR64
-          #undef PRDF32
-          #undef PRDF64
           #undef PWRF32
           #undef PWRF64
-          #define PRD8(m,a)     ((void)(m), igi2_rd8((uint32_t)(a)))
-          #define PRD16(m,a)    ((void)(m), igi2_rd16((uint32_t)(a)))
-          #define PRD32(m,a)    ((void)(m), igi2_rd32((uint32_t)(a)))
-          #define PRD64(m,a)    ((void)(m), igi2_rd64((uint32_t)(a)))
-          #define PWR8(m,a,v)   do { (void)(m); igi2_wr8((uint32_t)(a), (uint8_t)(v)); } while (0)
-          #define PWR16(m,a,v)  do { (void)(m); igi2_wr16((uint32_t)(a), (uint16_t)(v)); } while (0)
-          #define PWR32(m,a,v)  do { (void)(m); igi2_wr32((uint32_t)(a), (uint32_t)(v)); } while (0)
-          #define PWR64(m,a,v)  do { (void)(m); igi2_wr64((uint32_t)(a), (uint64_t)(v)); } while (0)
-          #define PRDF32(m,a)   ((void)(m), igi2_rdf32((uint32_t)(a)))
-          #define PRDF64(m,a)   ((void)(m), igi2_rdf64((uint32_t)(a)))
-          #define PWRF32(m,a,v) do { (void)(m); igi2_wrf32((uint32_t)(a), (float)(v)); } while (0)
-          #define PWRF64(m,a,v) do { (void)(m); igi2_wrf64((uint32_t)(a), (double)(v)); } while (0)
+          #define PRD8(p)       igi2_rd8(IGI2_P2A(p))
+          #define PRD16(p)      igi2_rd16(IGI2_P2A(p))
+          #define PRD32(p)      igi2_rd32(IGI2_P2A(p))
+          #define PRD64(p)      igi2_rd64(IGI2_P2A(p))
+          #define PRDF32(p)     igi2_rdf32(IGI2_P2A(p))
+          #define PRDF64(p)     igi2_rdf64(IGI2_P2A(p))
+          #define PWR8(p,v)     igi2_wr8(IGI2_P2A(p), (uint8_t)(v))
+          #define PWR16(p,v)    igi2_wr16(IGI2_P2A(p), (uint16_t)(v))
+          #define PWR32(p,v)    igi2_wr32(IGI2_P2A(p), (uint32_t)(v))
+          #define PWR64(p,v)    igi2_wr64(IGI2_P2A(p), (uint64_t)(v))
+          #define PWRF32(p,v)   igi2_wrf32(IGI2_P2A(p), (float)(v))
+          #define PWRF64(p,v)   igi2_wrf64(IGI2_P2A(p), (double)(v))
 
           #undef rt_rep_movs
           #undef rt_rep_stos
