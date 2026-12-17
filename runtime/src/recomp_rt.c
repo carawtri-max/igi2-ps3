@@ -584,6 +584,31 @@ void rt_noreturn(Ctx *c, uint32_t addr) {
     igi2_logf("NORETURN", "addr=0x%08X", (unsigned)addr);
 }
 
+/* ---- Tick-rate hooks (pass-through so IGI 2 runs native recompiled functions) ---- */
+int rt_tick_gate(Ctx *c, uint32_t fn, uint32_t esp, uint32_t flags, uint64_t *ret) {
+    (void)c; (void)fn; (void)esp; (void)flags; (void)ret;
+    return 0;
+}
+
+int rt_tick_now(void) {
+    return 1;
+}
+
+int rt_tick_step_count(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint64_t *ret) {
+    (void)c; (void)esp; (void)ecx; (void)eax; (void)ret;
+    return 0;
+}
+
+int rt_tick_camera_shake(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint64_t *ret) {
+    (void)c; (void)esp; (void)ecx; (void)eax; (void)ret;
+    return 0;
+}
+
+int rt_tick_cutscene_time(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint64_t *ret) {
+    (void)c; (void)esp; (void)ecx; (void)eax; (void)ret;
+    return 0;
+}
+
 /* ---- Entrypoint Launcher ---- */
 void igi2_run_entrypoint(uint32_t entry_va) {
     Ctx ctx;
