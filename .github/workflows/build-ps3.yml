@@ -14,68 +14,68 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Cache libigi2_recomp.a (v3 full sparse LE)
-        uses: actions/cache@v4
+      - name: Restore cached libigi2_recomp.a (v3)
+        uses: actions/cache/restore@v4
         id: recomp-cache
         with:
           path: recomp_cache
           key: igi2-recomp-v3-${{ hashFiles('igi2.exe') }}
 
-      - name: Build libigi2_recomp.a on cache miss
+      - name: Build libigi2_recomp.a (v3 full sparse LE override)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
         run: |
+          set -e
           export PS3DEV=/opt/ps3dk-src/stage/ps3dev
-          export PS3DK=/opt/ps3dk-src/stage/ps3dev/ps3dk
           export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$PATH"
 
-          python3 -m pip install --quiet --break-system-packages capstone pefile 2>/dev/null || python3 -m pip install --quiet capstone pefile
+          if ! python3 -c "import capstone, pefile" 2>/dev/null; then
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-pip git
+            python3 -m pip install --break-system-packages capstone pefile || python3 -m pip install capstone pefile
+          fi
+
           rm -rf /tmp/igi-recomp recomp_out recomp_cache
           git clone --depth 1 https://github.com/HenryKun55/igi-recomp.git /tmp/igi-recomp
 
           python3 - << 'EOF'
-          import re
+          # 1) Patch analyze.py for safe reg_name check
+          ap = "/tmp/igi-recomp/tools/recomp/analyze.py"
+          asrc = open(ap).read()
+          old_a = "return self.md.reg_name(a)[-2:] == self.md.reg_name(b)[-2:]"
+          new_a = "na, nb = self.md.reg_name(a), self.md.reg_name(b)\n        return bool(na and nb and na[-2:] == nb[-2:])"
+          if old_a in asrc:
+              open(ap, "w").write(asrc.replace(old_a, new_a, 1))
 
-          # 1. Fix analyze.py reg_name guard for IGI 2
-          p = "/tmp/igi-recomp/tools/recomp/analyze.py"
-          src = open(p).read()
-          old = "return self.md.reg_name(a)[-2:] == self.md.reg_name(b)[-2:]"
-          new = "na, nb = self.md.reg_name(a), self.md.reg_name(b)\n        return bool(na and nb and na[-2:] == nb[-2:])"
-          open(p, "w").write(src.replace(old, new, 1))
-
-          # 2. Strip IGI 1-specific hooks/HLE/tick_rate in gen.py
+          # 2) Patch gen.py to strip IGI 1 tick_rate, probes, and HLE hooks
           gp = "/tmp/igi-recomp/tools/recomp/gen.py"
           gsrc = open(gp).read()
-          gsrc = gsrc.replace(
-              "self.tick_mem, self.tick_imm, self.tick_slots = tick_rate.build(self.an)",
-              "self.tick_mem, self.tick_imm, self.tick_slots = {}, {}, {}"
-          )
-          gsrc = gsrc.replace("self.probes = ", "self.probes = set() # ")
-          gsrc = gsrc.replace("self.hle = ", "self.hle = {} # ")
-          gsrc = gsrc.replace("gate = tick_rate.GATES.get(entry)", "gate = None")
-          gsrc = gsrc.replace("repl = tick_rate.HOOKS.get(entry)", "repl = None")
+          repls = [
+              ("self.tick_mem, self.tick_imm, self.tick_slots = tick_rate.build(self.an)",
+               "self.tick_mem, self.tick_imm, self.tick_slots = {}, {}, {}"),
+              ("self.probes = ", "self.probes = set() # "),
+              ("self.hle = ", "self.hle = {} # "),
+          ]
+          for old_s, new_s in repls:
+              if old_s in gsrc:
+                  gsrc = gsrc.replace(old_s, new_s, 1)
           open(gp, "w").write(gsrc)
+          EOF
 
-          # 3. Patch recomp.h with FULL v3 sparse-RAM + hardware lwbrx/stwbrx LE overrides
-          rp = "/tmp/igi-recomp/runtime/include/recomp.h"
-          rsrc = open(rp).read()
-          rsrc = re.sub(
-              r'static inline __attribute__\(\(always_inline\)\) RtStr rt_rep_movs\([^\)]*\)\n\{.*?\n\}',
-              'static inline __attribute__((always_inline)) RtStr rt_rep_movs(uint8_t *gm, uint32_t df, uint32_t n, uint32_t si, uint32_t di, uint32_t size)\n{\n    return rt_rep_movs_slow(gm, df, n, si, di, size);\n}',
-              rsrc, count=1, flags=re.S
-          )
-          rsrc = re.sub(
-              r'static inline __attribute__\(\(always_inline\)\) RtStr rt_rep_stos\([^\)]*\)\n\{.*?\n\}',
-              'static inline __attribute__((always_inline)) RtStr rt_rep_stos(uint8_t *gm, uint32_t df, uint32_t n, uint32_t di, uint32_t v, uint32_t size)\n{\n    return rt_rep_stos_slow(gm, df, n, di, v, size);\n}',
-              rsrc, count=1, flags=re.S
-          )
-          override = r'''
-          /* === IGI2-PS3 Big-Endian (lwbrx/stwbrx) + 1MB Sparse Guest RAM Override (v3 FULL) === */
+          mkdir -p recomp_out recomp_cache/include
+          python3 /tmp/igi-recomp/tools/recomp/gen.py igi2.exe recomp_out
+          cp -r /tmp/igi-recomp/runtime/include/* recomp_cache/include/
+
+          cat << 'EOF' >> recomp_cache/include/recomp.h
+
+          /* === IGI2-PS3 v3: Full Big-Endian (lhbrx/lwbrx/sthbrx/stwbrx) + 1MB Sparse Guest RAM Override === */
+          #include <string.h>
           #define GUEST_PAGE_SHIFT 20u
           #define GUEST_PAGE_SIZE  (1u << GUEST_PAGE_SHIFT)
           #define GUEST_PAGE_MASK  (GUEST_PAGE_SIZE - 1u)
           #define GUEST_NUM_PAGES  256u
           extern uint8_t *g_guest_pages[GUEST_NUM_PAGES];
           uint8_t *guest_page_fault(uint32_t page_idx);
+
           static inline uint8_t *igi2_gptr(uint32_t a) {
               uint32_t pg = (a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
               uint8_t *b = g_guest_pages[pg];
@@ -94,46 +94,63 @@ jobs:
           static inline void igi2_st32(uint8_t *p, uint32_t v) {
               __asm__ volatile ("stwbrx %0, 0, %1" : : "r"(v), "r"(p) : "memory");
           }
-          static inline uint8_t  igi2_rd8(uint32_t a) { return *igi2_gptr(a); }
-          static inline void     igi2_wr8(uint32_t a, uint8_t v) { *igi2_gptr(a) = v; }
+
+          static inline uint8_t  igi2_rd8 (uint32_t a) { return *igi2_gptr(a); }
           static inline uint16_t igi2_rd16(uint32_t a) {
-              if (__builtin_expect((a & GUEST_PAGE_MASK) <= (GUEST_PAGE_SIZE - 2u), 1)) return igi2_ld16(igi2_gptr(a));
-              return (uint16_t)igi2_rd8(a) | ((uint16_t)igi2_rd8(a+1u) << 8);
-          }
-          static inline void igi2_wr16(uint32_t a, uint16_t v) {
-              if (__builtin_expect((a & GUEST_PAGE_MASK) <= (GUEST_PAGE_SIZE - 2u), 1)) { igi2_st16(igi2_gptr(a), v); return; }
-              igi2_wr8(a, (uint8_t)(v & 0xFFu)); igi2_wr8(a+1u, (uint8_t)(v >> 8));
+              if (__builtin_expect(((a & GUEST_PAGE_MASK) <= (GUEST_PAGE_MASK - 1u)), 1)) return igi2_ld16(igi2_gptr(a));
+              return (uint16_t)igi2_rd8(a) | ((uint16_t)igi2_rd8(a + 1u) << 8);
           }
           static inline uint32_t igi2_rd32(uint32_t a) {
-              if (__builtin_expect((a & GUEST_PAGE_MASK) <= (GUEST_PAGE_SIZE - 4u), 1)) return igi2_ld32(igi2_gptr(a));
-              return (uint32_t)igi2_rd8(a) | ((uint32_t)igi2_rd8(a+1u)<<8) | ((uint32_t)igi2_rd8(a+2u)<<16) | ((uint32_t)igi2_rd8(a+3u)<<24);
-          }
-          static inline void igi2_wr32(uint32_t a, uint32_t v) {
-              if (__builtin_expect((a & GUEST_PAGE_MASK) <= (GUEST_PAGE_SIZE - 4u), 1)) { igi2_st32(igi2_gptr(a), v); return; }
-              igi2_wr8(a, (uint8_t)(v & 0xFFu)); igi2_wr8(a+1u, (uint8_t)((v>>8)&0xFFu));
-              igi2_wr8(a+2u, (uint8_t)((v>>16)&0xFFu)); igi2_wr8(a+3u, (uint8_t)(v>>24));
+              if (__builtin_expect(((a & GUEST_PAGE_MASK) <= (GUEST_PAGE_MASK - 3u)), 1)) return igi2_ld32(igi2_gptr(a));
+              return (uint32_t)igi2_rd8(a) | ((uint32_t)igi2_rd8(a + 1u) << 8)
+                   | ((uint32_t)igi2_rd8(a + 2u) << 16) | ((uint32_t)igi2_rd8(a + 3u) << 24);
           }
           static inline uint64_t igi2_rd64(uint32_t a) {
-              uint64_t lo = (uint64_t)igi2_rd32(a);
-              uint64_t hi = (uint64_t)igi2_rd32(a + 4u);
-              return lo | (hi << 32);
+              return (uint64_t)igi2_rd32(a) | ((uint64_t)igi2_rd32(a + 4u) << 32);
           }
-          static inline void igi2_wr64(uint32_t a, uint64_t v) {
-              igi2_wr32(a, (uint32_t)(v & 0xFFFFFFFFu));
-              igi2_wr32(a + 4u, (uint32_t)(v >> 32));
-          }
-          static inline double igi2_rdf32(uint32_t a) {
-              uint32_t u = igi2_rd32(a); float f; memcpy(&f, &u, 4); return (double)f;
+          static inline float igi2_rdf32(uint32_t a) {
+              uint32_t u = igi2_rd32(a); float f; memcpy(&f, &u, 4); return f;
           }
           static inline double igi2_rdf64(uint32_t a) {
               uint64_t u = igi2_rd64(a); double d; memcpy(&d, &u, 8); return d;
           }
-          static inline void igi2_wrf32(uint32_t a, double v) {
-              float f = (float)v; uint32_t u; memcpy(&u, &f, 4); igi2_wr32(a, u);
+          static inline void igi2_wr8 (uint32_t a, uint8_t  v) { *igi2_gptr(a) = v; }
+          static inline void igi2_wr16(uint32_t a, uint16_t v) {
+              if (__builtin_expect(((a & GUEST_PAGE_MASK) <= (GUEST_PAGE_MASK - 1u)), 1)) { igi2_st16(igi2_gptr(a), v); return; }
+              igi2_wr8(a, (uint8_t)v); igi2_wr8(a + 1u, (uint8_t)(v >> 8));
           }
-          static inline void igi2_wrf64(uint32_t a, double v) {
-              uint64_t u; memcpy(&u, &v, 8); igi2_wr64(a, u);
+          static inline void igi2_wr32(uint32_t a, uint32_t v) {
+              if (__builtin_expect(((a & GUEST_PAGE_MASK) <= (GUEST_PAGE_MASK - 3u)), 1)) { igi2_st32(igi2_gptr(a), v); return; }
+              igi2_wr8(a, (uint8_t)v); igi2_wr8(a + 1u, (uint8_t)(v >> 8));
+              igi2_wr8(a + 2u, (uint8_t)(v >> 16)); igi2_wr8(a + 3u, (uint8_t)(v >> 24));
           }
+          static inline void igi2_wr64(uint32_t a, uint64_t v) {
+              igi2_wr32(a, (uint32_t)v); igi2_wr32(a + 4u, (uint32_t)(v >> 32));
+          }
+          static inline void igi2_wrf32(uint32_t a, float f) {
+              uint32_t u; memcpy(&u, &f, 4); igi2_wr32(a, u);
+          }
+          static inline void igi2_wrf64(uint32_t a, double d) {
+              uint64_t u; memcpy(&u, &d, 8); igi2_wr64(a, u);
+          }
+
+          #undef GRD8
+          #undef GRD16
+          #undef GRD32
+          #undef GRD64
+          #undef GWR8
+          #undef GWR16
+          #undef GWR32
+          #undef GWR64
+          #define GRD8(a)       igi2_rd8((uint32_t)(a))
+          #define GRD16(a)      igi2_rd16((uint32_t)(a))
+          #define GRD32(a)      igi2_rd32((uint32_t)(a))
+          #define GRD64(a)      igi2_rd64((uint32_t)(a))
+          #define GWR8(a,v)     igi2_wr8((uint32_t)(a), (uint8_t)(v))
+          #define GWR16(a,v)    igi2_wr16((uint32_t)(a), (uint16_t)(v))
+          #define GWR32(a,v)    igi2_wr32((uint32_t)(a), (uint32_t)(v))
+          #define GWR64(a,v)    igi2_wr64((uint32_t)(a), (uint64_t)(v))
+
           #undef PRD8
           #undef PRD16
           #undef PRD32
@@ -146,52 +163,48 @@ jobs:
           #undef PRDF64
           #undef PWRF32
           #undef PWRF64
-          #undef GRD8
-          #undef GRD16
-          #undef GRD32
-          #undef GRD64
-          #undef GWR8
-          #undef GWR16
-          #undef GWR32
-          #undef GWR64
-          #define PRD8(p)     ((uint32_t)igi2_rd8((uint32_t)(uintptr_t)(p)))
-          #define PRD16(p)    ((uint32_t)igi2_rd16((uint32_t)(uintptr_t)(p)))
-          #define PRD32(p)    igi2_rd32((uint32_t)(uintptr_t)(p))
-          #define PRD64(p)    igi2_rd64((uint32_t)(uintptr_t)(p))
-          #define PWR8(p, v)  igi2_wr8((uint32_t)(uintptr_t)(p), (uint8_t)(v))
-          #define PWR16(p, v) igi2_wr16((uint32_t)(uintptr_t)(p), (uint16_t)(v))
-          #define PWR32(p, v) igi2_wr32((uint32_t)(uintptr_t)(p), (uint32_t)(v))
-          #define PWR64(p, v) igi2_wr64((uint32_t)(uintptr_t)(p), (uint64_t)(v))
-          #define PRDF32(p)   igi2_rdf32((uint32_t)(uintptr_t)(p))
-          #define PRDF64(p)   igi2_rdf64((uint32_t)(uintptr_t)(p))
-          #define PWRF32(p,v) igi2_wrf32((uint32_t)(uintptr_t)(p), (v))
-          #define PWRF64(p,v) igi2_wrf64((uint32_t)(uintptr_t)(p), (v))
-          #define GRD8(a)     ((uint32_t)igi2_rd8((uint32_t)(a)))
-          #define GRD16(a)    ((uint32_t)igi2_rd16((uint32_t)(a)))
-          #define GRD32(a)    igi2_rd32((uint32_t)(a))
-          #define GRD64(a)    igi2_rd64((uint32_t)(a))
-          #define GWR8(a, v)  igi2_wr8((uint32_t)(a), (uint8_t)(v))
-          #define GWR16(a, v) igi2_wr16((uint32_t)(a), (uint16_t)(v))
-          #define GWR32(a, v) igi2_wr32((uint32_t)(a), (uint32_t)(v))
-          #define GWR64(a, v) igi2_wr64((uint32_t)(a), (uint64_t)(v))
-          '''
-          override = "\n".join(line[10:] if line.startswith("          ") else line for line in override.splitlines())
-          idx = rsrc.rfind("#endif")
-          rsrc = rsrc[:idx] + override + "\n#endif\n"
-          open(rp, "w").write(rsrc)
+          #define PRD8(m,a)     ((void)(m), igi2_rd8((uint32_t)(a)))
+          #define PRD16(m,a)    ((void)(m), igi2_rd16((uint32_t)(a)))
+          #define PRD32(m,a)    ((void)(m), igi2_rd32((uint32_t)(a)))
+          #define PRD64(m,a)    ((void)(m), igi2_rd64((uint32_t)(a)))
+          #define PWR8(m,a,v)   do { (void)(m); igi2_wr8((uint32_t)(a), (uint8_t)(v)); } while (0)
+          #define PWR16(m,a,v)  do { (void)(m); igi2_wr16((uint32_t)(a), (uint16_t)(v)); } while (0)
+          #define PWR32(m,a,v)  do { (void)(m); igi2_wr32((uint32_t)(a), (uint32_t)(v)); } while (0)
+          #define PWR64(m,a,v)  do { (void)(m); igi2_wr64((uint32_t)(a), (uint64_t)(v)); } while (0)
+          #define PRDF32(m,a)   ((void)(m), igi2_rdf32((uint32_t)(a)))
+          #define PRDF64(m,a)   ((void)(m), igi2_rdf64((uint32_t)(a)))
+          #define PWRF32(m,a,v) do { (void)(m); igi2_wrf32((uint32_t)(a), (float)(v)); } while (0)
+          #define PWRF64(m,a,v) do { (void)(m); igi2_wrf64((uint32_t)(a), (double)(v)); } while (0)
+
+          #undef rt_rep_movs
+          #undef rt_rep_stos
+          #define rt_rep_movs(c, s, d, f, z) rt_rep_movs_slow((c), (s), (d), (f), (z))
+          #define rt_rep_stos(c, a, d, f, z) rt_rep_stos_slow((c), (a), (d), (f), (z))
           EOF
 
-          mkdir -p recomp_out recomp_cache/include recomp_objs
-          python3 /tmp/igi-recomp/tools/recomp/gen.py igi2.exe recomp_out
-          cp /tmp/igi-recomp/runtime/include/*.h recomp_cache/include/
-          cp recomp_out/recomp_gen.h recomp_cache/include/
+          mkdir -p recomp_obj
+          find recomp_out -maxdepth 1 -name '*.c' | sort | xargs -P4 -I{} bash -c '
+            src="$1"
+            base=$(basename "$src" .c)
+            "$PS3DEV/ppu/bin/ppu-gcc" -O2 -std=c11 -Wno-unused-variable -Wno-unused-function -I./recomp_cache/include -I./recomp_out -c "$src" -o "recomp_obj/${base}.o"
+          ' _ {}
 
-          ls recomp_out/*.c | xargs -P4 -I{} sh -c '
-            base=$(basename "{}" .c)
-            "$PS3DEV/ppu/bin/ppu-gcc" -O2 -std=c11 -w -ffunction-sections -fdata-sections \
-              -Irecomp_cache/include -Irecomp_out -c "{}" -o "recomp_objs/${base}.o"
-          '
-          "$PS3DEV/ppu/bin/ppu-ar" rcs recomp_cache/libigi2_recomp.a recomp_objs/*.o
+          "$PS3DEV/ppu/bin/ppu-ar" rcs recomp_cache/libigi2_recomp.a recomp_obj/*.o
+          ls -lh recomp_cache/libigi2_recomp.a
+
+      - name: Save cached libigi2_recomp.a (v3)
+        if: steps.recomp-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: recomp_cache
+          key: igi2-recomp-v3-${{ hashFiles('igi2.exe') }}
+
+      - name: Verify recomp_cache
+        run: |
+          if [ ! -f recomp_cache/libigi2_recomp.a ]; then
+            echo "ERROR: recomp_cache/libigi2_recomp.a not found in cache!"
+            exit 1
+          fi
           ls -lh recomp_cache/libigi2_recomp.a
 
       - name: Compile RSX Shaders (NV40 asm)
@@ -225,29 +238,25 @@ jobs:
           cmake --build build -j4
           "$PS3DEV/ppu/bin/ppu-size" build/igi2.elf
 
-      - name: Build NPDRM EBOOT.BIN, PARAM.SFO and IGI200000.pkg
+      - name: Build NPDRM EBOOT.BIN and IGI200000.pkg
         run: |
           export PS3DEV=/opt/ps3dk-src/stage/ps3dev
-          export PS3DK=/opt/ps3dk-src/stage/ps3dev/ps3dk
+          export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$PATH"
           CONTENT_ID="UP0001-IGI200000_00-0000000000000000"
           mkdir -p pkg_root/USRDIR
           "$PS3DEV/bin/make_self_npdrm" build/igi2.elf pkg_root/USRDIR/EBOOT.BIN "$CONTENT_ID"
-          python3 - << 'EOF'
-          with open('/opt/ps3dk-src/cmake/templates/sfo.xml', 'r') as f:
-              xml = f.read()
-          xml = xml.replace('PS3DK Sample', 'I.G.I.-2: Covert Strike')
-          xml = xml.replace('PS3DK0001', 'IGI200000')
-          with open('build/sfo.xml', 'w') as f:
-              f.write(xml)
-          EOF
-          "$PS3DEV/bin/sfo" -f build/sfo.xml pkg_root/PARAM.SFO
-          "$PS3DEV/bin/pkg" --contentid="$CONTENT_ID" pkg_root IGI200000.pkg
-          ls -lh IGI200000.pkg pkg_root/USRDIR/EBOOT.BIN pkg_root/PARAM.SFO
+          "$PS3DEV/bin/sfo" \
+            --title "I.G.I.-2: Covert Strike" \
+            --appid "IGI200000" \
+            -f /opt/ps3dk-src/cmake/templates/sfo.xml \
+            pkg_root/PARAM.SFO
+          "$PS3DEV/bin/pkg" --contentid "$CONTENT_ID" pkg_root IGI200000.pkg
+          ls -lh pkg_root/USRDIR/EBOOT.BIN IGI200000.pkg
 
-      - name: Upload IGI200000.pkg
+      - name: Upload PS3 PKG & EBOOT artifact
         uses: actions/upload-artifact@v4
         with:
-          name: IGI200000-ps3-pkg
+          name: IGI200000-ps3
           path: |
             IGI200000.pkg
             pkg_root/USRDIR/EBOOT.BIN
