@@ -67,6 +67,8 @@ jobs:
 
           cat << 'EOF' >> recomp_cache/include/recomp.h
 
+          #ifndef IGI2_PS3_MEM_OVERRIDE
+          #define IGI2_PS3_MEM_OVERRIDE
           /* === IGI2-PS3 v3: Full Big-Endian (lhbrx/lwbrx/sthbrx/stwbrx) + 1MB Sparse Guest RAM Override === */
           #include <string.h>
           #define GUEST_PAGE_SHIFT 20u
@@ -190,6 +192,7 @@ jobs:
           #undef rt_rep_stos
           #define rt_rep_movs(c, s, d, f, z) rt_rep_movs_slow((c), (s), (d), (f), (z))
           #define rt_rep_stos(c, a, d, f, z) rt_rep_stos_slow((c), (a), (d), (f), (z))
+          #endif /* IGI2_PS3_MEM_OVERRIDE */
           EOF
 
           mkdir -p recomp_obj
