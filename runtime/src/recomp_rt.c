@@ -86,6 +86,14 @@ typedef struct GuestImport {
     GuestFn fn;
 } GuestImport;
 
+typedef struct RtStr {
+    uint32_t cx, si, di;
+} RtStr;
+
+typedef struct RtScas {
+    uint32_t ok, cx, di, last;
+} RtScas;
+
 /* Strong extern references force ld to pull dispatch_table.o from libigi2_recomp.a */
 extern const GuestFunc   g_guest_funcs[];
 extern const uint32_t    g_guest_func_count;
@@ -276,6 +284,62 @@ void rt_icall(Ctx *c, uint32_t target) {
 
 uint64_t rt_icall_fast(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint32_t target) {
     return rt_call_indirect_ic(c, target, esp, ecx, eax, NULL);
+}
+
+/* ---- x86 String Ops (Sparse Guest RAM Safe) ---- */
+RtStr rt_rep_movs_slow(uint8_t *gm, uint32_t df, uint32_t n, uint32_t si, uint32_t di, uint32_t size) {
+    (void)gm;
+    int32_t step = df ? -(int32_t)size : (int32_t)size;
+    while (n > 0u) {
+        if (size == 4u) {
+            igi2_wr32(di, igi2_rd32(si));
+        } else if (size == 2u) {
+            igi2_wr16(di, igi2_rd16(si));
+        } else {
+            igi2_wr8(di, igi2_rd8(si));
+        }
+        si = (uint32_t)((int32_t)si + step);
+        di = (uint32_t)((int32_t)di + step);
+        n--;
+    }
+    RtStr res = { 0u, si, di };
+    return res;
+}
+
+RtStr rt_rep_stos_slow(uint8_t *gm, uint32_t df, uint32_t n, uint32_t di, uint32_t v, uint32_t size) {
+    (void)gm;
+    int32_t step = df ? -(int32_t)size : (int32_t)size;
+    while (n > 0u) {
+        if (size == 4u) {
+            igi2_wr32(di, v);
+        } else if (size == 2u) {
+            igi2_wr16(di, (uint16_t)(v & 0xFFFFu));
+        } else {
+            igi2_wr8(di, (uint8_t)(v & 0xFFu));
+        }
+        di = (uint32_t)((int32_t)di + step);
+        n--;
+    }
+    RtStr res = { 0u, 0u, di };
+    return res;
+}
+
+RtScas rt_scasb_fwd(const uint8_t *gm, uint32_t n, uint32_t di, uint32_t al) {
+    (void)gm;
+    uint8_t target = (uint8_t)(al & 0xFFu);
+    uint8_t last = 0u;
+    uint32_t ok = 0u;
+    while (n > 0u) {
+        last = igi2_rd8(di);
+        di++;
+        n--;
+        if (last == target) {
+            ok = 1u;
+            break;
+        }
+    }
+    RtScas res = { ok, n, di, (uint32_t)last };
+    return res;
 }
 
 /* ---- x86 / x87 Support Helpers Expected by Generated Code ---- */
