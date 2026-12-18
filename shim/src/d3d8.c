@@ -1202,8 +1202,24 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             return D3D_OK;
         }
         case 74: *out_pop = 24u; return D3D_OK;
-        case 75: *out_pop = 20u; return D3DERR_NOTAVAILABLE;
-        case 76: *out_pop = 8u;  g_cur_fvf = a1; return D3D_OK;
+        case 75: { /* CreateVertexShader(pDecl, pFunc, pHandle, Usage) */
+            static uint32_t g_next_vs = 0x00010001u;
+            *out_pop = 20u;
+            if (a3) {
+                WR32(a3, g_next_vs);
+                g_next_vs += 2u; /* bit 0 = 1 marks VS handle vs FVF */
+            }
+            return D3D_OK;
+        }
+        case 76: /* SetVertexShader(Handle) */
+            *out_pop = 8u;
+            if (a1 & 1u) {
+                /* Shader handle: keep a valid default FVF for fixed-function unpacking */
+                g_cur_fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | 0x0100u;
+            } else {
+                g_cur_fvf = a1;
+            }
+            return D3D_OK;
         case 77: *out_pop = 8u;  if (a1) WR32(a1, g_cur_fvf); return D3D_OK;
         case 78: *out_pop = 8u;  return D3D_OK;
         case 79: *out_pop = 16u; return D3D_OK;
@@ -1234,9 +1250,17 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             if (a1) WR32(a1, (g_cur_ib >= 0) ? g_ibs[g_cur_ib].guest_obj : 0u);
             if (a2) WR32(a2, g_base_vidx);
             return D3D_OK;
+        case 87: { /* CreatePixelShader(pFunc, pHandle) */
+            static uint32_t g_next_ps = 0x00020001u;
+            *out_pop = 12u;
+            if (a2) {
+                WR32(a2, g_next_ps);
+                g_next_ps += 2u;
+            }
+            return D3D_OK;
+        }
         default:
-            *out_pop = (slot == 88 || slot == 89 || slot == 90 || slot == 96) ? 8u
-                     : (slot == 87) ? 12u : 16u;
+            *out_pop = (slot == 88 || slot == 89 || slot == 90 || slot == 96) ? 8u : 16u;
             return D3D_OK;
     }
 }

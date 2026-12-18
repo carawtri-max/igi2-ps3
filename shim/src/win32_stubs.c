@@ -146,6 +146,7 @@ static int ci_ncmp(const char *a, const char *b, size_t n) {
 }
 
 static int ci_wildmatch(const char *pat, const char *str) {
+    if (strcmp(pat, "*.*") == 0 || strcmp(pat, "*") == 0) return 1;
     while (*pat) {
         if (*pat == '*') {
             while (*pat == '*') pat++;
@@ -909,6 +910,7 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
 
     /* ---- ADVAPI32.dll ---- */
     if (ci_cmp(dll, "ADVAPI32.dll") == 0) {
+        if (strcmp(name, "RegOpenKeyA") == 0)         { if (a3) WR32(a3, 0x4001u); *out_eax = 0u; *io_esp += 16u; return 1; }
         if (strcmp(name, "RegOpenKeyExA") == 0)       { if (a5) WR32(a5, 0x4001u); *out_eax = 0u; *io_esp += 24u; return 1; }
         if (strcmp(name, "RegCreateKeyExA") == 0)     { *out_eax = 0u; *io_esp += 40u; return 1; }
         if (strcmp(name, "RegQueryValueExA") == 0)    { *out_eax = 2u; *io_esp += 28u; return 1; }
