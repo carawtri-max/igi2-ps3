@@ -761,9 +761,60 @@ void rt_longjmp(Ctx *c, uint32_t guest_buf) {
 
 /* ---- Diagnostic & Fault Hooks ---- */
 void rt_unimplemented(Ctx *c, uint32_t eip, const char *insn) {
-    (void)c;
     if (!seen_before(g_seen_icall, &g_seen_icall_n, eip)) {
-        igi2_logf("UNIMP_INSN", "eip=0x%08X insn=%s", (unsigned)eip, insn ? insn : "?");
+        igi2_logf("UNIMP_INSN", "eip=0x%08X insn=%s esp=0x%08X ebp=0x%08X",
+                  (unsigned)eip, insn ? insn : "?",
+                  (unsigned)c->r[4], (unsigned)c->r[5]);
+    }
+    /* Because the recompiler emits `rt_unimplemented(...); return RETC;` immediately,
+     * any CPUID / pushal MMX/SSE/3DNow feature-check function would otherwise return
+     * without unwinding its prologue pushes or return address, smashing caller ESP.
+     * Unwind each known CPUID/MMX detector cleanly and report 0 (pure scalar x86). */
+    if (eip == 0x0044D8B1u) {
+        /* 0x0044D860: engine CPU feature probe (push ebp; mov ebp,esp; ...; push ebx,esi,edi) */
+        igi2_wr32(0x0073D230u, 0u);
+        igi2_wr32(0x0073D234u, 0u);
+        igi2_wr32(0x0073D238u, 0u);
+        igi2_wr32(0x0073D23Cu, 0u);
+        c->r[7] = igi2_rd32(c->r[4] + 0u); /* edi */
+        c->r[6] = igi2_rd32(c->r[4] + 4u); /* esi */
+        c->r[3] = igi2_rd32(c->r[4] + 8u); /* ebx */
+        c->r[4] = c->r[5];                 /* mov esp, ebp */
+        c->r[5] = igi2_rd32(c->r[4]);      /* pop ebp */
+        c->r[4] += 8u;                     /* pop ebp + ret */
+        c->r[0] = 0u;
+        return;
+    }
+    if (eip == 0x00635CECu) {
+        /* 0x00635CE6: MMX check (push ecx, ebx, esi, edi; xor eax,eax; pusha; cpuid) */
+        c->r[7] = igi2_rd32(c->r[4] + 0u);  /* edi */
+        c->r[6] = igi2_rd32(c->r[4] + 4u);  /* esi */
+        c->r[3] = igi2_rd32(c->r[4] + 8u);  /* ebx */
+        c->r[1] = igi2_rd32(c->r[4] + 12u); /* ecx */
+        c->r[4] += 20u;                     /* 4 pushes + ret */
+        c->r[0] = 0u;
+        return;
+    }
+    if (eip == 0x00635DAFu || eip == 0x00635E06u || eip == 0x006428D9u) {
+        /* 0x00635DA4 (3DNow), 0x00635DDC (SSE/SSE2), 0x006428B0 (CPU vendor/MMX):
+         * all have standard ebp frame + push ebx, esi, edi right before unimp insn. */
+        c->r[7] = igi2_rd32(c->r[4] + 0u); /* edi */
+        c->r[6] = igi2_rd32(c->r[4] + 4u); /* esi */
+        c->r[3] = igi2_rd32(c->r[4] + 8u); /* ebx */
+        c->r[4] = c->r[5];                 /* mov esp, ebp */
+        c->r[5] = igi2_rd32(c->r[4]);      /* pop ebp */
+        c->r[4] += 8u;                     /* pop ebp + ret */
+        c->r[0] = 0u;
+        return;
+    }
+    if (eip == 0x00644256u) {
+        /* 0x00644239: libjpeg MMX check (push ebp; mov ebp,esp; push ecx; push ebx; push ebx) */
+        c->r[3] = igi2_rd32(c->r[4]);      /* ebx */
+        c->r[4] = c->r[5];                 /* mov esp, ebp */
+        c->r[5] = igi2_rd32(c->r[4]);      /* pop ebp */
+        c->r[4] += 8u;                     /* pop ebp + ret */
+        c->r[0] = 0u;
+        return;
     }
 }
 
