@@ -970,8 +970,102 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             if (pp) WR32(pp, sf->guest_obj);
             return D3D_OK;
         }
-        case 28: *out_pop = 24u; return D3D_OK;
-        case 29: *out_pop = 12u; return D3D_OK;
+        case 28: { /* CopyRects(pSrcSurf, pSrcRects, cRects, pDstSurf, pDstPts) */
+            *out_pop = 24u;
+            int32_t sid = find_surf(a1);
+            int32_t did = find_surf(a4);
+            if (sid >= 0 && did >= 0 && g_surfs[sid].guest_data && g_surfs[did].guest_data) {
+                D3D8Surf *ss = &g_surfs[sid];
+                D3D8Surf *ds = &g_surfs[did];
+                uint32_t spitch = 0, ssize = 0, dpitch = 0, dsize = 0;
+                d3d8_calc_surface_layout(ss->format, ss->width, ss->height, &spitch, &ssize);
+                d3d8_calc_surface_layout(ds->format, ds->width, ds->height, &dpitch, &dsize);
+                int is_dxt = (ss->format == D3DFMT_DXT1 || ss->format == D3DFMT_DXT3 || ss->format == D3DFMT_DXT5);
+                if (is_dxt || a2 == 0u || a3 == 0u) {
+                    if (is_dxt || (ss->width == ds->width && ss->height == ds->height && spitch == dpitch)) {
+                        uint32_t nbytes = (ssize < dsize) ? ssize : dsize;
+                        for (uint32_t i = 0; i < nbytes; i++)
+                            WR8(ds->guest_data + i, RD8(ss->guest_data + i));
+                    } else {
+                        uint32_t rows = (ss->height < ds->height) ? ss->height : ds->height;
+                        uint32_t rbytes = (spitch < dpitch) ? spitch : dpitch;
+                        for (uint32_t y = 0; y < rows; y++) {
+                            uint32_t srow = ss->guest_data + y * spitch;
+                            uint32_t drow = ds->guest_data + y * dpitch;
+                            for (uint32_t x = 0; x < rbytes; x++)
+                                WR8(drow + x, RD8(srow + x));
+                        }
+                    }
+                } else {
+                    uint32_t bpp = (ss->width > 0u) ? (spitch / ss->width) : 4u;
+                    if (bpp == 0u) bpp = 4u;
+                    for (uint32_t r = 0; r < a3; r++) {
+                        int32_t sx0 = (int32_t)RD32(a2 + r * 16u +  0u);
+                        int32_t sy0 = (int32_t)RD32(a2 + r * 16u +  4u);
+                        int32_t sx1 = (int32_t)RD32(a2 + r * 16u +  8u);
+                        int32_t sy1 = (int32_t)RD32(a2 + r * 16u + 12u);
+                        int32_t dx0 = a5 ? (int32_t)RD32(a5 + r * 8u + 0u) : sx0;
+                        int32_t dy0 = a5 ? (int32_t)RD32(a5 + r * 8u + 4u) : sy0;
+                        if (sx0 < 0) sx0 = 0;
+                        if (sy0 < 0) sy0 = 0;
+                        if (dx0 < 0) dx0 = 0;
+                        if (dy0 < 0) dy0 = 0;
+                        int32_t rw = sx1 - sx0;
+                        int32_t rh = sy1 - sy0;
+                        if (rw <= 0 || rh <= 0) continue;
+                        if ((uint32_t)(sx0 + rw) > ss->width)  rw = (int32_t)ss->width  - sx0;
+                        if ((uint32_t)(sy0 + rh) > ss->height) rh = (int32_t)ss->height - sy0;
+                        if ((uint32_t)(dx0 + rw) > ds->width)  rw = (int32_t)ds->width  - dx0;
+                        if ((uint32_t)(dy0 + rh) > ds->height) rh = (int32_t)ds->height - dy0;
+                        if (rw <= 0 || rh <= 0) continue;
+                        uint32_t rbytes = (uint32_t)rw * bpp;
+                        for (int32_t y = 0; y < rh; y++) {
+                            uint32_t srow = ss->guest_data + (uint32_t)(sy0 + y) * spitch + (uint32_t)sx0 * bpp;
+                            uint32_t drow = ds->guest_data + (uint32_t)(dy0 + y) * dpitch + (uint32_t)dx0 * bpp;
+                            for (uint32_t x = 0; x < rbytes; x++)
+                                WR8(drow + x, RD8(srow + x));
+                        }
+                    }
+                }
+                if (ds->parent_tex >= 0) {
+                    static int s_cr_logged = 0;
+                    if (!s_cr_logged) {
+                        s_cr_logged = 1;
+                        igi2_logf("D3D8", "FIRST CopyRects -> tex=%d lv=%u (%ux%u fmt=0x%X)",
+                                  (int)ds->parent_tex, (unsigned)ds->parent_level,
+                                  (unsigned)ds->width, (unsigned)ds->height, (unsigned)ds->format);
+                    }
+                    d3d8_upload_texture_level(ds->parent_tex, ds->parent_level);
+                }
+            }
+            return D3D_OK;
+        }
+        case 29: { /* UpdateTexture(pSrcTex, pDstTex) */
+            *out_pop = 12u;
+            int32_t sid = find_tex(a1);
+            int32_t did = find_tex(a2);
+            if (sid >= 0 && did >= 0) {
+                D3D8Tex *st = &g_texs[sid];
+                D3D8Tex *dt = &g_texs[did];
+                uint32_t lv = (st->levels < dt->levels) ? st->levels : dt->levels;
+                for (uint32_t l = 0; l < lv; l++) {
+                    if (st->guest_mips[l] && dt->guest_mips[l]) {
+                        uint32_t nbytes = (st->mip_size[l] < dt->mip_size[l]) ? st->mip_size[l] : dt->mip_size[l];
+                        for (uint32_t i = 0; i < nbytes; i++)
+                            WR8(dt->guest_mips[l] + i, RD8(st->guest_mips[l] + i));
+                        d3d8_upload_texture_level(did, l);
+                    }
+                }
+                static int s_ut_logged = 0;
+                if (!s_ut_logged) {
+                    s_ut_logged = 1;
+                    igi2_logf("D3D8", "FIRST UpdateTexture -> tex=%d (%ux%u fmt=0x%X lv=%u)",
+                              (int)did, (unsigned)dt->width, (unsigned)dt->height,
+                              (unsigned)dt->format, (unsigned)lv);
+                }
+            }
+            return D3D_OK;
+        }
         case 30: *out_pop = 8u;  return D3D_OK;
         case 31: *out_pop = 12u; return D3D_OK;
         case 32: *out_pop = 8u;  if (a1) WR32(a1, g_backbuf_surf); return D3D_OK;
