@@ -1,7 +1,7 @@
 /*
  * runtime/src/guest_mem.c - 1 MB Sparse Demand-Paged Guest RAM for I.G.I.-2 (PS3)
  *
- * Uses direct PS3 LV2 sysMemoryAllocate(..., SYS_MEMORY_PAGE_SIZE_1M) so every
+ * Uses direct PS3 LV2 sys_memory_allocate(..., SYS_MEMORY_PAGE_SIZE_1M) so every
  * 1 MB guest page consumes EXACTLY 1.000 MB of XDR RAM (zero dlmalloc/sbrk 2 MB
  * rounding waste that previously capped calloc() at 63 MB!).
  *
@@ -41,7 +41,7 @@ static uint8_t g_emergency_page[4096];
 static uint8_t *alloc_1mb_zero_page(void) {
 #ifdef __lv2ppu__
     sys_mem_addr_t addr = 0;
-    if (sysMemoryAllocate(GUEST_PAGE_SIZE, SYS_MEMORY_PAGE_SIZE_1M, &addr) == 0 && addr != 0) {
+    if (sys_memory_allocate(GUEST_PAGE_SIZE, SYS_MEMORY_PAGE_SIZE_1M, &addr) == 0 && addr != 0) {
         uint8_t *p = (uint8_t *)(uintptr_t)addr;
         memset(p, 0, GUEST_PAGE_SIZE);
         return p;
