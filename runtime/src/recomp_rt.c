@@ -39,7 +39,7 @@ static uint32_t g_api_trace_n = 0;
 #define MAX_API_TRACE 350u
 static uint32_t g_d3d_trace_n = 0;
 static uint32_t g_di8_trace_n = 0;
-#define MAX_COM_TRACE 80u
+#define MAX_COM_TRACE 200u
 
 static int seen_before(uint32_t *arr, uint32_t *cnt, uint32_t key) {
     for (uint32_t i = 0; i < *cnt; i++) {
@@ -316,8 +316,20 @@ void rt_dispatch(Ctx *c, uint32_t target) {
     }
 
     if (!seen_before(g_seen_icall, &g_seen_icall_n, target)) {
-        igi2_logf("ICALL_MISS", "target=0x%08X esp=0x%08X (funcs=%u)",
-                  (unsigned)target, (unsigned)c->r[4], (unsigned)g_guest_func_count);
+        uint32_t esp_now = c->r[4];
+        uint32_t ret_va  = igi2_rd32(esp_now);
+        igi2_logf("ICALL_MISS",
+                  "target=0x%08X ret=0x%08X esp=0x%08X ebp=0x%08X eax=0x%08X ecx=0x%08X edx=0x%08X ebx=0x%08X esi=0x%08X edi=0x%08X",
+                  (unsigned)target, (unsigned)ret_va, (unsigned)esp_now,
+                  (unsigned)c->r[5], (unsigned)c->r[0], (unsigned)c->r[1],
+                  (unsigned)c->r[2], (unsigned)c->r[3], (unsigned)c->r[6], (unsigned)c->r[7]);
+        igi2_logf("ICALL_STK",
+                  "stk[0..5]=%08X %08X %08X %08X %08X %08X | tgt[0..3]=%08X %08X %08X %08X",
+                  (unsigned)igi2_rd32(esp_now + 0u),  (unsigned)igi2_rd32(esp_now + 4u),
+                  (unsigned)igi2_rd32(esp_now + 8u),  (unsigned)igi2_rd32(esp_now + 12u),
+                  (unsigned)igi2_rd32(esp_now + 16u), (unsigned)igi2_rd32(esp_now + 20u),
+                  (unsigned)igi2_rd32(target + 0u),   (unsigned)igi2_rd32(target + 4u),
+                  (unsigned)igi2_rd32(target + 8u),   (unsigned)igi2_rd32(target + 12u));
     }
     c->r[4] += 4u; /* pop return address */
 }
