@@ -1,8 +1,4 @@
-void main(
-    float4 inCol : COLOR0,
-    float2 inUV  : TEXCOORD0,
-    uniform sampler2D tex0 : TEXUNIT0,
-    out float4 outCol : COLOR
-) {
-    outCol = tex2D(tex0, inUV) * inCol;
-}
+!!FP2.0
+TEX R0, f[TEX0], TEX0, 2D;
+MUL o[COLR], R0, f[COL0];
+END
