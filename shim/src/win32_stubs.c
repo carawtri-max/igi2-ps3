@@ -281,6 +281,10 @@ static int resolve_ps3_path(const char *win_path, char *out_abs, size_t max_len,
 #define FIND_HANDLE_BASE 0x2000u
 
 static FILE *g_files[MAX_FILES];
+static uint64_t g_file_ft[MAX_FILES];
+#define MAP_HANDLE_BASE 0x22000000u
+#define MAX_MAPS 64
+static uint32_t g_map_hfile[MAX_MAPS];
 
 typedef struct {
     int  used;
@@ -310,7 +314,13 @@ static uint32_t win32_create_file(uint32_t lpFileName, uint32_t dwAccess, uint32
     }
     for (int i = 0; i < MAX_FILES; i++) {
         if (!g_files[i]) {
+            struct stat st;
+            uint64_t ft = 126890000000000000ULL; /* ~2003-01-01 fallback */
+            if (stat(ps3_path, &st) == 0) {
+                ft = ((uint64_t)st.st_mtime * 10000000ULL) + 116444736000000000ULL;
+            }
             g_files[i] = fp;
+            g_file_ft[i] = ft;
             g_last_err = 0u;
             return FILE_HANDLE_BASE + (uint32_t)i;
         }
@@ -837,6 +847,7 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
                 int whence = (a4 == 1u) ? SEEK_CUR : (a4 == 2u ? SEEK_END : SEEK_SET);
                 fseek(fp, (long)(int32_t)a2, whence);
                 long pos = ftell(fp);
+                if (a3) WR32(a3, 0u);
                 *out_eax = (pos >= 0) ? (uint32_t)pos : 0xFFFFFFFFu;
             } else {
                 *out_eax = 0xFFFFFFFFu;
@@ -858,6 +869,10 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             *io_esp += 12u; return 1;
         }
         if (strcmp(name, "CloseHandle") == 0) {
+            if (a1 >= MAP_HANDLE_BASE && a1 < MAP_HANDLE_BASE + MAX_MAPS) {
+                g_map_hfile[a1 - MAP_HANDLE_BASE] = 0u;
+                *out_eax = 1u; *io_esp += 8u; return 1;
+            }
             if (a1 >= FILE_HANDLE_BASE && a1 < FILE_HANDLE_BASE + MAX_FILES && g_files[a1 - FILE_HANDLE_BASE]) {
                 fclose(g_files[a1 - FILE_HANDLE_BASE]);
                 g_files[a1 - FILE_HANDLE_BASE] = NULL;
@@ -952,6 +967,176 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             }
             *io_esp += 8u; return 1;
         }
+        /* ---- FileTime / Mapping / Compare / Thread / Misc (Full IAT Coverage) ---- */
+        if (strcmp(name, "GetFileTime") == 0) {
+            if (a1 >= FILE_HANDLE_BASE && a1 < FILE_HANDLE_BASE + MAX_FILES && g_files[a1 - FILE_HANDLE_BASE]) {
+                uint64_t ft = g_file_ft[a1 - FILE_HANDLE_BASE];
+                if (a2) wr_u64(a2, ft);
+                if (a3) wr_u64(a3, ft);
+                if (a4) wr_u64(a4, ft);
+                *out_eax = 1u;
+            } else {
+                *out_eax = 0u;
+            }
+            *io_esp += 20u; return 1;
+        }
+        if (strcmp(name, "CompareFileTime") == 0) {
+            uint64_t t1 = a1 ? ((uint64_t)RD32(a1) | ((uint64_t)RD32(a1 + 4u) << 32)) : 0ULL;
+            uint64_t t2 = a2 ? ((uint64_t)RD32(a2) | ((uint64_t)RD32(a2 + 4u) << 32)) : 0ULL;
+            *out_eax = (t1 < t2) ? 0xFFFFFFFFu : ((t1 > t2) ? 1u : 0u);
+            *io_esp += 12u; return 1;
+        }
+        if (strcmp(name, "FileTimeToLocalFileTime") == 0) {
+            if (a1 && a2) { WR32(a2, RD32(a1)); WR32(a2 + 4u, RD32(a1 + 4u)); }
+            *out_eax = 1u; *io_esp += 12u; return 1;
+        }
+        if (strcmp(name, "FileTimeToSystemTime") == 0) {
+            if (a2) {
+                WR16(a2 + 0u, 2003u); WR16(a2 + 2u, 2u); WR16(a2 + 4u, 5u); WR16(a2 + 6u, 21u);
+                WR16(a2 + 8u, 12u);   WR16(a2 + 10u, 0u); WR16(a2 + 12u, 0u); WR16(a2 + 14u, 0u);
+            }
+            *out_eax = 1u; *io_esp += 12u; return 1;
+        }
+        if (strcmp(name, "SystemTimeToFileTime") == 0) {
+            if (a2) wr_u64(a2, 126890000000000000ULL);
+            *out_eax = 1u; *io_esp += 12u; return 1;
+        }
+        if (strcmp(name, "CreateFileW") == 0) {
+            char wbuf[512];
+            uint32_t wi = 0u;
+            while (a1 && wi + 1u < sizeof(wbuf)) {
+                uint16_t wc = RD16(a1 + wi * 2u);
+                if (!wc) break;
+                wbuf[wi++] = (wc < 128u) ? (char)wc : '_';
+            }
+            wbuf[wi] = '\0';
+            uint32_t tmp = guest_virt_alloc(512u);
+            if (tmp) {
+                wr_cstr(tmp, wbuf, 512u);
+                *out_eax = win32_create_file(tmp, a2, a5);
+                guest_virt_free(tmp);
+            } else {
+                *out_eax = 0xFFFFFFFFu;
+            }
+            *io_esp += 32u; return 1;
+        }
+        if (strcmp(name, "CreateFileMappingA") == 0) {
+            uint32_t mh = 0u;
+            for (int i = 0; i < MAX_MAPS; i++) {
+                if (!g_map_hfile[i]) { g_map_hfile[i] = a1; mh = MAP_HANDLE_BASE + (uint32_t)i; break; }
+            }
+            *out_eax = mh; *io_esp += 28u; return 1;
+        }
+        if (strcmp(name, "MapViewOfFile") == 0) {
+            uint32_t base = 0u;
+            if (a1 >= MAP_HANDLE_BASE && a1 < MAP_HANDLE_BASE + MAX_MAPS) {
+                uint32_t fh = g_map_hfile[a1 - MAP_HANDLE_BASE];
+                if (fh >= FILE_HANDLE_BASE && fh < FILE_HANDLE_BASE + MAX_FILES && g_files[fh - FILE_HANDLE_BASE]) {
+                    FILE *fp = g_files[fh - FILE_HANDLE_BASE];
+                    long cur = ftell(fp);
+                    fseek(fp, 0, SEEK_END);
+                    long fsz = ftell(fp);
+                    uint32_t off = a4;
+                    uint32_t want = a5 ? a5 : ((fsz > (long)off) ? (uint32_t)(fsz - (long)off) : 0u);
+                    if (want > 0u) {
+                        base = guest_virt_alloc(want);
+                        if (base) {
+                            fseek(fp, (long)off, SEEK_SET);
+                            uint8_t buf[4096];
+                            uint32_t rem = want, dst = base;
+                            while (rem > 0u) {
+                                uint32_t chunk = rem > sizeof(buf) ? (uint32_t)sizeof(buf) : rem;
+                                size_t n = fread(buf, 1, chunk, fp);
+                                if (n == 0) break;
+                                for (size_t i = 0; i < n; i++) WR8(dst + (uint32_t)i, buf[i]);
+                                dst += (uint32_t)n; rem -= (uint32_t)n;
+                            }
+                        }
+                    }
+                    fseek(fp, cur, SEEK_SET);
+                }
+            }
+            *out_eax = base; *io_esp += 24u; return 1;
+        }
+        if (strcmp(name, "UnmapViewOfFile") == 0)     { *out_eax = 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "CompareStringA") == 0) {
+            int n1 = (int32_t)a4, n2 = (int32_t)a6;
+            int nocase = (a2 & 1u) != 0u;
+            int i = 0, cmp = 0;
+            for (;;) {
+                int end1 = (n1 >= 0) ? (i >= n1) : (RD8(a3 + (uint32_t)i) == 0u);
+                int end2 = (n2 >= 0) ? (i >= n2) : (RD8(a5 + (uint32_t)i) == 0u);
+                if (end1 && end2) { cmp = 0; break; }
+                if (end1) { cmp = -1; break; }
+                if (end2) { cmp = 1; break; }
+                int c1 = RD8(a3 + (uint32_t)i), c2 = RD8(a5 + (uint32_t)i);
+                if (nocase) { c1 = tolower(c1); c2 = tolower(c2); }
+                if (c1 != c2) { cmp = (c1 < c2) ? -1 : 1; break; }
+                i++;
+            }
+            *out_eax = (cmp < 0) ? 1u : ((cmp > 0) ? 3u : 2u);
+            *io_esp += 28u; return 1;
+        }
+        if (strcmp(name, "CompareStringW") == 0) {
+            int n1 = (int32_t)a4, n2 = (int32_t)a6;
+            int nocase = (a2 & 1u) != 0u;
+            int i = 0, cmp = 0;
+            for (;;) {
+                int end1 = (n1 >= 0) ? (i >= n1) : (RD16(a3 + (uint32_t)i * 2u) == 0u);
+                int end2 = (n2 >= 0) ? (i >= n2) : (RD16(a5 + (uint32_t)i * 2u) == 0u);
+                if (end1 && end2) { cmp = 0; break; }
+                if (end1) { cmp = -1; break; }
+                if (end2) { cmp = 1; break; }
+                int c1 = RD16(a3 + (uint32_t)i * 2u), c2 = RD16(a5 + (uint32_t)i * 2u);
+                if (nocase && c1 < 128 && c2 < 128) { c1 = tolower(c1); c2 = tolower(c2); }
+                if (c1 != c2) { cmp = (c1 < c2) ? -1 : 1; break; }
+                i++;
+            }
+            *out_eax = (cmp < 0) ? 1u : ((cmp > 0) ? 3u : 2u);
+            *io_esp += 28u; return 1;
+        }
+        if (strcmp(name, "CreateThread") == 0) {
+            if (a6) WR32(a6, 2u);
+            *out_eax = 0x66660001u; *io_esp += 28u; return 1;
+        }
+        if (strcmp(name, "GetExitCodeThread") == 0) {
+            if (a2) WR32(a2, 0u);
+            *out_eax = 1u; *io_esp += 12u; return 1;
+        }
+        if (strcmp(name, "EnumSystemLocalesA") == 0)  { *out_eax = 1u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "FindResourceA") == 0 || strcmp(name, "FindResourceW") == 0) { *out_eax = 0u; *io_esp += 16u; return 1; }
+        if (strcmp(name, "LoadResource") == 0 || strcmp(name, "SizeofResource") == 0) { *out_eax = 0u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "LockResource") == 0)        { *out_eax = 0u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "FormatMessageA") == 0)      { *out_eax = 0u; *io_esp += 32u; return 1; }
+        if (strcmp(name, "GetDateFormatA") == 0) {
+            if (a5 && a6) wr_cstr(a5, "01/01/2003", a6);
+            *out_eax = 11u; *io_esp += 28u; return 1;
+        }
+        if (strcmp(name, "GetTimeFormatA") == 0) {
+            if (a5 && a6) wr_cstr(a5, "12:00:00", a6);
+            *out_eax = 9u; *io_esp += 28u; return 1;
+        }
+        if (strcmp(name, "IsProcessorFeaturePresent") == 0) { *out_eax = 0u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "RaiseException") == 0 || strcmp(name, "RtlUnwind") == 0) { *out_eax = 0u; *io_esp += 20u; return 1; }
+        if (strcmp(name, "SetConsoleCtrlHandler") == 0 || strcmp(name, "SetEnvironmentVariableA") == 0 || strcmp(name, "SetStdHandle") == 0) {
+            *out_eax = 1u; *io_esp += 12u; return 1;
+        }
+        if (strcmp(name, "VirtualQuery") == 0) {
+            if (a2 && a3 >= 28u) {
+                for (uint32_t i = 0; i < 28u; i += 4u) WR32(a2 + i, 0u);
+                WR32(a2 + 0u, a1 & ~0xFFFu);
+                WR32(a2 + 4u, a1 & ~0xFFFu);
+                WR32(a2 + 8u, 0x04u);
+                WR32(a2 + 12u, 0x100000u);
+                WR32(a2 + 16u, 0x1000u);
+                WR32(a2 + 20u, 0x04u);
+                WR32(a2 + 24u, 0x20000u);
+                *out_eax = 28u;
+            } else {
+                *out_eax = 0u;
+            }
+            *io_esp += 16u; return 1;
+        }
         if (strcmp(name, "SetErrorMode") == 0)        { *out_eax = 0u; *io_esp += 8u; return 1; }
     }
 
@@ -1030,6 +1215,10 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             else *out_eax = 0u;
             *io_esp += 4u; return 1;
         }
+        if (strcmp(name, "DrawTextA") == 0 || strcmp(name, "DrawTextW") == 0) { *out_eax = 16u; *io_esp += 24u; return 1; }
+        if (strcmp(name, "InvalidateRect") == 0)      { *out_eax = 1u; *io_esp += 16u; return 1; }
+        if (strcmp(name, "PostMessageA") == 0)        { *out_eax = 1u; *io_esp += 20u; return 1; }
+        if (strcmp(name, "UnregisterClassA") == 0)    { *out_eax = 1u; *io_esp += 12u; return 1; }
     }
 
     /* ---- GDI32.dll ---- */
@@ -1041,6 +1230,18 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         if (strcmp(name, "CreateCompatibleDC") == 0)  { *out_eax = g_main_hdc; *io_esp += 8u; return 1; }
         if (strcmp(name, "DeleteDC") == 0)            { *out_eax = 1u; *io_esp += 8u; return 1; }
         if (strcmp(name, "SetDeviceGammaRamp") == 0 || strcmp(name, "GetDeviceGammaRamp") == 0) { *out_eax = 1u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "CreateDIBSection") == 0) {
+            uint32_t bits = guest_virt_alloc(256u * 256u * 4u);
+            if (a4) WR32(a4, bits);
+            *out_eax = 0x44440002u; *io_esp += 28u; return 1;
+        }
+        if (strcmp(name, "CreateFontIndirectA") == 0) { *out_eax = 0x44440003u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "GetObjectA") == 0) {
+            if (a3 && a2) { for (uint32_t i = 0; i < a2; i++) WR8(a3 + i, 0u); }
+            *out_eax = a2; *io_esp += 16u; return 1;
+        }
+        if (strcmp(name, "SetBkColor") == 0 || strcmp(name, "SetTextColor") == 0) { *out_eax = 0u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "SetBkMode") == 0)           { *out_eax = 1u; *io_esp += 12u; return 1; }
     }
 
     /* ---- ADVAPI32.dll ---- */
@@ -1062,6 +1263,8 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
     if (ci_cmp(dll, "WINMM.dll") == 0) {
         if (strcmp(name, "timeGetTime") == 0)         { *out_eax = ps3_get_ticks_ms(); *io_esp += 4u; return 1; }
         if (strcmp(name, "timeBeginPeriod") == 0 || strcmp(name, "timeEndPeriod") == 0) { *out_eax = 0u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "mciSendCommandA") == 0)     { *out_eax = 0u; *io_esp += 20u; return 1; }
+        if (strcmp(name, "mixerSetControlDetails") == 0) { *out_eax = 0u; *io_esp += 16u; return 1; }
     }
 
     /* ---- OLE32.dll ---- */
