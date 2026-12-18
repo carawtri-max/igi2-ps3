@@ -42,6 +42,7 @@ static uint32_t g_di8_trace_n = 0;
 static int      g_seen_begin_scene = 0;
 static uint32_t g_post_bs_trace_n = 0;
 static uint32_t g_esp_jump_n = 0;
+static int g_in_44e310 = 0;
 #define MAX_COM_TRACE 200u
 
 static int seen_before(uint32_t *arr, uint32_t *cnt, uint32_t key) {
@@ -370,10 +371,35 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
             return res;
         }
     }
+    if (target == 0x0044E310u) {
+        const GuestFunc *gf = lookup_guest_func(target);
+        if (gf && gf->fast) {
+            int prev_in = g_in_44e310;
+            g_in_44e310 = 1;
+            uint64_t res = gf->fast(c, esp, ecx, eax);
+            g_in_44e310 = prev_in;
+            uint32_t esp_after = (uint32_t)(res >> 32);
+            igi2_logf("44E310_EXIT", "esp:0x%08X->0x%08X eax=0x%08X ebp=0x%08X ebx=0x%08X",
+                      (unsigned)esp, (unsigned)esp_after,
+                      (unsigned)(res & 0xFFFFFFFFu), (unsigned)c->r[5], (unsigned)c->r[3]);
+            return res;
+        }
+    }
     if (ic && *ic && (*ic)->addr == target && (*ic)->fast) {
         uint32_t ret_va = (g_seen_begin_scene && (g_post_bs_trace_n < 20u || esp < 0x09200000u)) ? igi2_rd32(esp) : 0u;
         uint64_t res = (*ic)->fast(c, esp, ecx, eax);
         uint32_t esp_after = (uint32_t)(res >> 32);
+        if (g_in_44e310 && target < IAT_THUNK_BASE) {
+            igi2_logf("CB_44E310", "target=0x%08X esp:0x%08X->0x%08X eax=0x%08X",
+                      (unsigned)target, (unsigned)esp, (unsigned)esp_after,
+                      (unsigned)(res & 0xFFFFFFFFu));
+            if (esp_after == esp) {
+                esp_after = esp + 4u;
+                res = ((uint64_t)esp_after << 32) | (res & 0xFFFFFFFFu);
+                igi2_logf("ESP_FIX", "target=0x%08X fixed esp_after 0x%08X->0x%08X",
+                          (unsigned)target, (unsigned)esp, (unsigned)esp_after);
+            }
+        }
         if (g_seen_begin_scene && g_post_bs_trace_n < 20u) {
             g_post_bs_trace_n++;
             igi2_logf("POST_BS", "#%u target=0x%08X ret=0x%08X esp:0x%08X->0x%08X eax=0x%08X",
@@ -397,6 +423,17 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
             uint32_t ret_va = (g_seen_begin_scene && (g_post_bs_trace_n < 20u || esp < 0x09200000u)) ? igi2_rd32(esp) : 0u;
             uint64_t res = gf->fast(c, esp, ecx, eax);
             uint32_t esp_after = (uint32_t)(res >> 32);
+            if (g_in_44e310) {
+                igi2_logf("CB_44E310", "target=0x%08X esp:0x%08X->0x%08X eax=0x%08X",
+                          (unsigned)target, (unsigned)esp, (unsigned)esp_after,
+                          (unsigned)(res & 0xFFFFFFFFu));
+                if (esp_after == esp) {
+                    esp_after = esp + 4u;
+                    res = ((uint64_t)esp_after << 32) | (res & 0xFFFFFFFFu);
+                    igi2_logf("ESP_FIX", "target=0x%08X fixed esp_after 0x%08X->0x%08X",
+                              (unsigned)target, (unsigned)esp, (unsigned)esp_after);
+                }
+            }
             if (g_seen_begin_scene && g_post_bs_trace_n < 20u) {
                 g_post_bs_trace_n++;
                 igi2_logf("POST_BS", "#%u target=0x%08X ret=0x%08X esp:0x%08X->0x%08X eax=0x%08X",
