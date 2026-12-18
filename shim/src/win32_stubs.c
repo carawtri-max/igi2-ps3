@@ -401,10 +401,24 @@ static uint32_t win32_find_next(uint32_t hFind, uint32_t lpFindData) {
     return 0u;
 }
 
+static uint16_t win32_ctype1(unsigned int ch) {
+    uint16_t m = 0u;
+    if (ch > 0xFFu) return 0u;
+    if (ch >= 'A' && ch <= 'Z') m |= 0x0001u | 0x0100u; /* C1_UPPER | C1_ALPHA */
+    if (ch >= 'a' && ch <= 'z') m |= 0x0002u | 0x0100u; /* C1_LOWER | C1_ALPHA */
+    if (ch >= '0' && ch <= '9') m |= 0x0004u | 0x0080u; /* C1_DIGIT | C1_XDIGIT */
+    if ((ch >= 'A' && ch <= 'F') || (ch >= 'a' && ch <= 'f')) m |= 0x0080u; /* C1_XDIGIT */
+    if (ch == ' ' || ch == '\t') m |= 0x0040u;          /* C1_BLANK */
+    if (ch == ' ' || (ch >= 0x09u && ch <= 0x0Du)) m |= 0x0008u; /* C1_SPACE */
+    if (ch < 0x20u || ch == 0x7Fu) m |= 0x0020u;        /* C1_CNTRL */
+    if (ch >= 0x21u && ch <= 0x7Eu && !(m & (0x0100u | 0x0004u))) m |= 0x0010u; /* C1_PUNCT */
+    return m;
+}
+
 int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t *out_eax) {
     uint32_t esp = *io_esp;
     uint32_t a1 = RD32(esp + 4u), a2 = RD32(esp + 8u), a3 = RD32(esp + 12u), a4 = RD32(esp + 16u);
-    uint32_t a5 = RD32(esp + 20u);
+    uint32_t a5 = RD32(esp + 20u), a6 = RD32(esp + 24u);
 
     if (ci_cmp(dll, "KERNEL32.dll") == 0) {
         /* ---- Version & Startup ---- */
@@ -445,19 +459,88 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             *out_eax = 1u; *io_esp += 12u; return 1;
         }
         if (strcmp(name, "GetStringTypeA") == 0) {
-            if (a5 && (int32_t)a4 > 0 && a4 < 65536u) {
-                for (uint32_t i = 0; i < a4; i++) WR16(a5 + i * 2u, 0u);
+            int32_t cnt = (int32_t)a4;
+            if (cnt < 0 && a3) {
+                cnt = 0;
+                while (cnt < 65535 && RD8(a3 + (uint32_t)cnt) != 0) cnt++;
+                cnt++;
+            }
+            if (a3 && a5 && cnt > 0 && cnt < 65536) {
+                for (int32_t i = 0; i < cnt; i++) {
+                    uint8_t ch = RD8(a3 + (uint32_t)i);
+                    uint16_t v = (a2 == 1u) ? win32_ctype1(ch) : 0u;
+                    WR16(a5 + (uint32_t)i * 2u, v);
+                }
             }
             *out_eax = 1u; *io_esp += 24u; return 1;
         }
         if (strcmp(name, "GetStringTypeW") == 0) {
-            if (a4 && (int32_t)a3 > 0 && a3 < 65536u) {
-                for (uint32_t i = 0; i < a3; i++) WR16(a4 + i * 2u, 0u);
+            int32_t cnt = (int32_t)a3;
+            if (cnt < 0 && a2) {
+                cnt = 0;
+                while (cnt < 65535 && RD16(a2 + (uint32_t)cnt * 2u) != 0) cnt++;
+                cnt++;
+            }
+            if (a2 && a4 && cnt > 0 && cnt < 65536) {
+                for (int32_t i = 0; i < cnt; i++) {
+                    uint16_t ch = RD16(a2 + (uint32_t)i * 2u);
+                    uint16_t v = (a1 == 1u) ? win32_ctype1(ch) : 0u;
+                    WR16(a4 + (uint32_t)i * 2u, v);
+                }
             }
             *out_eax = 1u; *io_esp += 20u; return 1;
         }
-        if (strcmp(name, "LCMapStringA") == 0 || strcmp(name, "LCMapStringW") == 0) {
-            *out_eax = 0u; *io_esp += 28u; return 1;
+        if (strcmp(name, "LCMapStringA") == 0) {
+            int32_t cnt = (int32_t)a4;
+            if (cnt < 0 && a3) {
+                cnt = 0;
+                while (cnt < 65535 && RD8(a3 + (uint32_t)cnt) != 0) cnt++;
+                cnt++;
+            }
+            if (!a3 || cnt <= 0 || cnt > 65536) {
+                *out_eax = 0u;
+            } else if (a6 == 0u) {
+                *out_eax = (uint32_t)cnt;
+            } else if (a5) {
+                uint32_t n = ((uint32_t)cnt < a6) ? (uint32_t)cnt : a6;
+                for (uint32_t i = 0; i < n; i++) {
+                    uint8_t ch = RD8(a3 + i);
+                    if (a2 & 0x0100u) ch = (uint8_t)tolower(ch);      /* LCMAP_LOWERCASE */
+                    else if (a2 & 0x0200u) ch = (uint8_t)toupper(ch); /* LCMAP_UPPERCASE */
+                    WR8(a5 + i, ch);
+                }
+                *out_eax = n;
+            } else {
+                *out_eax = 0u;
+            }
+            *io_esp += 28u; return 1;
+        }
+        if (strcmp(name, "LCMapStringW") == 0) {
+            int32_t cnt = (int32_t)a4;
+            if (cnt < 0 && a3) {
+                cnt = 0;
+                while (cnt < 65535 && RD16(a3 + (uint32_t)cnt * 2u) != 0) cnt++;
+                cnt++;
+            }
+            if (!a3 || cnt <= 0 || cnt > 65536) {
+                *out_eax = 0u;
+            } else if (a6 == 0u) {
+                *out_eax = (uint32_t)cnt;
+            } else if (a5) {
+                uint32_t n = ((uint32_t)cnt < a6) ? (uint32_t)cnt : a6;
+                for (uint32_t i = 0; i < n; i++) {
+                    uint16_t ch = RD16(a3 + i * 2u);
+                    if (ch < 128u) {
+                        if (a2 & 0x0100u) ch = (uint16_t)tolower((int)ch);
+                        else if (a2 & 0x0200u) ch = (uint16_t)toupper((int)ch);
+                    }
+                    WR16(a5 + i * 2u, ch);
+                }
+                *out_eax = n;
+            } else {
+                *out_eax = 0u;
+            }
+            *io_esp += 28u; return 1;
         }
         if (strcmp(name, "GetLocaleInfoA") == 0) {
             const char *val = "1252";
@@ -473,10 +556,62 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             *io_esp += 20u; return 1;
         }
         if (strcmp(name, "GetLocaleInfoW") == 0) {
-            *out_eax = 0u; *io_esp += 20u; return 1;
+            const char *val = "1252";
+            uint32_t need = 5u;
+            if (a4 == 0u) {
+                *out_eax = need;
+            } else if (a3) {
+                uint32_t n = (a4 < need) ? a4 : need;
+                for (uint32_t i = 0; i < n; i++) WR16(a3 + i * 2u, (uint16_t)(uint8_t)val[i]);
+                *out_eax = n;
+            } else {
+                *out_eax = 0u;
+            }
+            *io_esp += 20u; return 1;
         }
-        if (strcmp(name, "MultiByteToWideChar") == 0) { *out_eax = 0u; *io_esp += 28u; return 1; }
-        if (strcmp(name, "WideCharToMultiByte") == 0) { *out_eax = 0u; *io_esp += 36u; return 1; }
+        if (strcmp(name, "MultiByteToWideChar") == 0) {
+            int32_t cnt = (int32_t)a4;
+            if (cnt < 0 && a3) {
+                cnt = 0;
+                while (cnt < 65535 && RD8(a3 + (uint32_t)cnt) != 0) cnt++;
+                cnt++;
+            }
+            if (!a3 || cnt <= 0 || cnt > 65536) {
+                *out_eax = 0u;
+            } else if (a6 == 0u) {
+                *out_eax = (uint32_t)cnt;
+            } else if (a5) {
+                uint32_t n = ((uint32_t)cnt < a6) ? (uint32_t)cnt : a6;
+                for (uint32_t i = 0; i < n; i++) WR16(a5 + i * 2u, (uint16_t)RD8(a3 + i));
+                *out_eax = n;
+            } else {
+                *out_eax = 0u;
+            }
+            *io_esp += 28u; return 1;
+        }
+        if (strcmp(name, "WideCharToMultiByte") == 0) {
+            int32_t cnt = (int32_t)a4;
+            if (cnt < 0 && a3) {
+                cnt = 0;
+                while (cnt < 65535 && RD16(a3 + (uint32_t)cnt * 2u) != 0) cnt++;
+                cnt++;
+            }
+            if (!a3 || cnt <= 0 || cnt > 65536) {
+                *out_eax = 0u;
+            } else if (a6 == 0u) {
+                *out_eax = (uint32_t)cnt;
+            } else if (a5) {
+                uint32_t n = ((uint32_t)cnt < a6) ? (uint32_t)cnt : a6;
+                for (uint32_t i = 0; i < n; i++) {
+                    uint16_t wc = RD16(a3 + i * 2u);
+                    WR8(a5 + i, (wc < 256u) ? (uint8_t)wc : (uint8_t)'?');
+                }
+                *out_eax = n;
+            } else {
+                *out_eax = 0u;
+            }
+            *io_esp += 36u; return 1;
+        }
         if (strcmp(name, "IsValidCodePage") == 0)     { *out_eax = 1u; *io_esp += 8u;  return 1; }
         if (strcmp(name, "IsValidLocale") == 0)       { *out_eax = 1u; *io_esp += 12u; return 1; }
         if (strcmp(name, "GetUserDefaultLCID") == 0 || strcmp(name, "GetSystemDefaultLCID") == 0) {
