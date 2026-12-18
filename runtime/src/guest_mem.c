@@ -13,30 +13,61 @@
 #include <string.h>
 #include <stdio.h>
 
+extern void igi2_logf(const char *tag, const char *fmt, ...);
+
 #define IGI2_VM_PAGES      256u
 #define IGI2_VM_PAGE_MASK  (IGI2_VM_PAGES - 1u)
 #define IGI2_SAFE_HEAP     0x09000000u /* pages 144..255: 112 MB clean virtual space */
+#define IGI2_HEAP_LIMIT    0x0FF00000u /* hard ceiling below 256 MB wrap-around */
 
 /* Exported directly for libigi2_recomp.a inline igi2_gptr() */
 uint8_t *g_guest_pages[IGI2_VM_PAGES];
 static uint32_t g_committed_pages = 0;
 static uint32_t g_heap_cursor = IGI2_SAFE_HEAP;
+static uint32_t g_oom_logged = 0;
+
+/* Emergency static guard page so guest_page_fault() NEVER returns NULL */
+static uint8_t g_emergency_page[4096];
+
+static uint8_t *get_guard_page(void) {
+    if (g_guest_pages[0]) return g_guest_pages[0];
+    uint8_t *p = (uint8_t *)calloc(1u, GUEST_PAGE_SIZE);
+    if (p) {
+        g_guest_pages[0] = p;
+        g_committed_pages++;
+        return p;
+    }
+    return g_emergency_page;
+}
 
 uint8_t *guest_page_fault(uint32_t page_idx) {
     page_idx &= IGI2_VM_PAGE_MASK;
     if (g_guest_pages[page_idx]) return g_guest_pages[page_idx];
     if (g_committed_pages >= GUEST_MAX_PHYS_MB) {
-        printf("[IGI2-MEM] OOM: reached %u MB cap (page=0x%02X)\n",
-               (unsigned)GUEST_MAX_PHYS_MB, (unsigned)page_idx);
-        return g_guest_pages[0];
+        if (g_oom_logged < 8u) {
+            g_oom_logged++;
+            igi2_logf("MEM", "OOM: reached %u MB cap (page=0x%02X heap=0x%08X)",
+                      (unsigned)GUEST_MAX_PHYS_MB, (unsigned)page_idx,
+                      (unsigned)g_heap_cursor);
+        }
+        return get_guard_page();
     }
     uint8_t *p = (uint8_t *)calloc(1u, GUEST_PAGE_SIZE);
     if (!p) {
-        printf("[IGI2-MEM] calloc failed for 1 MB page 0x%02X\n", (unsigned)page_idx);
-        return g_guest_pages[0];
+        if (g_oom_logged < 8u) {
+            g_oom_logged++;
+            igi2_logf("MEM", "calloc FAILED for 1 MB page 0x%02X (committed=%u MB)",
+                      (unsigned)page_idx, (unsigned)g_committed_pages);
+        }
+        return get_guard_page();
     }
     g_guest_pages[page_idx] = p;
     g_committed_pages++;
+    if ((g_committed_pages & 15u) == 0u) {
+        igi2_logf("MEM", "committed=%u MB / %u MB (last_page=0x%02X heap=0x%08X)",
+                  (unsigned)g_committed_pages, (unsigned)GUEST_MAX_PHYS_MB,
+                  (unsigned)page_idx, (unsigned)g_heap_cursor);
+    }
     return p;
 }
 
@@ -44,6 +75,7 @@ int guest_mem_init(void) {
     memset(g_guest_pages, 0, sizeof(g_guest_pages));
     g_committed_pages = 0;
     g_heap_cursor = IGI2_SAFE_HEAP;
+    g_oom_logged = 0;
     /* Pre-allocate page 0 as safe zeroed guard page */
     guest_page_fault(0u);
     guest_mem_log_stats("init");
@@ -51,9 +83,9 @@ int guest_mem_init(void) {
 }
 
 void guest_mem_log_stats(const char *tag) {
-    printf("[IGI2-MEM] %s: committed=%u MB / %u MB max (heap=0x%08X)\n",
-           tag ? tag : "?", (unsigned)g_committed_pages,
-           (unsigned)GUEST_MAX_PHYS_MB, (unsigned)g_heap_cursor);
+    igi2_logf("MEM", "%s: committed=%u MB / %u MB max (heap=0x%08X)",
+              tag ? tag : "?", (unsigned)g_committed_pages,
+              (unsigned)GUEST_MAX_PHYS_MB, (unsigned)g_heap_cursor);
 }
 
 uint8_t igi2_rd8(uint32_t addr) {
@@ -151,10 +183,16 @@ void igi2_wr64(uint32_t addr, uint64_t val) {
 
 uint32_t guest_virt_alloc(uint32_t size) {
     if (size == 0u) size = 16u;
+    if (size > 0x07000000u) {
+        igi2_logf("MEM", "REJECT huge alloc size=0x%08X (heap=0x%08X)",
+                  (unsigned)size, (unsigned)g_heap_cursor);
+        return 0u;
+    }
     uint32_t aligned = (size + 15u) & ~15u;
-    if (g_heap_cursor + aligned >= 0x0FF00000u) {
-        printf("[IGI2-MEM] WARN: virtual heap near 256 MB ceiling (0x%08X)\n",
-               (unsigned)g_heap_cursor);
+    if (aligned < size || aligned > (IGI2_HEAP_LIMIT - g_heap_cursor)) {
+        igi2_logf("MEM", "OOM_VIRT: size=0x%08X exceeds ceiling (heap=0x%08X)",
+                  (unsigned)size, (unsigned)g_heap_cursor);
+        return 0u;
     }
     uint32_t base = g_heap_cursor;
     g_heap_cursor += aligned;
