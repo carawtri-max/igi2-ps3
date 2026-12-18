@@ -178,14 +178,15 @@ static void boot_log(const char *msg, const char *arg) {
 }
 
 static void fs_log(const char *op, const char *wname, const char *resolved, int ok) {
-    if (g_fs_log_count >= 100u) return;
     g_fs_log_count++;
-    FILE *f = fopen(BOOT_LOG, "a");
-    if (f) {
-        fprintf(f, "[FS] #%u %s \"%s\" -> %s (%s)\n",
-                g_fs_log_count, op, wname ? wname : "",
-                resolved ? resolved : "-", ok ? "OK" : "MISS");
-        fclose(f);
+    if (g_fs_log_count <= 40u || (g_fs_log_count % 250u) == 0u) {
+        FILE *f = fopen(BOOT_LOG, "a");
+        if (f) {
+            fprintf(f, "[FS] #%u %s \"%s\" -> %s (%s)\n",
+                    g_fs_log_count, op, wname ? wname : "",
+                    resolved ? resolved : "-", ok ? "OK" : "MISS");
+            fclose(f);
+        }
     }
 }
 
@@ -210,6 +211,25 @@ static void normalize_win_rel(const char *win_path, char *out_rel, size_t max_le
     if (ci_ncmp(p, "pc/", 3) == 0)   p += 3;
 
     snprintf(out_rel, max_len, "%.*s", (int)(max_len - 1), p);
+}
+
+#define PATH_CACHE_SIZE 512u
+typedef struct {
+    uint32_t hash;
+    int      valid;
+    int      found;
+    char     key[256];
+    char     val[384];
+} PathCacheEntry;
+static PathCacheEntry g_path_cache[PATH_CACHE_SIZE];
+
+static uint32_t ci_path_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (uint32_t)(unsigned char)tolower((unsigned char)*s);
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
 }
 
 static int resolve_ci_under(const char *root, const char *rel, char *out_abs, size_t max_len, int for_write) {
@@ -268,6 +288,23 @@ static int resolve_ci_under(const char *root, const char *rel, char *out_abs, si
 static int resolve_ps3_path(const char *win_path, char *out_abs, size_t max_len, int for_write) {
     char rel[512];
     normalize_win_rel(win_path, rel, sizeof(rel));
+    size_t rlen = strlen(rel);
+    if (!for_write && rlen < sizeof(g_path_cache[0].key)) {
+        uint32_t h = ci_path_hash(rel);
+        uint32_t idx = h & (PATH_CACHE_SIZE - 1u);
+        PathCacheEntry *e = &g_path_cache[idx];
+        if (e->valid && e->hash == h && ci_cmp(e->key, rel) == 0) {
+            snprintf(out_abs, max_len, "%.*s", (int)(max_len - 1), e->val);
+            return e->found;
+        }
+        int ok = resolve_ci_under(USRDIR_PC, rel, out_abs, max_len, 0);
+        if (!ok) ok = resolve_ci_under(USRDIR_BASE, rel, out_abs, max_len, 0);
+        if (!ok) snprintf(out_abs, max_len, "%.120s/%.380s", USRDIR_PC, rel);
+        e->hash = h; e->valid = 1; e->found = ok;
+        snprintf(e->key, sizeof(e->key), "%.*s", (int)(sizeof(e->key) - 1), rel);
+        snprintf(e->val, sizeof(e->val), "%.*s", (int)(sizeof(e->val) - 1), out_abs);
+        return ok;
+    }
     if (resolve_ci_under(USRDIR_PC, rel, out_abs, max_len, for_write)) return 1;
     if (resolve_ci_under(USRDIR_BASE, rel, out_abs, max_len, for_write)) return 1;
     snprintf(out_abs, max_len, "%.120s/%.380s", USRDIR_PC, rel);
@@ -275,8 +312,8 @@ static int resolve_ps3_path(const char *win_path, char *out_abs, size_t max_len,
 }
 
 /* ---- File Handle Table ---- */
-#define MAX_FILES 128
-#define MAX_FINDS 32
+#define MAX_FILES 256
+#define MAX_FINDS 64
 #define FILE_HANDLE_BASE 0x1000u
 #define FIND_HANDLE_BASE 0x2000u
 
@@ -362,8 +399,7 @@ static uint32_t win32_find_first(uint32_t lpPattern, uint32_t lpFindData) {
         rel_dir[0] = 0;
     }
 
-    if (!resolve_ci_under(USRDIR_PC, rel_dir, dir_abs, sizeof(dir_abs), 0) &&
-        !resolve_ci_under(USRDIR_BASE, rel_dir, dir_abs, sizeof(dir_abs), 0)) {
+    if (!resolve_ps3_path(rel_dir, dir_abs, sizeof(dir_abs), 0)) {
         fs_log("FindFirstFileA", wpat, rel_dir, 0);
         g_last_err = 2u;
         return 0xFFFFFFFFu;
