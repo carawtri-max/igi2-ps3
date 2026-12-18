@@ -374,6 +374,19 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
     if (target == 0x0044E310u) {
         const GuestFunc *gf = lookup_guest_func(target);
         if (gf && gf->fast) {
+            uint32_t saved_ebx = c->r[3];
+            uint32_t saved_ebp = c->r[5];
+            uint32_t saved_esi = c->r[6];
+            uint32_t saved_edi = c->r[7];
+            uint32_t node = igi2_rd32(0x0834E080u);
+            uint32_t nidx = 0u;
+            while (node && nidx < 16u) {
+                uint32_t fn_va = igi2_rd32(node + 4u);
+                igi2_logf("44E310_LIST", "node#%u addr=0x%08X fn=0x%08X",
+                          (unsigned)nidx, (unsigned)node, (unsigned)fn_va);
+                node = igi2_rd32(node);
+                nidx++;
+            }
             int prev_in = g_in_44e310;
             g_in_44e310 = 1;
             uint64_t res = gf->fast(c, esp, ecx, eax);
@@ -382,6 +395,16 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
             igi2_logf("44E310_EXIT", "esp:0x%08X->0x%08X eax=0x%08X ebp=0x%08X ebx=0x%08X",
                       (unsigned)esp, (unsigned)esp_after,
                       (unsigned)(res & 0xFFFFFFFFu), (unsigned)c->r[5], (unsigned)c->r[3]);
+            if (esp_after == esp) {
+                c->r[3] = saved_ebx;
+                c->r[5] = saved_ebp;
+                c->r[6] = saved_esi;
+                c->r[7] = saved_edi;
+                esp_after = esp + 4u;
+                res = ((uint64_t)esp_after << 32) | (res & 0xFFFFFFFFu);
+                igi2_logf("44E310_FIX", "Restored callee-saved regs + esp->0x%08X (ebp=0x%08X ebx=0x%08X)",
+                          (unsigned)esp_after, (unsigned)c->r[5], (unsigned)c->r[3]);
+            }
             return res;
         }
     }
