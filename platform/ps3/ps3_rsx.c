@@ -163,6 +163,12 @@ static uint32_t g_err_nan_vert = 0;
 static uint32_t g_err_zero_mvp = 0;
 static uint32_t g_err_bad_tex = 0;
 static uint32_t g_err_zfix = 0;
+static uint32_t g_err_blank_f = 0;
+static uint32_t g_err_draw_swing = 0;
+static uint32_t g_err_z_fight = 0;
+static uint32_t g_frame_draws = 0;
+static uint32_t g_prev_frame_draws = 0;
+static int      g_had_nonempty_frame = 0;
 static uint32_t g_first_glitch_mask = 0;
 
 static uint32_t count_prims(uint32_t prim_type, uint32_t n) {
@@ -179,7 +185,17 @@ static void inspect_draw_glitches(uint32_t prim_type, const D3D8Vert *verts,
                                   uint32_t num_verts, uint32_t num_indices,
                                   const D3D8StateSnapshot *st) {
     g_diag_draws++;
+    g_frame_draws++;
     g_diag_tris += count_prims(prim_type, num_indices ? num_indices : num_verts);
+    if (!verts[0].is_rhw && st->rs[D3DRS_ZENABLE] && !st->rs[D3DRS_ZWRITEENABLE] &&
+        (st->rs[D3DRS_ZFUNC] == 3u || st->rs[D3DRS_ZFUNC] == 4u) && g_frame_draws > 1u) {
+        g_err_z_fight++;
+        if (!(g_first_glitch_mask & 16u)) {
+            g_first_glitch_mask |= 16u;
+            igi2_logf("GLITCH", "FIRST z_fight: zfunc=%u zwrite=0 tex0=%d draws=%u",
+                      (unsigned)st->rs[D3DRS_ZFUNC], (int)st->bound_tex[0], (unsigned)g_frame_draws);
+        }
+    }
 
     int32_t t0 = st->bound_tex[0];
     if (t0 >= 0 && (t0 >= D3D8_MAX_TEXTURES || !g_rsx_texs[t0].used)) {
@@ -399,9 +415,15 @@ static void rsx_on_init(uint32_t width, uint32_t height) {
     videoConfigure(0, &vcfg, NULL, 0);
 
     g_host_mem = malloc(0x100000u + 0x100000u);
-    if (!g_host_mem) return;
+    if (!g_host_mem) {
+        igi2_logf("RSX", "ERROR: malloc(2MB) for RSX host mem failed!");
+        return;
+    }
     uintptr_t aligned = ((uintptr_t)g_host_mem + 0xFFFFFu) & ~(uintptr_t)0xFFFFFu;
-    if (rsxInit(&g_ctx, 0x10000u, 0x100000u, (void *)aligned) != 0 || !g_ctx) return;
+    if (rsxInit(&g_ctx, 0x10000u, 0x100000u, (void *)aligned) != 0 || !g_ctx) {
+        igi2_logf("RSX", "ERROR: rsxInit failed!");
+        return;
+    }
 
     gcmSetFlipMode(GCM_FLIP_VSYNC);
 
@@ -603,6 +625,28 @@ static void rsx_on_present(void) {
     rsxFlushBuffer(g_ctx);
     gcmSetWaitFlip(g_ctx);
 
+    if (g_frame_draws > 0u) {
+        if (g_prev_frame_draws >= 4u &&
+            (g_frame_draws > g_prev_frame_draws * 3u || g_prev_frame_draws > g_frame_draws * 3u)) {
+            g_err_draw_swing++;
+            if (!(g_first_glitch_mask & 32u)) {
+                g_first_glitch_mask |= 32u;
+                igi2_logf("GLITCH", "FIRST draw_swing: prev=%u cur=%u frame=%u",
+                          (unsigned)g_prev_frame_draws, (unsigned)g_frame_draws, (unsigned)g_frame_count);
+            }
+        }
+        g_had_nonempty_frame = 1;
+        g_prev_frame_draws = g_frame_draws;
+    } else if (g_had_nonempty_frame) {
+        g_err_blank_f++;
+        if (!(g_first_glitch_mask & 64u)) {
+            g_first_glitch_mask |= 64u;
+            igi2_logf("GLITCH", "FIRST blank_f: 0 draws presented after active frame=%u",
+                      (unsigned)g_frame_count);
+        }
+    }
+    g_frame_draws = 0u;
+
     g_cur_buf = (u8)((g_cur_buf + 1u) % RSX_NUM_BUFS);
     rsx_bind_render_target(g_cur_buf);
     g_vring_cursor = 0;
@@ -626,13 +670,15 @@ static void rsx_on_present(void) {
         uint32_t dpf     = g_diag_draws / (g_diag_win_frames ? g_diag_win_frames : 1u);
         uint32_t tpf     = g_diag_tris  / (g_diag_win_frames ? g_diag_win_frames : 1u);
         igi2_logf("PERF",
-                  "fps=%u.%u avg=%ums max=%ums draws/f=%u tris/f=%u tex=%u | GLITCH dark_tri=%u nan=%u zero_mvp=%u bad_tex=%u neg_w=%u zfix=%u",
+                  "fps=%u.%u avg=%ums max=%ums draws/f=%u tris/f=%u tex=%u | GLITCH dark_tri=%u nan=%u zero_mvp=%u bad_tex=%u neg_w=%u zfix=%u blank_f=%u draw_swing=%u z_fight=%u",
                   (unsigned)(fps_x10 / 10u), (unsigned)(fps_x10 % 10u),
                   (unsigned)avg_ms, (unsigned)g_diag_max_frame_ms,
                   (unsigned)dpf, (unsigned)tpf, (unsigned)g_diag_tex_uploads,
                   (unsigned)g_err_dark_tri, (unsigned)g_err_nan_vert,
                   (unsigned)g_err_zero_mvp, (unsigned)g_err_bad_tex,
-                  (unsigned)g_negw_clips, (unsigned)g_err_zfix);
+                  (unsigned)g_negw_clips, (unsigned)g_err_zfix,
+                  (unsigned)g_err_blank_f, (unsigned)g_err_draw_swing,
+                  (unsigned)g_err_z_fight);
         g_diag_win_start_ms = now_ms;
         g_diag_win_frames = 0;
         g_diag_max_frame_ms = 0;
@@ -644,6 +690,9 @@ static void rsx_on_present(void) {
         g_err_bad_tex = 0;
         g_negw_clips = 0;
         g_err_zfix = 0;
+        g_err_blank_f = 0;
+        g_err_draw_swing = 0;
+        g_err_z_fight = 0;
     }
 
     cellSysutilCheckCallback();
@@ -660,5 +709,6 @@ static const D3D8BackendOps g_ps3_rsx_ops = {
 };
 
 void ps3_rsx_register(void) {
+    rsx_on_init(RSX_WIDTH, RSX_HEIGHT);
     d3d8_register_backend(&g_ps3_rsx_ops);
 }
