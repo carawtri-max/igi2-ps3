@@ -341,6 +341,7 @@ jobs:
           export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$PATH"
           CONTENT_ID="UP0001-IGI200000_00-0000000000000000"
           mkdir -p pkg_root/USRDIR
+          "$PS3DEV/ppu/bin/ppu-strip" --strip-unneeded build/igi2.elf
           "$PS3DEV/bin/make_self_npdrm" build/igi2.elf pkg_root/USRDIR/EBOOT.BIN "$CONTENT_ID"
           "$PS3DEV/bin/sfo" \
             --title "I.G.I.-2: Covert Strike" \
@@ -350,11 +351,14 @@ jobs:
           "$PS3DEV/bin/pkg" --contentid "$CONTENT_ID" pkg_root IGI200000.pkg
           ls -lh pkg_root/USRDIR/EBOOT.BIN IGI200000.pkg
 
-      - name: Upload PS3 PKG & EBOOT artifact
+      - name: Upload standalone EBOOT.BIN (Fast FTP Update)
         uses: actions/upload-artifact@v4
         with:
-          name: IGI200000-ps3
-          path: |
-            IGI200000.pkg
-            pkg_root/USRDIR/EBOOT.BIN
-            build/igi2.elf
+          name: IGI200000-EBOOT
+          path: pkg_root/USRDIR/EBOOT.BIN
+
+      - name: Upload PS3 PKG
+        uses: actions/upload-artifact@v4
+        with:
+          name: IGI200000-PKG
+          path: IGI200000.pkg
