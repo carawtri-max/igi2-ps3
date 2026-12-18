@@ -238,6 +238,117 @@ static const GuestFunc *lookup_guest_func(uint32_t addr) {
     return NULL;
 }
 
+/* ---- Native libjpeg 8x8 AAN Fast Integer IDCT (0x00659914 / 0x0065B44F) ----
+ * Replaces x86 16-bit imul16 path in jpeg_idct_ifast (exact jidctfst.c CONST_BITS=8,
+ * PASS1_BITS=2, final shift >>5 + RANGE_MASK 0x3FF). */
+static void igi2_jpeg_idct_ifast_native(uint32_t coef_block,
+                                        uint32_t quantptr,
+                                        uint32_t output_buf,
+                                        uint32_t output_col,
+                                        uint32_t range_limit) {
+    int16_t ws[64];
+    for (uint32_t ctr = 0; ctr < 8u; ctr++) {
+        int16_t in0 = (int16_t)igi2_rd16(coef_block + ( 0u + ctr) * 2u);
+        int16_t in1 = (int16_t)igi2_rd16(coef_block + ( 8u + ctr) * 2u);
+        int16_t in2 = (int16_t)igi2_rd16(coef_block + (16u + ctr) * 2u);
+        int16_t in3 = (int16_t)igi2_rd16(coef_block + (24u + ctr) * 2u);
+        int16_t in4 = (int16_t)igi2_rd16(coef_block + (32u + ctr) * 2u);
+        int16_t in5 = (int16_t)igi2_rd16(coef_block + (40u + ctr) * 2u);
+        int16_t in6 = (int16_t)igi2_rd16(coef_block + (48u + ctr) * 2u);
+        int16_t in7 = (int16_t)igi2_rd16(coef_block + (56u + ctr) * 2u);
+        int16_t q0  = (int16_t)igi2_rd16(quantptr   + ( 0u + ctr) * 2u);
+        if ((in1 | in2 | in3 | in4 | in5 | in6 | in7) == 0) {
+            int16_t dcval = (int16_t)((int32_t)in0 * (int32_t)q0);
+            ws[ 0u + ctr] = dcval; ws[ 8u + ctr] = dcval;
+            ws[16u + ctr] = dcval; ws[24u + ctr] = dcval;
+            ws[32u + ctr] = dcval; ws[40u + ctr] = dcval;
+            ws[48u + ctr] = dcval; ws[56u + ctr] = dcval;
+            continue;
+        }
+        int16_t q1 = (int16_t)igi2_rd16(quantptr + ( 8u + ctr) * 2u);
+        int16_t q2 = (int16_t)igi2_rd16(quantptr + (16u + ctr) * 2u);
+        int16_t q3 = (int16_t)igi2_rd16(quantptr + (24u + ctr) * 2u);
+        int16_t q4 = (int16_t)igi2_rd16(quantptr + (32u + ctr) * 2u);
+        int16_t q5 = (int16_t)igi2_rd16(quantptr + (40u + ctr) * 2u);
+        int16_t q6 = (int16_t)igi2_rd16(quantptr + (48u + ctr) * 2u);
+        int16_t q7 = (int16_t)igi2_rd16(quantptr + (56u + ctr) * 2u);
+
+        int32_t tmp0 = (int16_t)((int32_t)in0 * (int32_t)q0);
+        int32_t tmp1 = (int16_t)((int32_t)in2 * (int32_t)q2);
+        int32_t tmp2 = (int16_t)((int32_t)in4 * (int32_t)q4);
+        int32_t tmp3 = (int16_t)((int32_t)in6 * (int32_t)q6);
+        int32_t tmp10 = tmp0 + tmp2;
+        int32_t tmp11 = tmp0 - tmp2;
+        int32_t tmp13 = tmp1 + tmp3;
+        int32_t tmp12 = (((tmp1 - tmp3) * 362) >> 8) - tmp13;
+        tmp0 = tmp10 + tmp13;
+        tmp3 = tmp10 - tmp13;
+        tmp1 = tmp11 + tmp12;
+        tmp2 = tmp11 - tmp12;
+
+        int32_t tmp4 = (int16_t)((int32_t)in1 * (int32_t)q1);
+        int32_t tmp5 = (int16_t)((int32_t)in3 * (int32_t)q3);
+        int32_t tmp6 = (int16_t)((int32_t)in5 * (int32_t)q5);
+        int32_t tmp7 = (int16_t)((int32_t)in7 * (int32_t)q7);
+        int32_t z13 = tmp6 + tmp5;
+        int32_t z10 = tmp6 - tmp5;
+        int32_t z11 = tmp4 + tmp7;
+        int32_t z12 = tmp4 - tmp7;
+        tmp7  = z11 + z13;
+        tmp11 = ((z11 - z13) * 362) >> 8;
+        int32_t z5 = ((z10 + z12) * 473) >> 8;
+        tmp10 = ((z12 * 277) >> 8) - z5;
+        tmp12 = ((z10 * -669) >> 8) + z5;
+        tmp6  = tmp12 - tmp7;
+        tmp5  = tmp11 - tmp6;
+        tmp4  = tmp10 + tmp5;
+
+        ws[ 0u + ctr] = (int16_t)(tmp0 + tmp7);
+        ws[56u + ctr] = (int16_t)(tmp0 - tmp7);
+        ws[ 8u + ctr] = (int16_t)(tmp1 + tmp6);
+        ws[48u + ctr] = (int16_t)(tmp1 - tmp6);
+        ws[16u + ctr] = (int16_t)(tmp2 + tmp5);
+        ws[40u + ctr] = (int16_t)(tmp2 - tmp5);
+        ws[32u + ctr] = (int16_t)(tmp3 + tmp4);
+        ws[24u + ctr] = (int16_t)(tmp3 - tmp4);
+    }
+
+    for (uint32_t ctr = 0; ctr < 8u; ctr++) {
+        uint32_t outptr = igi2_rd32(output_buf + ctr * 4u) + output_col;
+        const int16_t *row = &ws[ctr * 8u];
+        int32_t tmp10 = (int32_t)row[0] + (int32_t)row[4];
+        int32_t tmp11 = (int32_t)row[0] - (int32_t)row[4];
+        int32_t tmp13 = (int32_t)row[2] + (int32_t)row[6];
+        int32_t tmp12 = ((((int32_t)row[2] - (int32_t)row[6]) * 362) >> 8) - tmp13;
+        int32_t tmp0 = tmp10 + tmp13;
+        int32_t tmp3 = tmp10 - tmp13;
+        int32_t tmp1 = tmp11 + tmp12;
+        int32_t tmp2 = tmp11 - tmp12;
+
+        int32_t z13 = (int32_t)row[5] + (int32_t)row[3];
+        int32_t z10 = (int32_t)row[5] - (int32_t)row[3];
+        int32_t z11 = (int32_t)row[1] + (int32_t)row[7];
+        int32_t z12 = (int32_t)row[1] - (int32_t)row[7];
+        int32_t tmp7  = z11 + z13;
+        tmp11 = ((z11 - z13) * 362) >> 8;
+        int32_t z5 = ((z10 + z12) * 473) >> 8;
+        tmp10 = ((z12 * 277) >> 8) - z5;
+        tmp12 = ((z10 * -669) >> 8) + z5;
+        int32_t tmp6 = tmp12 - tmp7;
+        int32_t tmp5 = tmp11 - tmp6;
+        int32_t tmp4 = tmp10 + tmp5;
+
+        igi2_wr8(outptr + 0u, igi2_rd8(range_limit + ((uint32_t)(((int16_t)(tmp0 + tmp7)) >> 5) & 0x3FFu)));
+        igi2_wr8(outptr + 7u, igi2_rd8(range_limit + ((uint32_t)(((int16_t)(tmp0 - tmp7)) >> 5) & 0x3FFu)));
+        igi2_wr8(outptr + 1u, igi2_rd8(range_limit + ((uint32_t)(((int16_t)(tmp1 + tmp6)) >> 5) & 0x3FFu)));
+        igi2_wr8(outptr + 6u, igi2_rd8(range_limit + ((uint32_t)(((int16_t)(tmp1 - tmp6)) >> 5) & 0x3FFu)));
+        igi2_wr8(outptr + 2u, igi2_rd8(range_limit + ((uint32_t)(((int16_t)(tmp2 + tmp5)) >> 5) & 0x3FFu)));
+        igi2_wr8(outptr + 5u, igi2_rd8(range_limit + ((uint32_t)(((int16_t)(tmp2 - tmp5)) >> 5) & 0x3FFu)));
+        igi2_wr8(outptr + 4u, igi2_rd8(range_limit + ((uint32_t)(((int16_t)(tmp3 + tmp4)) >> 5) & 0x3FFu)));
+        igi2_wr8(outptr + 3u, igi2_rd8(range_limit + ((uint32_t)(((int16_t)(tmp3 - tmp4)) >> 5) & 0x3FFu)));
+    }
+}
+
 /* ---- Indirect Call / Jump Dispatchers ---- */
 void rt_dispatch(Ctx *c, uint32_t target) {
     if (target == 0u) return;
@@ -306,6 +417,22 @@ void rt_dispatch(Ctx *c, uint32_t target) {
         c->r[0] = 0u;
         c->r[4] += 4u;
         igi2_logf("CRT", "Intercepted 0x006660E7 (cpuid/SSE2 check) -> SSE2=0, EDI preserved");
+        return;
+    }
+
+    /* 4c. Intercept libjpeg jpeg_idct_ifast (0x00659914) to run native C AAN IDCT
+     * instead of x86 imul16 inner loop (0x0065B44F). */
+    if (target == 0x00659914u) {
+        uint32_t esp_in      = c->r[4];
+        uint32_t cinfo       = igi2_rd32(esp_in +  4u);
+        uint32_t compptr     = igi2_rd32(esp_in +  8u);
+        uint32_t coef_block  = igi2_rd32(esp_in + 12u);
+        uint32_t output_buf  = igi2_rd32(esp_in + 16u);
+        uint32_t output_col  = igi2_rd32(esp_in + 20u);
+        uint32_t range_limit = igi2_rd32(cinfo + 0x11Cu) + 0x80u;
+        uint32_t quantptr    = igi2_rd32(compptr + 0x50u);
+        igi2_jpeg_idct_ifast_native(coef_block, quantptr, output_buf, output_col, range_limit);
+        c->r[4] = esp_in + 4u; /* cdecl: pop return address only */
         return;
     }
 
@@ -814,6 +941,20 @@ void rt_unimplemented(Ctx *c, uint32_t eip, const char *insn) {
         c->r[5] = igi2_rd32(c->r[4]);      /* pop ebp */
         c->r[4] += 8u;                     /* pop ebp + ret */
         c->r[0] = 0u;
+        return;
+    }
+    if (eip == 0x0065B47Du) {
+        /* Fallback if 0x0065B44F is called directly: run native IDCT + unwind ebp frame */
+        uint32_t bp = c->r[5];
+        igi2_jpeg_idct_ifast_native(igi2_rd32(bp + 0x08u), igi2_rd32(bp + 0x10u),
+                                    igi2_rd32(bp + 0x14u), igi2_rd32(bp + 0x18u),
+                                    igi2_rd32(bp + 0x1Cu));
+        c->r[7] = igi2_rd32(c->r[4] + 0u); /* edi */
+        c->r[6] = igi2_rd32(c->r[4] + 4u); /* esi */
+        c->r[3] = igi2_rd32(c->r[4] + 8u); /* ebx */
+        c->r[4] = bp;                      /* mov esp, ebp */
+        c->r[5] = igi2_rd32(c->r[4]);      /* pop ebp */
+        c->r[4] += 8u;                     /* pop ebp + ret */
         return;
     }
 }
