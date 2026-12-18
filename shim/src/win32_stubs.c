@@ -166,10 +166,24 @@ static int ci_wildmatch(const char *pat, const char *str) {
     return *str == 0;
 }
 
+static uint32_t g_fs_log_count = 0;
+
 static void boot_log(const char *msg, const char *arg) {
     FILE *f = fopen(BOOT_LOG, "a");
     if (f) {
         fprintf(f, "[IGI2] %s %s\n", msg, arg ? arg : "");
+        fclose(f);
+    }
+}
+
+static void fs_log(const char *op, const char *wname, const char *resolved, int ok) {
+    if (g_fs_log_count >= 100u) return;
+    g_fs_log_count++;
+    FILE *f = fopen(BOOT_LOG, "a");
+    if (f) {
+        fprintf(f, "[FS] #%u %s \"%s\" -> %s (%s)\n",
+                g_fs_log_count, op, wname ? wname : "",
+                resolved ? resolved : "-", ok ? "OK" : "MISS");
         fclose(f);
     }
 }
@@ -287,6 +301,7 @@ static uint32_t win32_create_file(uint32_t lpFileName, uint32_t dwAccess, uint32
         mode = (dwCreate == 2u || !exists) ? "wb+" : "rb+";
     }
     FILE *fp = fopen(ps3_path, mode);
+    fs_log("CreateFileA", wname, ps3_path, fp != NULL);
     if (!fp) {
         g_last_err = 2u; /* ERROR_FILE_NOT_FOUND */
         boot_log("MISS:", wname);
@@ -338,12 +353,14 @@ static uint32_t win32_find_first(uint32_t lpPattern, uint32_t lpFindData) {
 
     if (!resolve_ci_under(USRDIR_PC, rel_dir, dir_abs, sizeof(dir_abs), 0) &&
         !resolve_ci_under(USRDIR_BASE, rel_dir, dir_abs, sizeof(dir_abs), 0)) {
+        fs_log("FindFirstFileA", wpat, rel_dir, 0);
         g_last_err = 2u;
         return 0xFFFFFFFFu;
     }
 
     DIR *d = opendir(dir_abs);
-    if (!d) { g_last_err = 2u; return 0xFFFFFFFFu; }
+    if (!d) { fs_log("FindFirstFileA", wpat, dir_abs, 0); g_last_err = 2u; return 0xFFFFFFFFu; }
+    fs_log("FindFirstFileA", wpat, dir_abs, 1);
 
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
@@ -731,7 +748,9 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             char wname[512], ps3_path[512];
             rd_cstr(a1, wname, sizeof(wname));
             struct stat st;
-            if (resolve_ps3_path(wname, ps3_path, sizeof(ps3_path), 0) && stat(ps3_path, &st) == 0) {
+            int ok = (resolve_ps3_path(wname, ps3_path, sizeof(ps3_path), 0) && stat(ps3_path, &st) == 0);
+            fs_log("GetFileAttributesA", wname, ps3_path, ok);
+            if (ok) {
                 *out_eax = S_ISDIR(st.st_mode) ? 0x10u : 0x80u;
             } else {
                 g_last_err = 2u;
@@ -760,10 +779,26 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         }
         if (strcmp(name, "SetCurrentDirectoryA") == 0) { *out_eax = 1u; *io_esp += 8u; return 1; }
         if (strcmp(name, "GetFullPathNameA") == 0) {
-            char wname[512]; rd_cstr(a1, wname, sizeof(wname));
-            wr_cstr(a3, wname, a2);
-            if (a4) WR32(a4, a3);
-            *out_eax = (uint32_t)strlen(wname);
+            char wname[512], full[512];
+            rd_cstr(a1, wname, sizeof(wname));
+            if (wname[0] == 0 || (wname[0] == '.' && wname[1] == 0)) {
+                snprintf(full, sizeof(full), "C:\\IGI2\\pc");
+            } else if ((wname[0] && wname[1] == ':') || wname[0] == '\\' || wname[0] == '/') {
+                snprintf(full, sizeof(full), "%.*s", (int)(sizeof(full) - 1), wname);
+            } else {
+                const char *relp = wname;
+                if (relp[0] == '.' && (relp[1] == '\\' || relp[1] == '/')) relp += 2;
+                snprintf(full, sizeof(full), "C:\\IGI2\\pc\\%.480s", relp);
+            }
+            for (size_t i = 0; full[i]; i++) { if (full[i] == '/') full[i] = '\\'; }
+            fs_log("GetFullPathNameA", wname, full, 1);
+            wr_cstr(a3, full, a2);
+            if (a4) {
+                const char *ls = strrchr(full, '\\');
+                uint32_t off = ls ? (uint32_t)((ls - full) + 1) : 0u;
+                WR32(a4, full[off] ? (a3 + off) : 0u);
+            }
+            *out_eax = (uint32_t)strlen(full);
             *io_esp += 20u; return 1;
         }
         if (strcmp(name, "GetDriveTypeA") == 0)       { *out_eax = 3u; *io_esp += 8u; return 1; }
@@ -787,11 +822,19 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
     /* ---- USER32.dll ---- */
     if (ci_cmp(dll, "USER32.dll") == 0) {
         if (strcmp(name, "MessageBoxA") == 0 || strcmp(name, "MessageBoxW") == 0) {
+            static uint32_t mb_total = 0;
+            static char mb_last[256];
+            static uint32_t mb_repeat = 0;
             char text[256], title[128];
             rd_cstr(a2, text, sizeof(text));
             rd_cstr(a3, title, sizeof(title));
-            FILE *f = fopen(BOOT_LOG, "a");
-            if (f) { fprintf(f, "[MSGBOX] title=\"%s\" text=\"%s\"\n", title, text); fclose(f); }
+            if (strcmp(text, mb_last) == 0) mb_repeat++;
+            else { snprintf(mb_last, sizeof(mb_last), "%s", text); mb_repeat = 1u; }
+            if (mb_total < 40u && mb_repeat <= 3u) {
+                mb_total++;
+                FILE *f = fopen(BOOT_LOG, "a");
+                if (f) { fprintf(f, "[MSGBOX] #%u title=\"%s\" text=\"%s\"\n", mb_total, title, text); fclose(f); }
+            }
             *out_eax = 1u;
             *io_esp += 20u; return 1;
         }
