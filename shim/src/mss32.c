@@ -4,6 +4,13 @@
 #include <string.h>
 #include <math.h>
 
+extern uint32_t guest_virt_alloc(uint32_t size);
+
+static void mss_log(const char *msg) {
+    FILE *fp = fopen("/dev_hdd0/game/IGI200000/USRDIR/igi2_boot.log", "a");
+    if (fp) { fprintf(fp, "[MSS] %s\n", msg); fclose(fp); }
+}
+
 /* Miles Sound System (mss32.dll) status & format constants */
 #define MSS_SMP_FREE       1u
 #define MSS_SMP_DONE       2u
@@ -259,15 +266,39 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         MssVoice *v = get_2d(a[0]);
         if (v) { v->guest_addr = a[2]; v->byte_len = a[3]; v->pos_frames = 0.0; r = 1; }
     } else if (!strcmp(name, "_AIL_enumerate_3D_providers@12")) {
-        uint32_t idx = a[0] ? RD32(a[0]) : 1u;
+        static uint32_t s_prov_name0 = 0;
+        static uint32_t s_prov_name1 = 0;
+        if (!s_prov_name0) {
+            const char *p0 = "Miles Fast 2D Positional Audio";
+            const char *p1 = "DirectSound3D Software Emulation";
+            s_prov_name0 = guest_virt_alloc(64u);
+            s_prov_name1 = guest_virt_alloc(64u);
+            if (s_prov_name0) {
+                for (size_t i = 0; p0[i]; i++) WR8(s_prov_name0 + (uint32_t)i, (uint8_t)p0[i]);
+                WR8(s_prov_name0 + (uint32_t)strlen(p0), 0u);
+            }
+            if (s_prov_name1) {
+                for (size_t i = 0; p1[i]; i++) WR8(s_prov_name1 + (uint32_t)i, (uint8_t)p1[i]);
+                WR8(s_prov_name1 + (uint32_t)strlen(p1), 0u);
+            }
+            mss_log("enumerate_3D_providers -> Miles Fast 2D Positional Audio");
+        }
+        uint32_t idx = a[0] ? RD32(a[0]) : 2u;
         if (idx == 0u) {
-            WR32(a[0], 1u);
+            if (a[0]) WR32(a[0], 1u);
             if (a[1]) WR32(a[1], 0x3D000001u);
+            if (a[2]) WR32(a[2], s_prov_name0);
+            r = 1;
+        } else if (idx == 1u) {
+            if (a[0]) WR32(a[0], 2u);
+            if (a[1]) WR32(a[1], 0x3D000002u);
+            if (a[2]) WR32(a[2], s_prov_name1);
             r = 1;
         } else {
             r = 0;
         }
     } else if (!strcmp(name, "_AIL_open_3D_provider@4")) {
+        mss_log("open_3D_provider -> M3D_NOERR (0)");
         r = 0;
     } else if (!strcmp(name, "_AIL_close_3D_provider@4")) {
         r = 0;
