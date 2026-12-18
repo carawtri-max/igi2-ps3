@@ -692,10 +692,10 @@ uint32_t d3d8_Direct3DCreate8(uint32_t sdk_version) {
     return g_d3d_obj;
 }
 
-/* ---- Fill D3DCAPS8 (exact DX8.1 212-byte layout, zero-padded to 260) ---- */
+/* ---- Fill D3DCAPS8 (exact DX8.1 212-byte / 0xD4 layout — NEVER exceed 212!) ---- */
 static void d3d8_fill_caps(uint32_t pCaps) {
     if (!pCaps) return;
-    guest_zero(pCaps, 260u);
+    guest_zero(pCaps, 212u);
     WR32(pCaps +   0u, 1u);           /* DeviceType = D3DDEVTYPE_HAL */
     WR32(pCaps +   4u, 0u);           /* AdapterOrdinal */
     WR32(pCaps +   8u, 0x00020000u);  /* Caps: READ_SCANLINE */
