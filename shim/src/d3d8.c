@@ -691,49 +691,63 @@ uint32_t d3d8_Direct3DCreate8(uint32_t sdk_version) {
     return g_d3d_obj;
 }
 
-/* ---- Fill D3DCAPS8 (260 bytes on DX8.1) ---- */
+/* ---- Fill D3DCAPS8 (exact DX8.1 212-byte layout, zero-padded to 260) ---- */
 static void d3d8_fill_caps(uint32_t pCaps) {
     if (!pCaps) return;
     guest_zero(pCaps, 260u);
-    WR32(pCaps +   0u, 1u);          /* DeviceType = D3DDEVTYPE_HAL */
-    WR32(pCaps +   4u, 0u);          /* AdapterOrdinal */
-    WR32(pCaps +   8u, 0x00020000u); /* Caps */
-    WR32(pCaps +  12u, 0x00020000u); /* Caps2 */
-    WR32(pCaps +  20u, 0x80000001u); /* PresentationIntervals: ONE | IMMEDIATE */
-    WR32(pCaps +  28u, 0x001BBEF0u); /* DevCaps: HWTRANSFORMANDLIGHT | DRAWPRIMTLVERTEX | TEXTUREVIDEOMEMORY */
-    WR32(pCaps +  32u, 0x0000007Fu); /* PrimitiveMiscCaps */
-    WR32(pCaps +  36u, 0x0001F3F3u); /* RasterCaps: FOGVERTEX | FOGTABLE | WFOG | ZFOG | MIPMAPLODBIAS | ANISOTROPY */
-    WR32(pCaps +  40u, 0x000000FFu); /* ZCmpCaps: all */
-    WR32(pCaps +  44u, 0x00001FFFu); /* SrcBlendCaps: all */
-    WR32(pCaps +  48u, 0x00001FFFu); /* DestBlendCaps: all */
-    WR32(pCaps +  52u, 0x000000FFu); /* AlphaCmpCaps: all */
-    WR32(pCaps +  56u, 0x00084208u); /* ShadeCaps */
-    WR32(pCaps +  60u, 0x0001EC45u); /* TextureCaps: ALPHA | PERSPECTIVE | MIPMAP | CUBEMAP */
-    WR32(pCaps +  64u, 0x03030700u); /* TextureFilterCaps */
-    WR32(pCaps +  76u, 0x0000003Fu); /* TextureAddressCaps */
-    WR32(pCaps +  84u, 2048u);       /* MaxTextureWidth */
-    WR32(pCaps +  88u, 2048u);       /* MaxTextureHeight */
-    WR32(pCaps +  92u, 256u);        /* MaxVolumeExtent */
-    WR32(pCaps +  96u, 8192u);       /* MaxTextureRepeat */
-    WR32(pCaps + 100u, 2048u);       /* MaxTextureAspectRatio */
-    WR32(pCaps + 104u, 8u);          /* MaxAnisotropy */
-    wr_f32(pCaps + 108u, 1e10f);     /* MaxVertexW */
-    WR32(pCaps + 132u, 0x00FFFFFFu); /* TextureOpCaps */
-    WR32(pCaps + 136u, 8u);          /* MaxTextureBlendStages */
-    WR32(pCaps + 140u, 8u);          /* MaxSimultaneousTextures */
-    WR32(pCaps + 144u, 0x000000FFu); /* StencilCaps */
-    WR32(pCaps + 148u, 0x00080008u); /* FVFCaps */
-    WR32(pCaps + 156u, 0x0000007Fu); /* VertexProcessingCaps */
-    WR32(pCaps + 160u, 8u);          /* MaxActiveLights */
-    WR32(pCaps + 164u, 6u);          /* MaxUserClipPlanes */
-    WR32(pCaps + 168u, 4u);          /* MaxVertexBlendMatrices */
-    WR32(pCaps + 176u, 0x000FFFFFu); /* MaxPrimitiveCount */
-    WR32(pCaps + 180u, 0x000FFFFFu); /* MaxVertexIndex */
-    WR32(pCaps + 184u, 4u);          /* MaxStreams */
-    WR32(pCaps + 188u, 256u);        /* MaxStreamStride */
-    WR32(pCaps + 192u, 0x00000000u); /* VertexShaderVersion = 0 (fixed-function!) */
-    WR32(pCaps + 196u, 0u);          /* MaxVertexShaderConst */
-    WR32(pCaps + 200u, 0x00000000u); /* PixelShaderVersion = 0 (fixed-function!) */
+    WR32(pCaps +   0u, 1u);           /* DeviceType = D3DDEVTYPE_HAL */
+    WR32(pCaps +   4u, 0u);           /* AdapterOrdinal */
+    WR32(pCaps +   8u, 0x00020000u);  /* Caps: READ_SCANLINE */
+    WR32(pCaps +  12u, 0x20020000u);  /* Caps2: FULLSCREENGAMMA | DYNAMICTEXTURES */
+    WR32(pCaps +  16u, 0x00000320u);  /* Caps3 */
+    WR32(pCaps +  20u, 0x80000001u);  /* PresentationIntervals: ONE | IMMEDIATE */
+    WR32(pCaps +  24u, 0x00000001u);  /* CursorCaps: COLOR */
+    WR32(pCaps +  28u, 0x001BBEF0u);  /* DevCaps: HWTRANSFORMANDLIGHT | DRAWPRIMTLVERTEX | TEXTUREVIDEOMEMORY */
+    WR32(pCaps +  32u, 0x000000FFu);  /* PrimitiveMiscCaps: MASKZ | CULL* | COLORWRITEENABLE | TSSARGTEMP */
+    WR32(pCaps +  36u, 0x0003F3F3u);  /* RasterCaps: DITHER | ZTEST | FOGVERTEX | FOGTABLE | WFOG | ZFOG | ANISOTROPY */
+    WR32(pCaps +  40u, 0x000000FFu);  /* ZCmpCaps: all */
+    WR32(pCaps +  44u, 0x00001FFFu);  /* SrcBlendCaps: all */
+    WR32(pCaps +  48u, 0x00001FFFu);  /* DestBlendCaps: all */
+    WR32(pCaps +  52u, 0x000000FFu);  /* AlphaCmpCaps: all */
+    WR32(pCaps +  56u, 0x00084208u);  /* ShadeCaps: GOURAUD RGB/SPEC/ALPHA/FOG */
+    WR32(pCaps +  60u, 0x0001EC45u);  /* TextureCaps: ALPHA | PERSPECTIVE | MIPMAP | CUBEMAP */
+    WR32(pCaps +  64u, 0x03030700u);  /* TextureFilterCaps */
+    WR32(pCaps +  68u, 0x03030700u);  /* CubeTextureFilterCaps */
+    WR32(pCaps +  72u, 0x03030700u);  /* VolumeTextureFilterCaps */
+    WR32(pCaps +  76u, 0x0000003Fu);  /* TextureAddressCaps: all */
+    WR32(pCaps +  80u, 0x0000003Fu);  /* VolumeTextureAddressCaps: all */
+    WR32(pCaps +  84u, 0x0000001Fu);  /* LineCaps */
+    WR32(pCaps +  88u, 2048u);        /* MaxTextureWidth */
+    WR32(pCaps +  92u, 2048u);        /* MaxTextureHeight */
+    WR32(pCaps +  96u, 256u);         /* MaxVolumeExtent */
+    WR32(pCaps + 100u, 8192u);        /* MaxTextureRepeat */
+    WR32(pCaps + 104u, 2048u);        /* MaxTextureAspectRatio */
+    WR32(pCaps + 108u, 8u);           /* MaxAnisotropy */
+    wr_f32(pCaps + 112u, 1e10f);      /* MaxVertexW */
+    wr_f32(pCaps + 116u, -1e8f);      /* GuardBandLeft */
+    wr_f32(pCaps + 120u, -1e8f);      /* GuardBandTop */
+    wr_f32(pCaps + 124u,  1e8f);      /* GuardBandRight */
+    wr_f32(pCaps + 128u,  1e8f);      /* GuardBandBottom */
+    wr_f32(pCaps + 132u,  0.0f);      /* ExtentsAdjust */
+    WR32(pCaps + 136u, 0x000000FFu);  /* StencilCaps */
+    WR32(pCaps + 140u, 0x00080008u);  /* FVFCaps */
+    WR32(pCaps + 144u, 0x00FFFFFFu);  /* TextureOpCaps: all */
+    WR32(pCaps + 148u, 8u);           /* MaxTextureBlendStages */
+    WR32(pCaps + 152u, 8u);           /* MaxSimultaneousTextures */
+    WR32(pCaps + 156u, 0x0000007Fu);  /* VertexProcessingCaps */
+    WR32(pCaps + 160u, 8u);           /* MaxActiveLights */
+    WR32(pCaps + 164u, 6u);           /* MaxUserClipPlanes */
+    WR32(pCaps + 168u, 4u);           /* MaxVertexBlendMatrices */
+    WR32(pCaps + 172u, 255u);         /* MaxVertexBlendMatrixIndex */
+    wr_f32(pCaps + 176u, 64.0f);      /* MaxPointSize */
+    WR32(pCaps + 180u, 0x000FFFFFu);  /* MaxPrimitiveCount */
+    WR32(pCaps + 184u, 0x000FFFFFu);  /* MaxVertexIndex */
+    WR32(pCaps + 188u, 16u);          /* MaxStreams */
+    WR32(pCaps + 192u, 256u);         /* MaxStreamStride */
+    WR32(pCaps + 196u, 0xFFFE0000u);  /* VertexShaderVersion = D3DVS_VERSION(0,0) */
+    WR32(pCaps + 200u, 96u);          /* MaxVertexShaderConst */
+    WR32(pCaps + 204u, 0xFFFF0000u);  /* PixelShaderVersion = D3DPS_VERSION(0,0) */
+    wr_f32(pCaps + 208u, 1.0f);       /* MaxPixelShaderValue */
 }
 
 /* ---- Standard Display Modes (720p default + 4:3 fallbacks) ---- */
