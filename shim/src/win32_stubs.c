@@ -179,7 +179,7 @@ static void boot_log(const char *msg, const char *arg) {
 
 static void fs_log(const char *op, const char *wname, const char *resolved, int ok) {
     g_fs_log_count++;
-    if (g_fs_log_count <= 40u || (g_fs_log_count % 250u) == 0u) {
+    if (g_fs_log_count <= 15u || (g_fs_log_count >= 245u && g_fs_log_count <= 450u) || (g_fs_log_count % 100u) == 0u) {
         FILE *f = fopen(BOOT_LOG, "a");
         if (f) {
             fprintf(f, "[FS] #%u %s \"%s\" -> %s (%s)\n",
