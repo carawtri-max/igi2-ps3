@@ -288,6 +288,20 @@ void rt_dispatch(Ctx *c, uint32_t target) {
     /* 4. IAT import thunks (0x7F000000..0x7F0FFFFF) */
     if (dispatch_iat_thunk(c, target)) return;
 
+    /* 4b. Intercept MSVC CRT SSE2/CPUID check (0x006660E7):
+     * Its pushf/popf + cpuid sequence shifts ESP in the static lift and
+     * corrupts EDI (0x006AB028 -> 0x006AB01C) inside _cinit, causing _cinit
+     * to skip __initstdio (0x006668E7) so _nstream stays 0 and every fopen()
+     * fails without ever calling CreateFileA. */
+    if (target == 0x006660E7u) {
+        igi2_wr32(0x0834F2C8u, 0u);
+        igi2_wr32(0x0834F2C4u, 0u);
+        c->r[0] = 0u;
+        c->r[4] += 4u;
+        igi2_logf("CRT", "Intercepted 0x006660E7 (cpuid/SSE2 check) -> SSE2=0, EDI preserved");
+        return;
+    }
+
     /* 5. Recompiled guest function */
     const GuestFunc *gf = lookup_guest_func(target);
     if (gf && gf->fn) {
@@ -310,6 +324,23 @@ void rt_dispatch(Ctx *c, uint32_t target) {
 
 uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx, uint32_t eax,
                              const GuestFunc **ic) {
+    if (target == 0x006660E7u) {
+        igi2_wr32(0x0834F2C8u, 0u);
+        igi2_wr32(0x0834F2C4u, 0u);
+        igi2_logf("CRT", "Intercepted 0x006660E7 (cpuid/SSE2 check) -> SSE2=0, EDI preserved");
+        return ((uint64_t)(esp + 4u) << 32) | 0u;
+    }
+    if (target == 0x006668E7u) {
+        const GuestFunc *gf = lookup_guest_func(target);
+        if (gf && gf->fast) {
+            uint64_t res = gf->fast(c, esp, ecx, eax);
+            igi2_logf("CRT", "__initstdio (0x006668E7) -> eax=0x%08X _nstream=%u __piob=0x%08X",
+                      (unsigned)(res & 0xFFFFFFFFu),
+                      (unsigned)igi2_rd32(0x0834F2C0u),
+                      (unsigned)igi2_rd32(0x0834E2A8u));
+            return res;
+        }
+    }
     if (ic && *ic && (*ic)->addr == target && (*ic)->fast) {
         return (*ic)->fast(c, esp, ecx, eax);
     }
