@@ -151,6 +151,16 @@ static int route_import_by_name(Ctx *c, const char *dll, const char *name, uint3
     uint32_t esp_io  = esp_in;
     int handled = 0;
 
+    if (g_api_trace_n >= 168u && g_api_trace_n < 215u) {
+        igi2_logf("API_PRE", "#%u %s!%s esp=0x%08X a1=0x%08X a2=0x%08X a3=0x%08X",
+                  (unsigned)(g_api_trace_n + 1u),
+                  dll ? dll : "?", name ? name : "?",
+                  (unsigned)esp_in,
+                  (unsigned)igi2_rd32(esp_in + 4u),
+                  (unsigned)igi2_rd32(esp_in + 8u),
+                  (unsigned)igi2_rd32(esp_in + 12u));
+    }
+
     if (dll && (strcmp(dll, "mss32.dll") == 0 || strcmp(dll, "MSS32.DLL") == 0)) {
         handled = mss32_dispatch(name, &esp_io, &eax_out);
     }
@@ -231,6 +241,13 @@ void rt_dispatch(Ctx *c, uint32_t target) {
     /* 1. D3D8 COM methods (0x7F100000..0x7F1FFFFF) */
     {
         uint32_t esp_in = c->r[4];
+        if ((target & 0xFFF00000u) == 0x7F100000u) {
+            uint32_t iface = (target >> 12) & 0xFu;
+            uint32_t slot  = (target >> 2) & 0xFFu;
+            if (iface == 1u && slot == 15u) {
+                igi2_logf("D3D8_PRE", "IDirect3D8::CreateDevice called (esp=0x%08X)", (unsigned)esp_in);
+            }
+        }
         if (d3d8_com_dispatch(target, &c->r[4], &c->r[0])) {
             if (g_d3d_trace_n < MAX_COM_TRACE) {
                 g_d3d_trace_n++;
