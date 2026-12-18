@@ -18,6 +18,7 @@
 
 /* ---- External guest allocator (runtime/src/guest_mem.c) ---- */
 extern uint32_t guest_virt_alloc(uint32_t size);
+extern void     igi2_logf(const char *tag, const char *fmt, ...);
 
 /* ---- Synthetic COM Thunk VA Range (0x7F100000 .. 0x7F1FFFFF) ---- */
 #define D3D8_THUNK_BASE   0x7F100000u
@@ -868,10 +869,19 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 g_st.vp_w = g_st.backbuf_w; g_st.vp_h = g_st.backbuf_h;
             }
             return D3D_OK;
-        case 15: /* Present */
+        case 15: { /* Present */
+            static uint32_t s_pres_n = 0u;
             *out_pop = 20u;
+            s_pres_n++;
+            if (s_pres_n == 1u || (s_pres_n % 60u) == 0u) {
+                igi2_logf("D3D8", "Present #%u (backbuf=%ux%u tex0=%d fvf=0x%X)",
+                          (unsigned)s_pres_n, (unsigned)g_st.backbuf_w,
+                          (unsigned)g_st.backbuf_h, (int)g_st.bound_tex[0],
+                          (unsigned)g_cur_fvf);
+            }
             if (g_backend.on_present) g_backend.on_present();
             return D3D_OK;
+        }
         case 16: *out_pop = 16u; if (a3) WR32(a3, g_backbuf_surf); return D3D_OK;
         case 17: *out_pop = 8u;  if (a1) { WR32(a1, 0u); WR32(a1+4, 0u); } return D3D_OK;
         case 18: *out_pop = 12u; return D3D_OK;
@@ -899,6 +909,15 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 uint32_t mh = t->height >> l; if (mh == 0) mh = 1;
                 d3d8_calc_surface_layout(t->format, mw, mh, &t->mip_pitch[l], &t->mip_size[l]);
                 t->guest_mips[l] = guest_virt_alloc(t->mip_size[l]);
+            }
+            {
+                static int s_ctex_logged = 0;
+                if (!s_ctex_logged) {
+                    s_ctex_logged = 1;
+                    igi2_logf("D3D8", "FIRST CreateTexture: %ux%u lv=%u fmt=0x%X usage=0x%X",
+                              (unsigned)t->width, (unsigned)t->height, (unsigned)t->levels,
+                              (unsigned)t->format, (unsigned)t->usage);
+                }
             }
             if (a7) WR32(a7, t->guest_obj);
             return D3D_OK;
@@ -957,12 +976,23 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
         case 31: *out_pop = 12u; return D3D_OK;
         case 32: *out_pop = 8u;  if (a1) WR32(a1, g_backbuf_surf); return D3D_OK;
         case 33: *out_pop = 8u;  if (a1) WR32(a1, g_depth_surf);   return D3D_OK;
-        case 34: *out_pop = 4u;  return D3D_OK;
+        case 34: { /* BeginScene */
+            static int s_bs_logged = 0;
+            *out_pop = 4u;
+            if (!s_bs_logged) { s_bs_logged = 1; igi2_logf("D3D8", "FIRST BeginScene"); }
+            return D3D_OK;
+        }
         case 35: *out_pop = 4u;  return D3D_OK;
-        case 36: /* Clear(count, pRects, flags, color, z, stencil) */
+        case 36: { /* Clear(count, pRects, flags, color, z, stencil) */
+            static int s_clr_logged = 0;
             *out_pop = 28u;
+            if (!s_clr_logged) {
+                s_clr_logged = 1;
+                igi2_logf("D3D8", "FIRST Clear: flags=0x%X color=0x%08X", (unsigned)a3, (unsigned)a4);
+            }
             if (g_backend.on_clear) g_backend.on_clear(a3, a4, u32_to_f32(a5), a6);
             return D3D_OK;
+        }
         case 37: /* SetTransform(state, pMatrix) */
             *out_pop = 12u;
             if (a2) {
@@ -1134,6 +1164,12 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 uint32_t stride = g_stream_stride[0];
                 uint32_t fvf = g_cur_fvf ? g_cur_fvf : g_vbs[vbid].fvf;
                 if (d3d8_unpack_verts(g_vbs[vbid].guest_data + a2 * stride, stride, fvf, nv)) {
+                    static int s_dp_logged = 0;
+                    if (!s_dp_logged) {
+                        s_dp_logged = 1;
+                        igi2_logf("D3D8", "FIRST DrawPrimitive: type=%u nv=%u stride=%u fvf=0x%X tex0=%d",
+                                  (unsigned)a1, (unsigned)nv, (unsigned)stride, (unsigned)fvf, (int)g_st.bound_tex[0]);
+                    }
                     update_mvp();
                     g_backend.on_draw(a1, g_vert_scratch, nv, NULL, 0u, &g_st);
                 }
@@ -1161,6 +1197,14 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                                             : RD16(ib->guest_data + (a4 + i) * 2u);
                         uint32_t rel = (raw >= a2) ? (raw - a2) : 0u;
                         g_idx_scratch[i] = (uint16_t)(rel < a3 ? rel : 0u);
+                    }
+                    {
+                        static int s_dip_logged = 0;
+                        if (!s_dip_logged) {
+                            s_dip_logged = 1;
+                            igi2_logf("D3D8", "FIRST DrawIndexedPrimitive: type=%u nv=%u ni=%u fvf=0x%X tex0=%d",
+                                      (unsigned)a1, (unsigned)a3, (unsigned)ni, (unsigned)fvf, (int)g_st.bound_tex[0]);
+                        }
                     }
                     update_mvp();
                     g_backend.on_draw(a1, g_vert_scratch, a3, g_idx_scratch, ni, &g_st);
