@@ -10,8 +10,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/process.h>
 #include <sysutil/sysutil.h>
 
+/* 1 MB PPU main thread stack (default PS3 64 KB stack overflows under recompiled C!) */
+SYS_PROCESS_PARAM(1001, 0x100000);
+
+extern int     guest_mem_init(void);
+extern void    guest_mem_log_stats(const char *tag);
 extern uint8_t igi2_rd8(uint32_t addr);
 extern void    igi2_wr8(uint32_t addr, uint8_t val);
 
@@ -142,6 +148,7 @@ static int load_pe_into_guest(uint32_t *out_entry_va) {
     *out_entry_va = image_base + entry_rva;
     snprintf(msg, sizeof(msg), "PE mapped OK (entry=0x%08X)", *out_entry_va);
     boot_log(msg);
+    guest_mem_log_stats("post-PE");
     return 0;
 }
 
@@ -154,6 +161,9 @@ int main(int argc, char **argv) {
         fprintf(clear_log, "=== IGI2-PS3 Boot Log ===\n");
         fclose(clear_log);
     }
+
+    boot_log("Initializing sparse guest RAM (1 MB stack enabled)...");
+    guest_mem_init();
 
     boot_log("Initializing PS3 input, audio, and RSX...");
     ps3_input_init();
