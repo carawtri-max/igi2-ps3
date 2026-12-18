@@ -824,6 +824,8 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             *io_esp += 8u; return 1;
         }
         if (strcmp(name, "PeekMessageA") == 0) {
+            static int s_pm_logged = 0;
+            if (!s_pm_logged) { s_pm_logged = 1; boot_log("LOOP:", "First PeekMessageA entered"); }
             ps3_poll_input();
             *out_eax = 0u; *io_esp += 24u; return 1;
         }
@@ -897,27 +899,74 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         if (strcmp(name, "VerQueryValueA") == 0)          { *out_eax = 0u; *io_esp += 20u; return 1; }
     }
 
-    /* ---- WSOCK32.dll & WININET.dll ---- */
+    /* ---- WSOCK32.dll (supports both names and #ordinals) & WININET.dll ---- */
     if (ci_cmp(dll, "WSOCK32.dll") == 0) {
-        if (strcmp(name, "WSAStartup") == 0)          { *out_eax = 0u; *io_esp += 12u; return 1; }
-        if (strcmp(name, "WSACleanup") == 0)          { *out_eax = 0u; *io_esp += 4u;  return 1; }
-        if (strcmp(name, "WSAGetLastError") == 0)     { *out_eax = 10050u; *io_esp += 4u; return 1; }
-        if (strcmp(name, "closesocket") == 0)         { *out_eax = 0u; *io_esp += 8u;  return 1; }
-        if (strcmp(name, "socket") == 0)              { *out_eax = 0xFFFFFFFFu; *io_esp += 16u; return 1; }
-        if (strcmp(name, "htons") == 0 || strcmp(name, "ntohs") == 0) {
+        if (strcmp(name, "WSAStartup") == 0 || strcmp(name, "#115") == 0) {
+            if (a2) {
+                WR16(a2 + 0u, (uint16_t)(a1 & 0xFFFFu));
+                WR16(a2 + 2u, 0x0202u);
+                wr_cstr(a2 + 4u, "PS3 WinSock", 64u);
+            }
+            *out_eax = 0u; *io_esp += 12u; return 1;
+        }
+        if (strcmp(name, "WSACleanup") == 0 || strcmp(name, "#116") == 0)      { *out_eax = 0u; *io_esp += 4u;  return 1; }
+        if (strcmp(name, "WSAGetLastError") == 0 || strcmp(name, "#111") == 0) { *out_eax = 10050u; *io_esp += 4u; return 1; }
+        if (strcmp(name, "WSASetLastError") == 0 || strcmp(name, "#112") == 0) { *out_eax = 0u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "closesocket") == 0 || strcmp(name, "#3") == 0)       { *out_eax = 0u; *io_esp += 8u;  return 1; }
+        if (strcmp(name, "socket") == 0 || strcmp(name, "#23") == 0)           { *out_eax = 0xFFFFFFFFu; *io_esp += 16u; return 1; }
+        if (strcmp(name, "bind") == 0 || strcmp(name, "#2") == 0 ||
+            strcmp(name, "connect") == 0 || strcmp(name, "#4") == 0 ||
+            strcmp(name, "accept") == 0 || strcmp(name, "#1") == 0 ||
+            strcmp(name, "getpeername") == 0 || strcmp(name, "#5") == 0 ||
+            strcmp(name, "getsockname") == 0 || strcmp(name, "#6") == 0 ||
+            strcmp(name, "ioctlsocket") == 0 || strcmp(name, "#12") == 0) {
+            *out_eax = 0xFFFFFFFFu; *io_esp += 16u; return 1;
+        }
+        if (strcmp(name, "listen") == 0 || strcmp(name, "#13") == 0 ||
+            strcmp(name, "shutdown") == 0 || strcmp(name, "#22") == 0 ||
+            strcmp(name, "__WSAFDIsSet") == 0 || strcmp(name, "#151") == 0) {
+            *out_eax = 0u; *io_esp += 12u; return 1;
+        }
+        if (strcmp(name, "recv") == 0 || strcmp(name, "#16") == 0 ||
+            strcmp(name, "send") == 0 || strcmp(name, "#19") == 0) {
+            *out_eax = 0xFFFFFFFFu; *io_esp += 20u; return 1;
+        }
+        if (strcmp(name, "select") == 0 || strcmp(name, "#18") == 0 ||
+            strcmp(name, "getsockopt") == 0 || strcmp(name, "#7") == 0 ||
+            strcmp(name, "setsockopt") == 0 || strcmp(name, "#21") == 0) {
+            *out_eax = 0u; *io_esp += 24u; return 1;
+        }
+        if (strcmp(name, "recvfrom") == 0 || strcmp(name, "#17") == 0 ||
+            strcmp(name, "sendto") == 0 || strcmp(name, "#20") == 0) {
+            *out_eax = 0xFFFFFFFFu; *io_esp += 28u; return 1;
+        }
+        if (strcmp(name, "htons") == 0 || strcmp(name, "#9") == 0 ||
+            strcmp(name, "ntohs") == 0 || strcmp(name, "#15") == 0) {
             *out_eax = ((a1 & 0xFFu) << 8) | ((a1 >> 8) & 0xFFu);
             *io_esp += 8u; return 1;
         }
-        if (strcmp(name, "htonl") == 0 || strcmp(name, "ntohl") == 0) {
+        if (strcmp(name, "htonl") == 0 || strcmp(name, "#8") == 0 ||
+            strcmp(name, "ntohl") == 0 || strcmp(name, "#14") == 0) {
             *out_eax = ((a1 & 0xFFu) << 24) | ((a1 & 0xFF00u) << 8) | ((a1 >> 8) & 0xFF00u) | ((a1 >> 24) & 0xFFu);
             *io_esp += 8u; return 1;
         }
-        if (strcmp(name, "gethostname") == 0) {
+        if (strcmp(name, "gethostname") == 0 || strcmp(name, "#57") == 0) {
             if (a1 && a2) wr_cstr(a1, "PS3", a2);
             *out_eax = 0u; *io_esp += 12u; return 1;
         }
-        if (strcmp(name, "gethostbyname") == 0 || strcmp(name, "inet_addr") == 0) {
+        if (strcmp(name, "gethostbyname") == 0 || strcmp(name, "#52") == 0 ||
+            strcmp(name, "inet_addr") == 0 || strcmp(name, "#10") == 0 ||
+            strcmp(name, "inet_ntoa") == 0 || strcmp(name, "#11") == 0 ||
+            strcmp(name, "getprotobyname") == 0 || strcmp(name, "#53") == 0 ||
+            strcmp(name, "getprotobynumber") == 0 || strcmp(name, "#54") == 0) {
             *out_eax = 0u; *io_esp += 8u; return 1;
+        }
+        if (strcmp(name, "gethostbyaddr") == 0 || strcmp(name, "#51") == 0) {
+            *out_eax = 0u; *io_esp += 16u; return 1;
+        }
+        if (strcmp(name, "getservbyname") == 0 || strcmp(name, "#55") == 0 ||
+            strcmp(name, "getservbyport") == 0 || strcmp(name, "#56") == 0) {
+            *out_eax = 0u; *io_esp += 12u; return 1;
         }
     }
     if (ci_cmp(dll, "WININET.dll") == 0) {
@@ -927,10 +976,12 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
 
     /* ---- D3D8 & DINPUT8 Direct Exports ---- */
     if (ci_cmp(dll, "d3d8.dll") == 0 && strcmp(name, "Direct3DCreate8") == 0) {
+        boot_log("D3D8:", "Direct3DCreate8 called");
         *out_eax = d3d8_Direct3DCreate8(a1);
         *io_esp += 8u; return 1;
     }
     if (ci_cmp(dll, "dinput8.dll") == 0 && strcmp(name, "DirectInput8Create") == 0) {
+        boot_log("DINPUT8:", "DirectInput8Create called");
         *out_eax = dinput8_DirectInput8Create(a1, a2, a3, a4, a5);
         *io_esp += 24u; return 1;
     }
