@@ -12,20 +12,16 @@
 #include <setjmp.h>
 
 #define IGI2_BOOT_LOG_PATH "/dev_hdd0/game/IGI200000/USRDIR/igi2_boot.log"
-static FILE *g_log_fp = NULL;
-
 void igi2_logf(const char *tag, const char *fmt, ...) {
-    if (!g_log_fp) {
-        g_log_fp = fopen(IGI2_BOOT_LOG_PATH, "a");
-    }
+    FILE *fp = fopen(IGI2_BOOT_LOG_PATH, "a");
     va_list ap;
-    if (g_log_fp) {
-        fprintf(g_log_fp, "[%s] ", tag ? tag : "IGI2");
+    if (fp) {
+        fprintf(fp, "[%s] ", tag ? tag : "IGI2");
         va_start(ap, fmt);
-        vfprintf(g_log_fp, fmt, ap);
+        vfprintf(fp, fmt, ap);
         va_end(ap);
-        fputc('\n', g_log_fp);
-        fflush(g_log_fp);
+        fputc('\n', fp);
+        fclose(fp);
     }
     printf("[%s] ", tag ? tag : "IGI2");
     va_start(ap, fmt);
@@ -40,7 +36,10 @@ static uint32_t g_seen_icall_n = 0;
 static uint32_t g_seen_imp[MAX_SEEN_MISS];
 static uint32_t g_seen_imp_n = 0;
 static uint32_t g_api_trace_n = 0;
-#define MAX_API_TRACE 80u
+#define MAX_API_TRACE 350u
+static uint32_t g_d3d_trace_n = 0;
+static uint32_t g_di8_trace_n = 0;
+#define MAX_COM_TRACE 80u
 
 static int seen_before(uint32_t *arr, uint32_t *cnt, uint32_t key) {
     for (uint32_t i = 0; i < *cnt; i++) {
@@ -230,10 +229,34 @@ void rt_dispatch(Ctx *c, uint32_t target) {
     if (target == 0u) return;
 
     /* 1. D3D8 COM methods (0x7F100000..0x7F1FFFFF) */
-    if (d3d8_com_dispatch(target, &c->r[4], &c->r[0])) return;
+    {
+        uint32_t esp_in = c->r[4];
+        if (d3d8_com_dispatch(target, &c->r[4], &c->r[0])) {
+            if (g_d3d_trace_n < MAX_COM_TRACE) {
+                g_d3d_trace_n++;
+                igi2_logf("D3D8_COM", "#%u iface=%u slot=%u -> eax=0x%08X esp:0x%08X->0x%08X",
+                          (unsigned)g_d3d_trace_n, (unsigned)((target >> 12) & 0xFu),
+                          (unsigned)((target >> 2) & 0xFFu), (unsigned)c->r[0],
+                          (unsigned)esp_in, (unsigned)c->r[4]);
+            }
+            return;
+        }
+    }
 
     /* 2. DirectInput8 COM methods (0x7F200000..0x7F2FFFFF) */
-    if (dinput8_com_dispatch(target, &c->r[4], &c->r[0])) return;
+    {
+        uint32_t esp_in = c->r[4];
+        if (dinput8_com_dispatch(target, &c->r[4], &c->r[0])) {
+            if (g_di8_trace_n < MAX_COM_TRACE) {
+                g_di8_trace_n++;
+                igi2_logf("DI8_COM", "#%u iface=%u slot=%u -> eax=0x%08X esp:0x%08X->0x%08X",
+                          (unsigned)g_di8_trace_n, (unsigned)((target >> 12) & 0xFu),
+                          (unsigned)((target >> 2) & 0xFFu), (unsigned)c->r[0],
+                          (unsigned)esp_in, (unsigned)c->r[4]);
+            }
+            return;
+        }
+    }
 
     /* 3. Dynamic GetProcAddress thunks (Direct3DCreate8 / DirectInput8Create) */
     if (target == 0x7F0F0001u) {
