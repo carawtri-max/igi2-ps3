@@ -311,6 +311,13 @@ static void rsx_bind_render_target(u8 idx) {
     const f32 offset[4] = { (f32)RSX_WIDTH * 0.5f,  (f32)RSX_HEIGHT * 0.5f, 0.5f, 0.0f };
     rsxSetViewport(g_ctx, 0, 0, RSX_WIDTH, RSX_HEIGHT, 0.0f, 1.0f, scale, offset);
     rsxSetScissor(g_ctx, 0, 0, RSX_WIDTH, RSX_HEIGHT);
+    rsxSetColorMask(g_ctx, 0x01010101u); /* R|G|B|A */
+    rsxSetFrontFace(g_ctx, 0x0900u);     /* GCM_FRONTFACE_CW (Direct3D CW front faces!) */
+    rsxSetShadeModel(g_ctx, 0x1D01u);    /* GCM_SHADE_MODEL_SMOOTH */
+    if (g_shaders_ready && g_vp && g_vp_ucode && g_fp) {
+        rsxLoadVertexProgram(g_ctx, g_vp, g_vp_ucode);
+        rsxLoadFragmentProgramLocation(g_ctx, g_fp, g_fp_offset, GCM_LOCATION_RSX);
+    }
 }
 
 static void rsx_init_shaders_and_ring(void) {
@@ -367,10 +374,9 @@ static void rsx_init_shaders_and_ring(void) {
 /* ---- Vertex Pack (2D RHW & 3D MVP -> Clip-Space RsxGpuVert) ---- */
 static void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src, const D3D8StateSnapshot *st) {
     if (src->is_rhw) {
-        float bw = (st->backbuf_w > 0u) ? (float)st->backbuf_w : (float)RSX_WIDTH;
-        float bh = (st->backbuf_h > 0u) ? (float)st->backbuf_h : (float)RSX_HEIGHT;
-        dst->x = (src->px / bw) * 2.0f - 1.0f;
-        dst->y = 1.0f - (src->py / bh) * 2.0f;
+        /* d3d8_unpack_verts already scaled XYZRHW px/py into 1280x720 RSX screen space */
+        dst->x = (src->px / (float)RSX_WIDTH)  * 2.0f - 1.0f;
+        dst->y = 1.0f - (src->py / (float)RSX_HEIGHT) * 2.0f;
         dst->z = src->pz * 2.0f - 1.0f;
         dst->w = 1.0f;
     } else {
@@ -551,7 +557,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     }
 
     uint32_t cull = st->rs[D3DRS_CULLMODE];
-    if (cull == 1u) {
+    if (verts[0].is_rhw || cull == 1u) {
         rsxSetCullFaceEnable(g_ctx, GCM_FALSE);
     } else {
         rsxSetCullFaceEnable(g_ctx, GCM_TRUE);
@@ -609,6 +615,20 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     rsxTextureFilter(g_ctx, 0u, 0u, RSX_TEX_LINEAR, RSX_TEX_LINEAR, RSX_TEX_CONV_QUINCUNX);
     rsxTextureWrapMode(g_ctx, 0u, RSX_TEX_WRAP_REPEAT, RSX_TEX_WRAP_REPEAT,
                        RSX_TEX_WRAP_CLAMP, 0u, 1u, 0u);
+
+    {
+        static int s_fdraw_logged = 0;
+        if (!s_fdraw_logged) {
+            s_fdraw_logged = 1;
+            igi2_logf("RSX", "FIRST_DRAW: sh=%d prim=%u nv=%u rhw=%u tex0=%d(used=%d) v0=(%.2f,%.2f,%.2f) col=(%.2f,%.2f,%.2f,%.2f) uv=(%.2f,%.2f) cull=%u bl=%u",
+                      g_shaders_ready, (unsigned)rsx_prim, (unsigned)draw_verts,
+                      (unsigned)verts[0].is_rhw, (int)t0,
+                      (t0 >= 0 && t0 < D3D8_MAX_TEXTURES) ? g_rsx_texs[t0].used : 0,
+                      (double)out[0].x, (double)out[0].y, (double)out[0].z,
+                      (double)out[0].r, (double)out[0].g, (double)out[0].b, (double)out[0].a,
+                      (double)out[0].u, (double)out[0].v, (unsigned)cull, (unsigned)bl_en);
+        }
+    }
 
     /* Bind vertex streams: attr 0=POSITION, 3=COLOR0, 8=TEXCOORD0 */
     u8 stride = (u8)sizeof(RsxGpuVert);
