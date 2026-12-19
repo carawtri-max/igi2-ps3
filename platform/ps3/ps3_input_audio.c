@@ -1,6 +1,6 @@
 /*
  * platform/ps3/ps3_input_audio.c
- * PS3 Hardware Clock (Anti-Slow-Mo) + Glitch-Free 48kHz Audio Thread + USB KBM & DS3 Input
+ * PS3 Hardware Clock (Anti-Slow-Mo) + Hardware-Synced 48kHz Audio Thread + USB KBM & DS3 Input
  */
 
 #include <stdint.h>
@@ -11,6 +11,7 @@
 #include <io/mouse.h>
 #include <sys/thread.h>
 #include <sys/systime.h>
+#include <sys/event_queue.h>
 
 /* ---- External Shim Hooks ---- */
 extern void igi2_logf(const char *tag, const char *fmt, ...);
@@ -39,34 +40,79 @@ uint32_t ps3_get_ticks_ms(void) {
     return (uint32_t)((now - g_start_ns) / 1000000ULL);
 }
 
-/* ---- 2. High-Priority 48 kHz Stereo Audio Thread (mss32 -> PS3 cellAudio) ---- */
+/* ---- 2. Hardware-Synced 48 kHz Stereo Audio Thread (cellAudio Notify Event Queue) ---- */
 static volatile int     g_audio_running = 0;
 static u32              g_audio_port    = 0;
 static audioPortConfig  g_audio_cfg;
 static sys_ppu_thread_t g_audio_tid     = 0;
+static int              g_audio_has_q   = 0;
+static sys_event_queue_t g_audio_q      = 0;
+static sys_ipc_key_t    g_audio_qkey    = 0;
 
 static void ps3_audio_thread(void *arg) {
     (void)arg;
     float *ring = (float *)(uintptr_t)g_audio_cfg.audioDataStart;
-    /* PSL1GHT audioPortConfig.readIndex points to a 64-bit u64 counter on big-endian PPU */
+    /* PSL1GHT audioPortConfig.readIndex points to a 64-bit u64 hardware block index */
     volatile u64 *read_idx_ptr = (volatile u64 *)(uintptr_t)g_audio_cfg.readIndex;
     const u32 num_blocks = (u32)(g_audio_cfg.numBlocks ? g_audio_cfg.numBlocks : AUDIO_BLOCK_8);
-    u32 next_write = ((u32)(*read_idx_ptr) + 2u) % num_blocks;
+    const u32 ch_stride  = (u32)(g_audio_cfg.channelCount ? g_audio_cfg.channelCount : AUDIO_PORT_2CH);
+    u32 last_write_blk   = 0xFFFFFFFFu;
+
+    /* Scratch buffer ensures clean 2-channel mixing even if port stride ever differs */
+    float mix_buf[AUDIO_BLOCK_SAMPLES * 2u];
 
     while (g_audio_running) {
-        u32 cur_read = (u32)(*read_idx_ptr) % num_blocks;
-        /* Keep 2 blocks filled ahead of hardware read pointer; never skip missed blocks */
-        u32 target = (cur_read + 3u) % num_blocks;
-        u32 filled = 0u;
-        while (next_write != target && filled < num_blocks) {
-            float *dst = ring + (size_t)next_write * AUDIO_BLOCK_SAMPLES * 2u;
-            mss32_mix_block(dst, AUDIO_BLOCK_SAMPLES);
-            next_write = (next_write + 1u) % num_blocks;
-            filled++;
+        if (g_audio_has_q) {
+            sys_event_t ev;
+            /* Block lock-step until PS3 audio SPU finishes a 256-sample (5.333 ms) block */
+            sysEventQueueReceive(g_audio_q, &ev, 20000ULL);
+            if (!g_audio_running) break;
+        } else {
+            sysUsleep(2000);
         }
-        if (filled == 0u) {
-            sysUsleep(1000); /* 1 ms sleep, zero CPU waste */
+
+        u32 cur_read  = (u32)(*read_idx_ptr) % num_blocks;
+        u32 write_blk = (cur_read + 2u) % num_blocks;
+
+        /* Exactly 1 block per hardware tick: never overwrite active cur_read, never burst-skip */
+        if (write_blk == last_write_blk) continue;
+
+        /* If we ever missed 1 tick during a heavy HDD read, fill the skipped slot cleanly */
+        if (last_write_blk != 0xFFFFFFFFu) {
+            u32 expected = (last_write_blk + 1u) % num_blocks;
+            if (expected != write_blk && expected != cur_read) {
+                u32 gap = (write_blk + num_blocks - expected) % num_blocks;
+                if (gap == 1u) {
+                    mss32_mix_block(mix_buf, AUDIO_BLOCK_SAMPLES);
+                    float *dst_prev = ring + (size_t)expected * AUDIO_BLOCK_SAMPLES * ch_stride;
+                    if (ch_stride == 2u) {
+                        memcpy(dst_prev, mix_buf, sizeof(mix_buf));
+                    } else {
+                        memset(dst_prev, 0, (size_t)AUDIO_BLOCK_SAMPLES * ch_stride * sizeof(float));
+                        for (u32 i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
+                            dst_prev[i * ch_stride + 0u] = mix_buf[i * 2u + 0u];
+                            dst_prev[i * ch_stride + 1u] = mix_buf[i * 2u + 1u];
+                        }
+                    }
+                }
+            }
         }
+
+        mss32_mix_block(mix_buf, AUDIO_BLOCK_SAMPLES);
+        float *dst = ring + (size_t)write_blk * AUDIO_BLOCK_SAMPLES * ch_stride;
+        if (ch_stride == 2u) {
+            memcpy(dst, mix_buf, sizeof(mix_buf));
+        } else {
+            memset(dst, 0, (size_t)AUDIO_BLOCK_SAMPLES * ch_stride * sizeof(float));
+            for (u32 i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
+                dst[i * ch_stride + 0u] = mix_buf[i * 2u + 0u];
+                dst[i * ch_stride + 1u] = mix_buf[i * 2u + 1u];
+            }
+        }
+#ifdef __lv2ppu__
+        __asm__ volatile ("lwsync" ::: "memory");
+#endif
+        last_write_blk = write_blk;
     }
 }
 
@@ -82,13 +128,18 @@ void ps3_audio_init(void) {
     memset(&ap, 0, sizeof(ap));
     ap.numChannels = AUDIO_PORT_2CH;
     ap.numBlocks   = AUDIO_BLOCK_8;
-    ap.attrib      = 0;
+    ap.attrib      = AUDIO_PORT_INITLEVEL;
     ap.level       = 1.0f;
 
     rc = audioPortOpen(&ap, &g_audio_port);
     if (rc != 0) {
-        igi2_logf("AUD", "audioPortOpen failed rc=0x%08X", (unsigned)rc);
-        return;
+        /* Fallback with attrib=0 if firmware rejects INITLEVEL */
+        ap.attrib = 0;
+        rc = audioPortOpen(&ap, &g_audio_port);
+        if (rc != 0) {
+            igi2_logf("AUD", "audioPortOpen failed rc=0x%08X", (unsigned)rc);
+            return;
+        }
     }
     rc = audioGetPortConfig(g_audio_port, &g_audio_cfg);
     if (rc != 0) {
@@ -98,8 +149,20 @@ void ps3_audio_init(void) {
 
     /* Zero the entire audio ring buffer before starting DMA playback */
     if (g_audio_cfg.audioDataStart && g_audio_cfg.numBlocks) {
-        size_t ring_bytes = (size_t)g_audio_cfg.numBlocks * AUDIO_BLOCK_SAMPLES * 2u * sizeof(float);
+        u32 ch = (u32)(g_audio_cfg.channelCount ? g_audio_cfg.channelCount : AUDIO_PORT_2CH);
+        size_t ring_bytes = (size_t)g_audio_cfg.numBlocks * AUDIO_BLOCK_SAMPLES * ch * sizeof(float);
         memset((void *)(uintptr_t)g_audio_cfg.audioDataStart, 0, ring_bytes);
+    }
+
+    /* Register official PS3 cellAudio hardware notify event queue (5.333ms exact tick) */
+    g_audio_has_q = 0;
+    if (audioCreateNotifyEventQueue(&g_audio_q, &g_audio_qkey) == 0) {
+        if (audioSetNotifyEventQueue(g_audio_qkey) == 0) {
+            g_audio_has_q = 1;
+        } else {
+            sysEventQueueDestroy(g_audio_q, 0);
+            g_audio_q = 0;
+        }
     }
 
     rc = audioPortStart(g_audio_port);
@@ -109,16 +172,23 @@ void ps3_audio_init(void) {
     }
 
     g_audio_running = 1;
-    sysThreadCreate(&g_audio_tid, ps3_audio_thread, NULL, 500, 0x10000, 0, "igi2_audio");
-    igi2_logf("AUD", "PS3 cellAudio 48kHz stereo started (port=%u blocks=%u)",
-              (unsigned)g_audio_port, (unsigned)g_audio_cfg.numBlocks);
+    sysThreadCreate(&g_audio_tid, ps3_audio_thread, NULL, 400, 0x10000, 0, "igi2_audio");
+    igi2_logf("AUD", "PS3 cellAudio 48kHz stereo started (port=%u ch=%u blocks=%u notify=%d ring=0x%08X ridx=0x%08X)",
+              (unsigned)g_audio_port, (unsigned)g_audio_cfg.channelCount,
+              (unsigned)g_audio_cfg.numBlocks, g_audio_has_q,
+              (unsigned)g_audio_cfg.audioDataStart, (unsigned)g_audio_cfg.readIndex);
 }
 
 void ps3_audio_shutdown(void) {
     if (!g_audio_running) return;
     g_audio_running = 0;
-    sysUsleep(10000);
+    sysUsleep(25000);
     audioPortStop(g_audio_port);
+    if (g_audio_has_q) {
+        audioRemoveNotifyEventQueue(g_audio_qkey);
+        sysEventQueueDestroy(g_audio_q, 0);
+        g_audio_has_q = 0;
+    }
     audioPortClose(g_audio_port);
 }
 
