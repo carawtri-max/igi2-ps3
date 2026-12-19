@@ -515,6 +515,12 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
     rt->d3dfmt = d3dfmt;
     rt->used   = 1;
     g_diag_tex_uploads++;
+    if (g_diag_tex_uploads == 1u && w > 0u && h > 0u && d3dfmt != D3DFMT_DXT1 && d3dfmt != D3DFMT_DXT3 && d3dfmt != D3DFMT_DXT5) {
+        const uint32_t *px = (const uint32_t *)pixels;
+        uint32_t cpx = px[(h / 2u) * w + (w / 2u)];
+        igi2_logf("RSX", "FIRST_TEX_UPLOAD: id=%d %ux%u fmt=0x%X pitch=%u center_argb=0x%08X",
+                  (int)tex_id, (unsigned)w, (unsigned)h, (unsigned)d3dfmt, (unsigned)pitch, (unsigned)cpx);
+    }
     rsxInvalidateTextureCache(g_ctx, RSX_INVALIDATE_TEX);
 }
 
@@ -547,6 +553,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     if (bl_en) {
         u32 sf = map_blend_factor(st->rs[D3DRS_SRCBLEND]);
         u32 df = map_blend_factor(st->rs[D3DRS_DESTBLEND]);
+        rsxSetBlendEquation(g_ctx, 0x8006u, 0x8006u); /* GCM_FUNC_ADD */
         rsxSetBlendFunc(g_ctx, sf, df, sf, df);
     }
 
@@ -613,7 +620,13 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     rsxLoadTexture(g_ctx, 0u, tex);
     rsxTextureControl(g_ctx, 0u, GCM_TRUE, 0u, 12u << 8, 0u);
     rsxTextureFilter(g_ctx, 0u, 0u, RSX_TEX_LINEAR, RSX_TEX_LINEAR, RSX_TEX_CONV_QUINCUNX);
-    rsxTextureWrapMode(g_ctx, 0u, RSX_TEX_WRAP_REPEAT, RSX_TEX_WRAP_REPEAT,
+    u8 wrap_st = RSX_TEX_WRAP_REPEAT;
+    if (tex->width == 0u || tex->height == 0u ||
+        (tex->width & (tex->width - 1u)) != 0u ||
+        (tex->height & (tex->height - 1u)) != 0u) {
+        wrap_st = RSX_TEX_WRAP_CLAMP; /* NPOT linear textures on RSX require CLAMP_TO_EDGE */
+    }
+    rsxTextureWrapMode(g_ctx, 0u, wrap_st, wrap_st,
                        RSX_TEX_WRAP_CLAMP, 0u, 1u, 0u);
 
     {
@@ -636,6 +649,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     rsxBindVertexArrayAttrib(g_ctx, 3u, 0u, base_off + 16u, stride, 4u, RSX_VTX_F32, GCM_LOCATION_RSX);
     rsxBindVertexArrayAttrib(g_ctx, 8u, 0u, base_off + 32u, stride, 2u, RSX_VTX_F32, GCM_LOCATION_RSX);
 
+    rsxInvalidateVertexCache(g_ctx);
     rsxDrawVertexArray(g_ctx, rsx_prim, 0u, draw_verts);
 }
 
