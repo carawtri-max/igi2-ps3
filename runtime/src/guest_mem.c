@@ -5,18 +5,20 @@
  * 1 MB guest page consumes EXACTLY 1.000 MB of XDR RAM (zero dlmalloc/sbrk 2 MB
  * rounding waste that previously capped calloc() at 63 MB!).
  *
- * Dual-Zone + Top-Down Virtual Heap (120 MB Virtual Space, Zero Fragmentation):
- *   - Low zone:  0x08700000 .. 0x09100000 (10 MB, between PE end 0x086761D6 & stack 0x91)
- *                for small allocations (< 1 MB).
- *   - High zone: 0x09200000 .. 0x10000000 (110 MB, above stack 0x91):
+ * 512 MB Virtual Address Space + Dual-Zone 374 MB Virtual Heap (Zero OOM_VIRT):
+ *   - PE Image:  0x00400000 .. 0x086761D6 (igi2.exe .text/.data/.bss, sparse-compressed)
+ *   - Low zone:  0x08700000 .. 0x09100000 (10 MB) for small allocations (< 1 MB)
+ *   - Stack:     0x09100000 .. 0x09400000 (protected pages 0x91..0x93)
+ *   - High zone: 0x09200000 .. 0x20000000 (366 MB, stack sits at 0x09200000..0x09400000):
  *       * Bottom-up cursor (g_heap_cursor) for normal allocations (< 4 MB)
  *       * Top-down cursor  (g_heap_top)    for huge .res archives (>= 4 MB, e.g. 56 MB)
- *     Rewinds BOTH cursors on top/bottom free so 56 MB+ temporary .res loads never hit OOM_VIRT!
+ *     Rewinds BOTH cursors on top/bottom free so huge temporary .res loads never fragment!
  *
- * Automatic RAM Reclaimer + Lossless Sparse-Page Compressor (Fast, Anti-Thrash):
- *   - Triggers at 148 MB (instead of 112 MB) so Mission 1 .bss scans don't thrash.
- *   - 4x unrolled uint64_t OR scan for 4x faster reclaim sweeps on PS3 PPU.
- *   - Compresses sparse .bss pages (<= 4096 non-zero qwords) into ~256 B host arrays.
+ * Automatic RAM Reclaimer + 2-Tier Lossless Sparse-Page Compressor:
+ *   - Triggers proactively at 148 MB so Mission 1 loading never thrashes.
+ *   - 4x unrolled uint64_t OR scan for fast reclaim sweeps on PS3 PPU.
+ *   - Normal sweep compresses sparse .bss pages (<= 4096 non-zero qwords).
+ *   - Emergency LV2 OOM sweep compresses up to 8192 non-zero qwords (< 6.25% full).
  *   - Transparently decompresses on guest_page_fault(), serves igi2_rd*() zero-alloc.
  */
 
@@ -31,21 +33,23 @@
 
 extern void igi2_logf(const char *tag, const char *fmt, ...);
 
-#define IGI2_VM_PAGES         256u
+#define IGI2_VM_PAGES         512u
 #define IGI2_VM_PAGE_MASK     (IGI2_VM_PAGES - 1u)
 
-/* Unused 10 MB virtual gap between igi2.exe (.bss end 0x086761D6) and stack (0x09100000) */
+/* Unused 10 MB virtual gap between igi2.exe (.bss end 0x086761D6) and stack */
 #define IGI2_LOW_HEAP_BASE    0x08700000u
 #define IGI2_LOW_HEAP_LIMIT   0x09100000u
 
-/* Main 110 MB virtual heap above stack (0x09200000 .. 0x10000000) */
+/* Main 366 MB virtual heap (0x09200000 .. 0x20000000; 2 MB stack is first alloc at 0x09200000..0x09400000) */
 #define IGI2_SAFE_HEAP        0x09200000u
-#define IGI2_HEAP_LIMIT       0x10000000u
+#define IGI2_HEAP_LIMIT       0x20000000u
 
 #define IGI2_PHYS_CAP_MB      192u        /* let PS3 LV2 be the real physical ceiling */
-#define IGI2_STACK_PAGE       0x91u       /* 1 MB guest stack (0x09100000..0x091FFFFF) */
+#define IGI2_STACK_PAGE_MIN   0x91u       /* protect 0x09100000..0x093FFFFF guest stack */
+#define IGI2_STACK_PAGE_MAX   0x93u
 #define IGI2_RECLAIM_TRIG_MB  148u        /* high threshold avoids .bss scan thrashing */
-#define IGI2_SPARSE_MAX_QW    4096u       /* compress pages with <= 4096 non-zero qwords */
+#define IGI2_SPARSE_MAX_QW    4096u       /* proactive sparse compression limit (~3.1% full) */
+#define IGI2_SPARSE_EMERG_QW  8192u       /* emergency OOM sparse compression limit (~6.2% full) */
 #define IGI2_LRU_PROTECT      8u          /* protect 8 most recently faulted pages */
 
 typedef struct {
@@ -58,7 +62,7 @@ typedef struct {
     uint32_t     count;
 } SparsePage;
 
-/* Exported directly for libigi2_recomp.a inline igi2_gptr() */
+/* Exported directly for libigi2_recomp.a (v4) inline igi2_gptr() */
 uint8_t *g_guest_pages[IGI2_VM_PAGES];
 static uint8_t    g_page_is_lv2[IGI2_VM_PAGES];
 static SparsePage g_sparse[IGI2_VM_PAGES];
@@ -79,6 +83,10 @@ static uint32_t g_heap_released_total = 0;
 
 /* Emergency static guard page so guest_page_fault() NEVER returns NULL */
 static uint8_t g_emergency_page[4096];
+
+static int is_stack_page(uint32_t idx) {
+    return (idx >= IGI2_STACK_PAGE_MIN && idx <= IGI2_STACK_PAGE_MAX);
+}
 
 static uint8_t *alloc_1mb_zero_page(uint8_t *out_is_lv2) {
 #ifdef __lv2ppu__
@@ -123,7 +131,7 @@ static void discard_sparse_page(uint32_t idx) {
 }
 
 /* Fast 4x unrolled non-zero qword counter with early exit (4x faster on PowerPC PPU) */
-static uint32_t count_nonzero_qwords_capped(const uint8_t *p) {
+static uint32_t count_nonzero_qwords_capped(const uint8_t *p, uint32_t max_qw) {
     const uint64_t *q = (const uint64_t *)(const void *)p;
     const uint32_t n = GUEST_PAGE_SIZE / 8u;
     uint32_t nz = 0u;
@@ -137,16 +145,16 @@ static uint32_t count_nonzero_qwords_capped(const uint8_t *p) {
             if (b != 0ull) nz++;
             if (c != 0ull) nz++;
             if (d != 0ull) nz++;
-            if (nz > IGI2_SPARSE_MAX_QW) return nz;
+            if (nz > max_qw) return nz;
         }
     }
     return nz;
 }
 
 /* Compress a sparse committed 1 MB page into host heap and return 1 on success */
-static int compress_1mb_page(uint32_t idx, uint32_t nz_count) {
+static int compress_1mb_page(uint32_t idx, uint32_t nz_count, uint32_t max_qw) {
     uint8_t *p = g_guest_pages[idx];
-    if (!p || nz_count == 0u || nz_count > IGI2_SPARSE_MAX_QW) return 0;
+    if (!p || nz_count == 0u || nz_count > max_qw) return 0;
 
     SparseEntry *arr = (SparseEntry *)malloc((size_t)nz_count * sizeof(SparseEntry));
     if (!arr) return 0;
@@ -216,11 +224,12 @@ static uint32_t guest_mem_reclaim_pages(uint32_t keep_page, int emergency) {
     uint32_t comp_heap  = 0u;
     uint32_t live_bss   = 0u;
     uint32_t live_heap  = 0u;
+    const uint32_t max_qw = emergency ? IGI2_SPARSE_EMERG_QW : IGI2_SPARSE_MAX_QW;
 
     for (uint32_t idx = 1u; idx < IGI2_VM_PAGES; idx++) {
         if (idx == keep_page) continue;
         if (idx >= 0x04u && idx <= 0x06u) continue; /* PE .text/.rdata/.data */
-        if (idx == IGI2_STACK_PAGE) continue;       /* active guest stack */
+        if (is_stack_page(idx)) continue;           /* active guest stack */
         uint8_t *p = g_guest_pages[idx];
         if (!p) continue;
 
@@ -234,15 +243,15 @@ static uint32_t guest_mem_reclaim_pages(uint32_t keep_page, int emergency) {
             continue;
         }
 
-        uint32_t nz = count_nonzero_qwords_capped(p);
+        uint32_t nz = count_nonzero_qwords_capped(p, max_qw);
         if (nz == 0u) {
             free_1mb_page(idx);
             freed_zero++;
-        } else if (nz <= IGI2_SPARSE_MAX_QW) {
+        } else if (nz <= max_qw) {
             /* Compress .bss freely; only compress heap pages on emergency OOM
              * (keeps audio sample buffers in heap safe for ps3_audio_thread). */
             if (is_bss || emergency) {
-                if (compress_1mb_page(idx, nz)) {
+                if (compress_1mb_page(idx, nz, max_qw)) {
                     if (is_bss) comp_bss++;
                     else comp_heap++;
                 } else {
@@ -291,7 +300,7 @@ void guest_mem_release_range(uint32_t start_va, uint32_t end_va) {
 
     uint32_t released = 0u;
     for (uint32_t idx = p_first; idx < p_end && idx < IGI2_VM_PAGES; idx++) {
-        if (idx == 0u || idx == IGI2_STACK_PAGE) continue;
+        if (idx == 0u || is_stack_page(idx)) continue;
         discard_sparse_page(idx);
         if (g_guest_pages[idx]) {
             free_1mb_page(idx);
@@ -374,7 +383,7 @@ uint8_t *guest_page_fault(uint32_t page_idx) {
     if (g_committed_pages >= IGI2_PHYS_CAP_MB) {
         if (g_oom_logged < 8u) {
             g_oom_logged++;
-            igi2_logf("MEM", "OOM: reached %u MB cap (page=0x%02X heap=0x%08X top=0x%08X)",
+            igi2_logf("MEM", "OOM: reached %u MB cap (page=0x%03X heap=0x%08X top=0x%08X)",
                       (unsigned)IGI2_PHYS_CAP_MB, (unsigned)page_idx,
                       (unsigned)g_heap_cursor, (unsigned)g_heap_top);
         }
@@ -392,7 +401,7 @@ uint8_t *guest_page_fault(uint32_t page_idx) {
     if (!p) {
         if (g_oom_logged < 8u) {
             g_oom_logged++;
-            igi2_logf("MEM", "alloc_1mb FAILED for page 0x%02X (committed=%u MB)",
+            igi2_logf("MEM", "alloc_1mb FAILED for page 0x%03X (committed=%u MB)",
                       (unsigned)page_idx, (unsigned)g_committed_pages);
         }
         return get_guard_page();
@@ -407,7 +416,7 @@ uint8_t *guest_page_fault(uint32_t page_idx) {
     g_page_is_lv2[page_idx] = is_lv2;
     g_committed_pages++;
     if ((g_committed_pages & 15u) == 0u) {
-        igi2_logf("MEM", "committed=%u MB / %u MB (last_page=0x%02X comp=%u heap=0x%08X..0x%08X)",
+        igi2_logf("MEM", "committed=%u MB / %u MB (last_page=0x%03X comp=%u heap=0x%08X..0x%08X)",
                   (unsigned)g_committed_pages, (unsigned)IGI2_PHYS_CAP_MB,
                   (unsigned)page_idx, (unsigned)g_compressed_pages,
                   (unsigned)g_heap_cursor, (unsigned)g_heap_top);
@@ -434,7 +443,7 @@ int guest_mem_init(void) {
     g_heap_released_total = 0u;
     /* Pre-allocate page 0 as safe zeroed guard page */
     guest_page_fault(0u);
-    guest_mem_log_stats("init-LV2-1M-DualZone120M");
+    guest_mem_log_stats("init-LV2-1M-512M-DualZone374M");
     return 0;
 }
 
@@ -548,7 +557,7 @@ void igi2_wr64(uint32_t addr, uint64_t val) {
     igi2_wr32(addr + 4u, (uint32_t)(val >> 32));
 }
 
-/* Allocate huge buffers (>= 4 MB, like 56 MB sounds.res) top-down from 0x10000000 */
+/* Allocate huge buffers (>= 4 MB, like 56 MB sounds.res) top-down from 0x20000000 */
 uint32_t guest_virt_alloc_top(uint32_t size) {
     if (size == 0u) size = 16u;
     uint32_t aligned = (size + 15u) & ~15u;
@@ -564,7 +573,7 @@ uint32_t guest_virt_alloc_top(uint32_t size) {
 
 uint32_t guest_virt_alloc(uint32_t size) {
     if (size == 0u) size = 16u;
-    if (size > 0x06E00000u) {
+    if (size > 0x10000000u) {
         igi2_logf("MEM", "REJECT huge alloc size=0x%08X (heap=0x%08X..0x%08X)",
                   (unsigned)size, (unsigned)g_heap_cursor, (unsigned)g_heap_top);
         return 0u;
@@ -572,7 +581,7 @@ uint32_t guest_virt_alloc(uint32_t size) {
     uint32_t aligned = (size + 15u) & ~15u;
     if (aligned < size) return 0u;
 
-    /* Huge buffers (>= 4 MB) grow downward from 0x10000000 to prevent fragmentation */
+    /* Huge buffers (>= 4 MB) grow downward from 0x20000000 to prevent fragmentation */
     if (aligned >= 0x00400000u) {
         return guest_virt_alloc_top(aligned);
     }
