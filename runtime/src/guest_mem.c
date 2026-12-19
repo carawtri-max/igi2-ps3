@@ -49,9 +49,9 @@ extern void igi2_logf(const char *tag, const char *fmt, ...);
 #define IGI2_PHYS_CAP_MB      ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) + 2u)
 #define IGI2_RECLAIM_TRIG_MB  ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) > 2u ? ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) - 2u) : 1u)
 #else
-#define IGI2_SWAP_SOFT_MB     162u        /* keep >= 5 MB LV2 XDR headroom below 167 MB PS3 cap */
-#define IGI2_PHYS_CAP_MB      192u        /* hard upper safety cap */
-#define IGI2_RECLAIM_TRIG_MB  148u        /* proactive sparse reclaim before HDD swap */
+#define IGI2_SWAP_SOFT_MB     150u        /* ~148-150 MiB cap: keeps >= 17 MB XDR headroom for RSX/audio/host */
+#define IGI2_PHYS_CAP_MB      184u        /* hard upper safety cap */
+#define IGI2_RECLAIM_TRIG_MB  138u        /* proactive sparse reclaim before HDD swap */
 #endif
 
 #define IGI2_STACK_PAGE_MIN   0x91u       /* protect 0x09100000..0x093FFFFF guest stack */
@@ -225,7 +225,7 @@ static int swap_out_lru_page(uint32_t keep_page) {
         if (g_page_pinned[idx] > 0u) continue;      /* active audio sample buffer */
         if (!g_guest_pages[idx]) continue;
 
-        uint32_t tier = (idx >= 0x100u) ? 0u : ((idx >= 0x094u) ? 1u : 2u);
+        uint32_t tier = (idx >= 0x094u) ? 0u : 1u; /* true LRU across ALL heap pages 0x094..0x1FF */
         if (best_idx == 0u || tier < best_tier ||
             (tier == best_tier && g_page_last_tick[idx] < best_tick)) {
             best_idx  = idx;
