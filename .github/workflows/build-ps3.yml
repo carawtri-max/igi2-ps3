@@ -14,14 +14,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Restore cached libigi2_recomp.a (v3)
+      - name: Restore cached libigi2_recomp.a (v4 - 512MB virtual RAM)
         uses: actions/cache/restore@v4
         id: recomp-cache
         with:
           path: recomp_cache
-          key: igi2-recomp-v3-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v4-${{ hashFiles('igi2.exe') }}
 
-      - name: Build libigi2_recomp.a (v3 full sparse LE override)
+      - name: Build libigi2_recomp.a (v4 512MB sparse LE override)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
         run: |
           set -e
@@ -124,12 +124,12 @@ jobs:
 
           #ifndef IGI2_PS3_MEM_OVERRIDE
           #define IGI2_PS3_MEM_OVERRIDE
-          /* === IGI2-PS3 v3: Full Big-Endian (lhbrx/lwbrx/sthbrx/stwbrx) + 1MB Sparse Guest RAM Override === */
+          /* === IGI2-PS3 v4: Full Big-Endian (lhbrx/lwbrx/sthbrx/stwbrx) + 1MB Sparse Guest RAM Override === */
           #include <string.h>
           #define GUEST_PAGE_SHIFT 20u
           #define GUEST_PAGE_SIZE  (1u << GUEST_PAGE_SHIFT)
           #define GUEST_PAGE_MASK  (GUEST_PAGE_SIZE - 1u)
-          #define GUEST_NUM_PAGES  256u
+          #define GUEST_NUM_PAGES  512u
           extern uint8_t *g_guest_pages[GUEST_NUM_PAGES];
           uint8_t *guest_page_fault(uint32_t page_idx);
 
@@ -289,12 +289,12 @@ jobs:
           "$PS3DEV/ppu/bin/ppu-ar" rcs recomp_cache/libigi2_recomp.a recomp_obj/*.o
           ls -lh recomp_cache/libigi2_recomp.a
 
-      - name: Save cached libigi2_recomp.a (v3)
+      - name: Save cached libigi2_recomp.a (v4 - 512MB virtual RAM)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: recomp_cache
-          key: igi2-recomp-v3-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v4-${{ hashFiles('igi2.exe') }}
 
       - name: Verify recomp_cache
         run: |
