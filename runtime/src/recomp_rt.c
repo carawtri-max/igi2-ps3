@@ -45,6 +45,8 @@ static uint32_t g_esp_jump_n = 0;
 static int g_in_44e310 = 0;
 #define MAX_COM_TRACE 200u
 
+static void log_x86_bytes(const char *tag, uint32_t base, uint32_t count);
+
 static int seen_before(uint32_t *arr, uint32_t *cnt, uint32_t key) {
     for (uint32_t i = 0; i < *cnt; i++) {
         if (arr[i] == key) return 1;
@@ -475,6 +477,9 @@ void rt_dispatch(Ctx *c, uint32_t target) {
                   (unsigned)igi2_rd32(esp_now + 16u), (unsigned)igi2_rd32(esp_now + 20u),
                   (unsigned)igi2_rd32(target + 0u),   (unsigned)igi2_rd32(target + 4u),
                   (unsigned)igi2_rd32(target + 8u),   (unsigned)igi2_rd32(target + 12u));
+        if (ret_va >= 0x00400040u && ret_va < 0x00800000u) {
+            log_x86_bytes("ICALL_RET", ret_va - 24u, 32u);
+        }
     }
     c->r[4] += 4u; /* pop return address */
 }
@@ -887,11 +892,31 @@ void rt_longjmp(Ctx *c, uint32_t guest_buf) {
 }
 
 /* ---- Diagnostic & Fault Hooks ---- */
+static void log_x86_bytes(const char *tag, uint32_t base, uint32_t count) {
+    char hex[192];
+    uint32_t pos = 0u;
+    if (count > 48u) count = 48u;
+    for (uint32_t i = 0u; i < count; i++) {
+        static const char hd[] = "0123456789ABCDEF";
+        uint8_t b = igi2_rd8(base + i);
+        hex[pos++] = hd[(b >> 4) & 0xFu];
+        hex[pos++] = hd[b & 0xFu];
+        if ((i & 3u) == 3u && i + 1u < count) hex[pos++] = ' ';
+    }
+    hex[pos] = '\0';
+    igi2_logf(tag, "va=0x%08X bytes=%s", (unsigned)base, hex);
+}
+
 void rt_unimplemented(Ctx *c, uint32_t eip, const char *insn) {
     if (!seen_before(g_seen_icall, &g_seen_icall_n, eip)) {
-        igi2_logf("UNIMP_INSN", "eip=0x%08X insn=%s esp=0x%08X ebp=0x%08X",
+        igi2_logf("UNIMP_INSN", "eip=0x%08X insn=%s esp=0x%08X ebp=0x%08X eax=0x%08X ecx=0x%08X edx=0x%08X ebx=0x%08X",
                   (unsigned)eip, insn ? insn : "?",
-                  (unsigned)c->r[4], (unsigned)c->r[5]);
+                  (unsigned)c->r[4], (unsigned)c->r[5],
+                  (unsigned)c->r[0], (unsigned)c->r[1], (unsigned)c->r[2], (unsigned)c->r[3]);
+        if (eip >= 0x00400040u && eip < 0x00800000u) {
+            log_x86_bytes("UNIMP_PRE", eip - 32u, 32u);
+            log_x86_bytes("UNIMP_CUR", eip,       32u);
+        }
     }
     /* Because the recompiler emits `rt_unimplemented(...); return RETC;` immediately,
      * any CPUID / pushal MMX/SSE/3DNow feature-check function would otherwise return
