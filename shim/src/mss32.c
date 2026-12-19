@@ -303,7 +303,7 @@ static int looks_like_mp3(uint32_t base, uint32_t len) {
 }
 
 /* Parse an in-memory RIFF/WAVE file image in guest RAM; handles PCM (1) and IMA ADPCM (0x11) */
-static int load_guest_sample_file(MssVoice *v, uint32_t base, uint32_t len) {
+static int load_guest_sample_file(MssVoice *v, uint32_t base, uint32_t len, const char *suffix) {
     if (!v || !base || len < 16u) return 0;
     v->status = MSS_SMP_STOPPED;
     voice_free_host_pcm(v);
@@ -383,10 +383,25 @@ static int load_guest_sample_file(MssVoice *v, uint32_t base, uint32_t len) {
         return 1;
     }
 
-    /* Raw PCM buffer fallback */
-    v->guest_addr = base;
-    v->byte_len   = len;
+    /* Unrecognized non-RIFF file image in _AIL_set_sample_file / _AIL_set_named_sample_file:
+     * never play compressed or unknown containers as raw PCM buzz; silence and log header bytes */
+    v->guest_addr = 0u;
+    v->byte_len   = 0u;
     v->pos_frames = 0.0;
+    if (g_diag_unsup < 8u) {
+        g_diag_unsup++;
+        uint32_t nz = 0u;
+        uint32_t max_scan = (len < 4096u) ? len : 4096u;
+        while (nz < max_scan && RD8(base + nz) == 0u) nz++;
+        uint8_t b[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (uint32_t k = 0u; k < 8u && (nz + k) < len; k++) {
+            b[k] = RD8(base + nz + k);
+        }
+        igi2_logf("MSS", "UNSUP_FILE suf='%s' va=0x%08X len=%u nz=%u b=%02X%02X%02X%02X%02X%02X%02X%02X (silenced)",
+                  suffix ? suffix : "", (unsigned)base, (unsigned)len, (unsigned)nz,
+                  (unsigned)b[0], (unsigned)b[1], (unsigned)b[2], (unsigned)b[3],
+                  (unsigned)b[4], (unsigned)b[5], (unsigned)b[6], (unsigned)b[7]);
+    }
     return 1;
 }
 
@@ -860,7 +875,10 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
             tmp.signed_pcm = v->signed_pcm;
             tmp.rate       = v->rate;
             mss_unlock();
-            r = (uint32_t)load_guest_sample_file(&tmp, src_va, src_len);
+            char suf[64];
+            suf[0] = '\0';
+            if (name[9] == 'n' && a[1]) read_guest_cstr(a[1], suf, sizeof(suf));
+            r = (uint32_t)load_guest_sample_file(&tmp, src_va, src_len, suf);
             if (!tmp.host_pcm && tmp.guest_addr && tmp.byte_len >= 8u &&
                 (tmp.fmt == MSS_DIG_MONO_8 || tmp.fmt == MSS_DIG_STEREO_8) &&
                 !tmp.signed_pcm &&

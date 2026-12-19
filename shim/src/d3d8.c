@@ -841,16 +841,16 @@ static void d3d8_fill_caps(uint32_t pCaps) {
     WR32(pCaps +  48u, 0x00001FFFu);  /* DestBlendCaps: all */
     WR32(pCaps +  52u, 0x000000FFu);  /* AlphaCmpCaps: all */
     WR32(pCaps +  56u, 0x00084208u);  /* ShadeCaps: GOURAUD RGB/SPEC/ALPHA/FOG */
-    WR32(pCaps +  60u, 0x0001EC45u);  /* TextureCaps: ALPHA | PERSPECTIVE | MIPMAP | CUBEMAP */
+    WR32(pCaps +  60u, 0x00004445u);  /* TextureCaps: ALPHA | PERSPECTIVE | PROJECTED | MIPMAP (no cubemap/volumemap) */
     WR32(pCaps +  64u, 0x03030700u);  /* TextureFilterCaps */
-    WR32(pCaps +  68u, 0x03030700u);  /* CubeTextureFilterCaps */
-    WR32(pCaps +  72u, 0x03030700u);  /* VolumeTextureFilterCaps */
+    WR32(pCaps +  68u, 0u);           /* CubeTextureFilterCaps: none */
+    WR32(pCaps +  72u, 0u);           /* VolumeTextureFilterCaps: none */
     WR32(pCaps +  76u, 0x0000003Fu);  /* TextureAddressCaps: all */
-    WR32(pCaps +  80u, 0x0000003Fu);  /* VolumeTextureAddressCaps: all */
+    WR32(pCaps +  80u, 0u);           /* VolumeTextureAddressCaps: none */
     WR32(pCaps +  84u, 0x0000001Fu);  /* LineCaps */
     WR32(pCaps +  88u, 2048u);        /* MaxTextureWidth */
     WR32(pCaps +  92u, 2048u);        /* MaxTextureHeight */
-    WR32(pCaps +  96u, 256u);         /* MaxVolumeExtent */
+    WR32(pCaps +  96u, 0u);           /* MaxVolumeExtent: none */
     WR32(pCaps + 100u, 8192u);        /* MaxTextureRepeat */
     WR32(pCaps + 104u, 2048u);        /* MaxTextureAspectRatio */
     WR32(pCaps + 108u, 8u);           /* MaxAnisotropy */
@@ -931,7 +931,7 @@ static uint32_t dispatch_d3d(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
             }
             return D3D_OK;
         case 9:  *out_pop = 24u; return D3D_OK;
-        case 10: *out_pop = 28u; return d3d8_fmt_supported(a6) ? D3D_OK : D3DERR_NOTAVAILABLE;
+        case 10: *out_pop = 28u; if (a5 == 4u || a5 == 5u) return D3DERR_NOTAVAILABLE; return d3d8_fmt_supported(a6) ? D3D_OK : D3DERR_NOTAVAILABLE;
         case 11: *out_pop = 24u; return (a4 <= 1u) ? D3D_OK : D3DERR_NOTAVAILABLE;
         case 12: *out_pop = 24u; return D3D_OK;
         case 13: *out_pop = 16u; d3d8_fill_caps(a3); return D3D_OK;
@@ -1053,8 +1053,26 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             if (a7) WR32(a7, t->guest_obj);
             return D3D_OK;
         }
-        case 21: *out_pop = 36u; return D3DERR_NOTAVAILABLE;
-        case 22: *out_pop = 28u; return D3DERR_NOTAVAILABLE;
+        case 21: {
+            static int s_vol_logged = 0;
+            *out_pop = 36u;
+            if (!s_vol_logged) {
+                s_vol_logged = 1;
+                igi2_logf("D3D8", "CreateVolumeTexture(%ux%ux%u fmt=0x%X) -> NOTAVAILABLE",
+                          (unsigned)a1, (unsigned)a2, (unsigned)a3, (unsigned)a5);
+            }
+            return D3DERR_NOTAVAILABLE;
+        }
+        case 22: {
+            static int s_cube_logged = 0;
+            *out_pop = 28u;
+            if (!s_cube_logged) {
+                s_cube_logged = 1;
+                igi2_logf("D3D8", "CreateCubeTexture(edge=%u lv=%u fmt=0x%X) -> NOTAVAILABLE",
+                          (unsigned)a1, (unsigned)a2, (unsigned)a4);
+            }
+            return D3DERR_NOTAVAILABLE;
+        }
         case 23: { /* CreateVertexBuffer(len, usage, fvf, pool, ppVB) */
             *out_pop = 24u;
             int32_t id = -1;
