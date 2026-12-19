@@ -294,24 +294,18 @@ static int ci_wildmatch(const char *pat, const char *str) {
 
 static uint32_t g_fs_log_count = 0;
 
+extern void igi2_logf(const char *tag, const char *fmt, ...);
+
 static void boot_log(const char *msg, const char *arg) {
-    FILE *f = fopen(BOOT_LOG, "a");
-    if (f) {
-        fprintf(f, "[IGI2] %s %s\n", msg, arg ? arg : "");
-        fclose(f);
-    }
+    igi2_logf("IGI2", "%s %s", msg, arg ? arg : "");
 }
 
 static void fs_log(const char *op, const char *wname, const char *resolved, int ok) {
     g_fs_log_count++;
     if (g_fs_log_count <= 15u || (g_fs_log_count >= 245u && g_fs_log_count <= 450u) || (g_fs_log_count % 100u) == 0u) {
-        FILE *f = fopen(BOOT_LOG, "a");
-        if (f) {
-            fprintf(f, "[FS] #%u %s \"%s\" -> %s (%s)\n",
-                    g_fs_log_count, op, wname ? wname : "",
-                    resolved ? resolved : "-", ok ? "OK" : "MISS");
-            fclose(f);
-        }
+        igi2_logf("FS", "#%u %s \"%s\" -> %s (%s)",
+                  (unsigned)g_fs_log_count, op, wname ? wname : "",
+                  resolved ? resolved : "-", ok ? "OK" : "MISS");
     }
 }
 
@@ -461,13 +455,44 @@ static uint32_t win32_create_file(uint32_t lpFileName, uint32_t dwAccess, uint32
     char wname[512], ps3_path[512];
     rd_cstr(lpFileName, wname, sizeof(wname));
     int want_write = (dwAccess & 0x40000000u) != 0u || dwCreate == 2u || dwCreate == 4u;
-    int exists = resolve_ps3_path(wname, ps3_path, sizeof(ps3_path), want_write);
+    typedef struct { uint32_t hash; char win[160]; char ps3[224]; } PathCacheEntry;
+    static PathCacheEntry s_pcache[256];
+    int exists = 0;
+    int cached_hit = 0;
+    uint32_t h = 2166136261u;
+    size_t wlen = strlen(wname);
+    if (!want_write && wlen > 0u && wlen < sizeof(s_pcache[0].win)) {
+        for (size_t k = 0; k < wlen; k++) {
+            uint8_t ch = (uint8_t)wname[k];
+            if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch + 32u);
+            h = (h ^ ch) * 16777619u;
+        }
+        PathCacheEntry *ce = &s_pcache[h & 255u];
+        if (ce->hash == h && ce->win[0] && ci_cmp(ce->win, wname) == 0) {
+            snprintf(ps3_path, sizeof(ps3_path), "%s", ce->ps3);
+            exists = 1;
+            cached_hit = 1;
+        }
+    }
+    if (!cached_hit) {
+        exists = resolve_ps3_path(wname, ps3_path, sizeof(ps3_path), want_write);
+        if (exists && !want_write && wlen > 0u && wlen < sizeof(s_pcache[0].win) &&
+            strlen(ps3_path) < sizeof(s_pcache[0].ps3)) {
+            PathCacheEntry *ce = &s_pcache[h & 255u];
+            ce->hash = h;
+            snprintf(ce->win, sizeof(ce->win), "%s", wname);
+            snprintf(ce->ps3, sizeof(ce->ps3), "%s", ps3_path);
+        }
+    }
 
     const char *mode = "rb";
     if (want_write) {
         mode = (dwCreate == 2u || !exists) ? "wb+" : "rb+";
     }
     FILE *fp = fopen(ps3_path, mode);
+    if (fp && !want_write) {
+        setvbuf(fp, NULL, _IOFBF, 65536u);
+    }
     fs_log("CreateFileA", wname, ps3_path, fp != NULL);
     if (!fp) {
         g_last_err = 2u; /* ERROR_FILE_NOT_FOUND */
@@ -479,7 +504,7 @@ static uint32_t win32_create_file(uint32_t lpFileName, uint32_t dwAccess, uint32
             struct stat st;
             uint64_t ft = 126890000000000000ULL; /* ~2003-01-01 fallback */
             if (stat(ps3_path, &st) == 0) {
-                ft = ((uint64_t)st.st_mtim.tv_sec * 10000000ULL) + 116444736000000000ULL;
+                ft = ((uint64_t)st.st_mtime * 10000000ULL) + 116444736000000000ULL;
             }
             g_files[i] = fp;
             g_file_ft[i] = ft;
