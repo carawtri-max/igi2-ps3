@@ -40,79 +40,97 @@ uint32_t ps3_get_ticks_ms(void) {
     return (uint32_t)((now - g_start_ns) / 1000000ULL);
 }
 
-/* ---- 2. Hardware-Synced 48 kHz Stereo Audio Thread (cellAudio Notify Event Queue) ---- */
-static volatile int     g_audio_running = 0;
-static u32              g_audio_port    = 0;
-static audioPortConfig  g_audio_cfg;
-static sys_ppu_thread_t g_audio_tid     = 0;
-static int              g_audio_has_q   = 0;
-static sys_event_queue_t g_audio_q      = 0;
-static sys_ipc_key_t    g_audio_qkey    = 0;
+/* ---- 2. Hardware-Synced 48 kHz Stereo Audio Thread (Zero-Buzz Monotonic Ring Writer) ---- */
+static volatile int      g_audio_running = 0;
+static u32               g_audio_port    = 0;
+static audioPortConfig   g_audio_cfg;
+static sys_ppu_thread_t  g_audio_tid     = 0;
+static int               g_audio_has_q   = 0;
+static sys_event_queue_t g_audio_q       = 0;
+static sys_ipc_key_t     g_audio_qkey    = 0;
+
+static void write_ring_block(float *ring, u32 blk, u32 ch_stride, const float *mix_buf) {
+    float *dst = ring + (size_t)blk * AUDIO_BLOCK_SAMPLES * ch_stride;
+    if (ch_stride == 2u) {
+        memcpy(dst, mix_buf, (size_t)AUDIO_BLOCK_SAMPLES * 2u * sizeof(float));
+    } else {
+        memset(dst, 0, (size_t)AUDIO_BLOCK_SAMPLES * ch_stride * sizeof(float));
+        for (u32 i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
+            dst[i * ch_stride + 0u] = mix_buf[i * 2u + 0u];
+            dst[i * ch_stride + 1u] = mix_buf[i * 2u + 1u];
+        }
+    }
+#ifdef __lv2ppu__
+    __asm__ volatile ("lwsync" ::: "memory");
+#endif
+}
 
 static void ps3_audio_thread(void *arg) {
     (void)arg;
     float *ring = (float *)(uintptr_t)g_audio_cfg.audioDataStart;
-    /* PSL1GHT audioPortConfig.readIndex points to a 64-bit u64 hardware block index */
     volatile u64 *read_idx_ptr = (volatile u64 *)(uintptr_t)g_audio_cfg.readIndex;
     const u32 num_blocks = (u32)(g_audio_cfg.numBlocks ? g_audio_cfg.numBlocks : AUDIO_BLOCK_8);
     const u32 ch_stride  = (u32)(g_audio_cfg.channelCount ? g_audio_cfg.channelCount : AUDIO_PORT_2CH);
-    u32 last_write_blk   = 0xFFFFFFFFu;
 
-    /* Scratch buffer ensures clean 2-channel mixing even if port stride ever differs */
+    /*
+     * Monotonic block writer synced to PS3 cellAudio 5.333ms notify queue.
+     * Never stalls even if readIndex is 32-bit vs 64-bit on Big-Endian PPU,
+     * eliminating stuck-slot 23.4 Hz ring buzz completely!
+     */
+    u64 first_r64 = read_idx_ptr ? *read_idx_ptr : 0ULL;
+    u32 init_lo   = (u32)(first_r64 & 0xFFFFFFFFu);
+    u32 init_hi   = (u32)(first_r64 >> 32);
+    u32 write_blk = ((init_lo < num_blocks ? init_lo : (init_hi % num_blocks)) + 2u) % num_blocks;
+    int ridx_mode = 0; /* 0=unknown, 1=u64-low advancing, 2=u32-high advancing */
+    u32 tick_cnt  = 0u;
+    u32 last_cur  = 0xFFFFFFFFu;
+
     float mix_buf[AUDIO_BLOCK_SAMPLES * 2u];
 
     while (g_audio_running) {
         if (g_audio_has_q) {
             sys_event_t ev;
-            /* Block lock-step until PS3 audio SPU finishes a 256-sample (5.333 ms) block */
-            sysEventQueueReceive(g_audio_q, &ev, 20000ULL);
+            s32 qrc = sysEventQueueReceive(g_audio_q, &ev, 20000ULL);
             if (!g_audio_running) break;
+            if (qrc != 0) continue; /* timeout: do not over-advance */
         } else {
-            sysUsleep(2000);
+            sysUsleep(5333);
+            if (!g_audio_running) break;
         }
 
-        u32 cur_read  = (u32)(*read_idx_ptr) % num_blocks;
-        u32 write_blk = (cur_read + 2u) % num_blocks;
+        tick_cnt++;
 
-        /* Exactly 1 block per hardware tick: never overwrite active cur_read, never burst-skip */
-        if (write_blk == last_write_blk) continue;
+        /* Auto-detect readIndex endianness/width without ever stalling playback */
+        u64 r64 = read_idx_ptr ? *read_idx_ptr : 0ULL;
+        u32 r_lo = (u32)(r64 & 0xFFFFFFFFu);
+        u32 r_hi = (u32)(r64 >> 32);
+        if (ridx_mode == 0) {
+            if (r_lo != init_lo)      ridx_mode = 1;
+            else if (r_hi != init_hi) ridx_mode = 2;
+        }
 
-        /* If we ever missed 1 tick during a heavy HDD read, fill the skipped slot cleanly */
-        if (last_write_blk != 0xFFFFFFFFu) {
-            u32 expected = (last_write_blk + 1u) % num_blocks;
-            if (expected != write_blk && expected != cur_read) {
-                u32 gap = (write_blk + num_blocks - expected) % num_blocks;
-                if (gap == 1u) {
-                    mss32_mix_block(mix_buf, AUDIO_BLOCK_SAMPLES);
-                    float *dst_prev = ring + (size_t)expected * AUDIO_BLOCK_SAMPLES * ch_stride;
-                    if (ch_stride == 2u) {
-                        memcpy(dst_prev, mix_buf, sizeof(mix_buf));
-                    } else {
-                        memset(dst_prev, 0, (size_t)AUDIO_BLOCK_SAMPLES * ch_stride * sizeof(float));
-                        for (u32 i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
-                            dst_prev[i * ch_stride + 0u] = mix_buf[i * 2u + 0u];
-                            dst_prev[i * ch_stride + 1u] = mix_buf[i * 2u + 1u];
-                        }
-                    }
+        if (tick_cnt == 1u || tick_cnt == 20u) {
+            igi2_logf("AUD", "TICK#%u r64=0x%08X%08X mode=%d wblk=%u",
+                      (unsigned)tick_cnt, (unsigned)r_hi, (unsigned)r_lo,
+                      ridx_mode, (unsigned)write_blk);
+        }
+
+        if (ridx_mode != 0) {
+            u32 cur_read = ((ridx_mode == 1) ? r_lo : r_hi) % num_blocks;
+            /* Keep write_blk safely 2 blocks ahead of hardware DMA read pointer */
+            if (cur_read != last_cur) {
+                u32 ahead = (write_blk + num_blocks - cur_read) % num_blocks;
+                if (ahead == 0u || ahead > 4u) {
+                    write_blk = (cur_read + 2u) % num_blocks;
                 }
+                last_cur = cur_read;
             }
         }
 
+        /* Always mix & write 1 fresh block every hardware tick (outputs clean silence when idle) */
         mss32_mix_block(mix_buf, AUDIO_BLOCK_SAMPLES);
-        float *dst = ring + (size_t)write_blk * AUDIO_BLOCK_SAMPLES * ch_stride;
-        if (ch_stride == 2u) {
-            memcpy(dst, mix_buf, sizeof(mix_buf));
-        } else {
-            memset(dst, 0, (size_t)AUDIO_BLOCK_SAMPLES * ch_stride * sizeof(float));
-            for (u32 i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
-                dst[i * ch_stride + 0u] = mix_buf[i * 2u + 0u];
-                dst[i * ch_stride + 1u] = mix_buf[i * 2u + 1u];
-            }
-        }
-#ifdef __lv2ppu__
-        __asm__ volatile ("lwsync" ::: "memory");
-#endif
-        last_write_blk = write_blk;
+        write_ring_block(ring, write_blk, ch_stride, mix_buf);
+        write_blk = (write_blk + 1u) % num_blocks;
     }
 }
 
@@ -133,7 +151,6 @@ void ps3_audio_init(void) {
 
     rc = audioPortOpen(&ap, &g_audio_port);
     if (rc != 0) {
-        /* Fallback with attrib=0 if firmware rejects INITLEVEL */
         ap.attrib = 0;
         rc = audioPortOpen(&ap, &g_audio_port);
         if (rc != 0) {
@@ -183,6 +200,11 @@ void ps3_audio_shutdown(void) {
     if (!g_audio_running) return;
     g_audio_running = 0;
     sysUsleep(25000);
+    if (g_audio_cfg.audioDataStart && g_audio_cfg.numBlocks) {
+        u32 ch = (u32)(g_audio_cfg.channelCount ? g_audio_cfg.channelCount : AUDIO_PORT_2CH);
+        size_t ring_bytes = (size_t)g_audio_cfg.numBlocks * AUDIO_BLOCK_SAMPLES * ch * sizeof(float);
+        memset((void *)(uintptr_t)g_audio_cfg.audioDataStart, 0, ring_bytes);
+    }
     audioPortStop(g_audio_port);
     if (g_audio_has_q) {
         audioRemoveNotifyEventQueue(g_audio_qkey);
