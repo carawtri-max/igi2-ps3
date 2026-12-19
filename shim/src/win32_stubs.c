@@ -26,6 +26,8 @@ extern void     igi2_wr8(uint32_t addr, uint8_t val);
 extern void     igi2_wr16(uint32_t addr, uint16_t val);
 extern void     igi2_wr32(uint32_t addr, uint32_t val);
 extern uint32_t guest_virt_alloc(uint32_t size);
+extern void guest_mem_release_range(uint32_t start_va, uint32_t end_va);
+
 extern void     guest_virt_free(uint32_t addr);
 
 extern uint32_t d3d8_Direct3DCreate8(uint32_t sdk_ver);
@@ -169,6 +171,9 @@ void igi2_heap_free(uint32_t va) {
                 break;
             }
         }
+    }
+    if (g_heap_recs[idx].cap >= 0x100000u) {
+        guest_mem_release_range(g_heap_recs[idx].va, g_heap_recs[idx].va + g_heap_recs[idx].cap);
     }
 }
 
