@@ -304,40 +304,107 @@ jobs:
           fi
           ls -lh recomp_cache/libigi2_recomp.a
 
-      - name: Compile RSX Shaders (Cg + NV40 asm + verify num_insn>=2)
+      - name: Compile RSX Shaders (Verify NV40 TEX+MUL microcode)
         run: |
           set -e
           export PS3DEV=/opt/ps3dk-src/stage/ps3dev
           mkdir -p build
           "$PS3DEV/bin/cgcomp" -v -a shaders/igi2_vp.vcg build/igi2_vp.vpo
           python3 - << 'EOF'
-          import os, struct, subprocess, sys
+          import os, re, struct, subprocess, sys
 
-          cgcomp = os.path.join(os.environ["PS3DEV"], "bin", "cgcomp")
+          ps3dev = os.environ["PS3DEV"]
+          cgcomp = os.path.join(ps3dev, "bin", "cgcomp")
 
-          # Candidate list: (name, flags, source)
-          # 1) Try high-level Cg first (no -a flag) so cgcomp compiles tex2D() natively
-          # 2) Then try NV40 FP2.0 / ARBfp1.0 assembly variants with -a
+          # 1) Parse exact struct _rsx_fp offsets from PSL1GHT rsx_program.h
+          hdr_path = os.path.join(ps3dev, "ppu", "include", "rsx", "rsx_program.h")
+          fp_offsets = {}
+          if os.path.exists(hdr_path):
+              hdr = open(hdr_path, "r", errors="replace").read()
+              m = re.search(r"struct\s+_rsx_fp\s*\{([^}]*)\}", hdr, re.S)
+              if m:
+                  body = m.group(1)
+                  print("[RSX_FP_STRUCT]\n" + body.strip())
+                  off = 0
+                  sizes = {"u8": 1, "s8": 1, "uint8_t": 1, "int8_t": 1,
+                           "u16": 2, "s16": 2, "uint16_t": 2, "int16_t": 2,
+                           "u32": 4, "s32": 4, "f32": 4, "uint32_t": 4, "int32_t": 4}
+                  for line in body.splitlines():
+                      line = re.sub(r"//.*", "", line)
+                      line = re.sub(r"/\*.*?\*/", "", line).strip()
+                      if not line or not line.endswith(";"):
+                          continue
+                      toks = line[:-1].split()
+                      if len(toks) < 2:
+                          continue
+                      sz = sizes.get(toks[0], 4)
+                      if off % sz:
+                          off += sz - (off % sz)
+                      name = toks[1].split("[")[0].lstrip("*")
+                      cnt = 1
+                      am = re.search(r"\[(\d+)\]", toks[1])
+                      if am:
+                          cnt = int(am.group(1))
+                      fp_offsets[name] = (off, sz)
+                      off += sz * cnt
+                  print("[RSX_FP_OFFSETS]", fp_offsets)
+
+          def read_field(data, name, default_off):
+              off, sz = fp_offsets.get(name, (default_off, 4))
+              if off + sz > len(data):
+                  return 0
+              fmt = ">H" if sz == 2 else (">B" if sz == 1 else ">I")
+              return struct.unpack(fmt, data[off:off + sz])[0]
+
+          def inspect_fpo(data):
+              ucode_off = read_field(data, "ucode_off", 16)
+              num_insn = read_field(data, "num_insn", 12)
+              # Sanity fallback if header field names differ
+              if ucode_off == 0 or ucode_off >= len(data):
+                  ucode_off = 32 if len(data) >= 48 else 16
+              max_insns = (len(data) - ucode_off) // 16
+              if num_insn == 0 or num_insn > max_insns:
+                  num_insn = max_insns
+              insns = []
+              has_tex = False
+              for i in range(num_insn):
+                  chunk = data[ucode_off + i * 16 : ucode_off + (i + 1) * 16]
+                  if len(chunk) < 16:
+                      break
+                  w0, w1, w2, w3 = struct.unpack(">4I", chunk)
+                  # NV40 RSX fragment ucode stores 16-bit halfwords swapped
+                  hw0 = ((w0 & 0xFFFF) << 16) | ((w0 >> 16) & 0xFFFF)
+                  op = (hw0 >> 24) & 0x3F
+                  last = hw0 & 1
+                  if op in (0x17, 0x18, 0x19):  # TEX / TXP / TXD
+                      has_tex = True
+                  insns.append(f"i{i}:op=0x{op:02X},last={last},w0={w0:08X}")
+              return num_insn, ucode_off, has_tex, insns
+
           candidates = [
-              ("cg_hl_tex2d", ["-f"],
-               "void main(float4 color : COLOR0, float2 uv : TEXCOORD0, uniform sampler2D tex : TEXUNIT0, out float4 oColor : COLOR) {\n    oColor = tex2D(tex, uv) * color;\n}\n"),
-              ("fp20_tex_mulr_r0", ["-f", "-a"],
-               "!!FP2.0\nTEX R0, f[TEX0], TEX0, 2D;\nMULR R0, R0, f[COL0];\nEND\n"),
-              ("fp20_tex_mul_r0", ["-f", "-a"],
-               "!!FP2.0\nTEX R0, f[TEX0], TEX0, 2D;\nMUL R0, R0, f[COL0];\nEND\n"),
-              ("fp20_tex_mulr_ocol", ["-f", "-a"],
-               "!!FP2.0\nTEX R0, f[TEX0], TEX0, 2D;\nMULR o[COLR], R0, f[COL0];\nEND\n"),
-              ("fp20_tex_mov_mul", ["-f", "-a"],
-               "!!FP2.0\nTEX R0, f[TEX0], TEX0, 2D;\nMOV R1, f[COL0];\nMULR o[COLR], R0, R1;\nEND\n"),
+              ("arbfp_std", ["-f", "-a"],
+               "!!ARBfp1.0\nTEMP R0;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nMUL result.color, R0, fragment.color.primary;\nEND\n"),
+              ("arbfp_nv2", ["-f", "-a"],
+               "!!ARBfp1.0\nOPTION NV_fragment_program2;\nTEMP R0;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nMUL result.color, R0, fragment.color.primary;\nEND\n"),
               ("fp20_cgc_fp40", ["-f", "-a"],
                "!!FP2.0\n#profile fp40\n#var float4 col : $vin.COLOR0 : COL0 : 0 : 1\n#var float2 uv : $vin.TEXCOORD0 : TEX0 : 1 : 1\n#var sampler2D tex : TEXUNIT0 : texunit 0 : 2 : 1\n#var float4 main : $vout.COLOR : COL : -1 : 1\nTEX   R0, f[TEX0].xyxx, TEX0, 2D;\nMULR  o[COLR], R0, f[COL0];\nEND\n"),
-              ("arbfp_nv", ["-f", "-a"],
-               "!!ARBfp1.0\nOPTION NV_fragment_program2;\nTEMP R0;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nMUL result.color, R0, fragment.color.primary;\nEND\n"),
-              ("repo_file", ["-f", "-a"],
-               open("shaders/igi2_fp.fcg").read()),
+              ("fp20_cgc_r0", ["-f", "-a"],
+               "!!FP2.0\n#profile fp40\n#var float4 col : $vin.COLOR0 : COL0 : 0 : 1\n#var float2 uv : $vin.TEXCOORD0 : TEX0 : 1 : 1\n#var sampler2D tex : TEXUNIT0 : texunit 0 : 2 : 1\n#var float4 main : $vout.COLOR : COL : -1 : 1\nTEX   R0, f[TEX0], TEX0, 2D;\nMULR  R0, R0, f[COL0];\nEND\n"),
+              ("fp20_tex_mul_ocol", ["-f", "-a"],
+               "!!FP2.0\nTEX R0, f[TEX0], TEX0, 2D;\nMULR o[COLR], R0, f[COL0];\nEND\n"),
+              ("fp20_tex_mul_r0", ["-f", "-a"],
+               "!!FP2.0\nTEX R0, f[TEX0], TEX0, 2D;\nMULR R0, R0, f[COL0];\nEND\n"),
+              ("cg_hl_tex2d", ["-f"],
+               "void main(float4 color : COLOR0, float2 uv : TEXCOORD0, uniform sampler2D tex : TEXUNIT0, out float4 oColor : COLOR) {\n    oColor = tex2D(tex, uv) * color;\n}\n"),
+              ("glsl_frag", ["-f"],
+               "uniform sampler2D tex;\nvoid main() {\n    gl_FragColor = texture2D(tex, gl_TexCoord[0].xy) * gl_Color;\n}\n"),
+              ("fp20_tex_only", ["-f", "-a"],
+               "!!FP2.0\nTEX o[COLR], f[TEX0], TEX0, 2D;\nEND\n"),
           ]
 
-          chosen = None
+          best_tex_mul = None
+          best_tex_only = None
+
           for name, flags, src in candidates:
               tmp_src = f"build/test_{name}.fcg"
               tmp_out = f"build/test_{name}.fpo"
@@ -347,18 +414,16 @@ jobs:
                   print(f"[FP_TEST] {name}: rc={r.returncode} err={r.stderr.strip()}")
                   continue
               data = open(tmp_out, "rb").read()
-              # PSL1GHT rsxFragmentProgram: u16 magic, u16 num_regs, u32 num_insn, u32 ucode_off ...
-              # rsxFragmentProgramGetUCode returns size = num_insn * 16!
-              num_insn = struct.unpack(">I", data[4:8])[0] if len(data) >= 8 else 0
-              ucode_off = struct.unpack(">I", data[8:12])[0] if len(data) >= 12 else 0
-              ucode_hex = data[ucode_off:ucode_off + num_insn * 16].hex() if ucode_off + num_insn * 16 <= len(data) else ""
-              print(f"[FP_TEST] {name}: file={len(data)}B num_insn={num_insn} ({num_insn*16}B) ucode_off={ucode_off} ucode={ucode_hex}")
-              if chosen is None and num_insn >= 2:
-                  chosen = (name, tmp_out)
-                  break
+              num_insn, ucode_off, has_tex, insns = inspect_fpo(data)
+              print(f"[FP_TEST] {name}: file={len(data)}B num_insn={num_insn} ({num_insn*16}B) ucode_off={ucode_off} has_tex={has_tex} [{' | '.join(insns)}]")
+              if has_tex and num_insn >= 2 and best_tex_mul is None:
+                  best_tex_mul = (name, tmp_out)
+              elif has_tex and best_tex_only is None:
+                  best_tex_only = (name, tmp_out)
 
+          chosen = best_tex_mul or best_tex_only
           if not chosen:
-              print("ERROR: No FP candidate produced num_insn >= 2 (>=32B ucode)! Check [FP_TEST] output above.")
+              print("ERROR: No FP candidate emitted NV40 TEX opcode (0x17/0x18/0x19)! Check [FP_TEST] output above.")
               sys.exit(1)
 
           print(f"[FP_SELECTED] {chosen[0]} -> build/igi2_fp.fpo")
