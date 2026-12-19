@@ -4,13 +4,13 @@
  * Direct RSX 720p Triple-Buffered Hardware Renderer for I.G.I.-2: Covert Strike (PS3)
  *
  * Includes:
- *   - Triple-buffered 1280x720 X8R8G8B8 + Z24S8 VRAM surfaces
+ *   - Triple-buffered 1280x720 X8R8G8B8 + Z24S8 VRAM surfaces (NV47 pitch=64 on MRT1..3)
  *   - Real NV40 Cg Vertex + Fragment Shaders (igi2_shaders.h)
- *   - 8 MB Persistent RSX VRAM Vertex Ring Buffer (zero per-draw malloc)
+ *   - 8 MB Persistent RSX VRAM Vertex Ring Buffer (triple-sliced, zero per-draw malloc)
  *   - Unified 2D RHW (HUD/Menus/Cutscenes) + 3D MVP (World/Weapons) pipeline
  *   - 1x1 White VRAM fallback texture for untextured draws
- *   - Exact A,R,G,B GCM_TEXTURE_REMAP (no purple/green menus) + DXT1/3/5 support
- *   - SafeTexFree, DepthAlwaysFix, NegWClip guard
+ *   - Exact A,R,G,B GCM_TEXTURE_REMAP (no purple/green menus) + DXT1/3/5 + NPOT CLAMP
+ *   - Deferred SafeTexFree queue (zero rsxFinish console hangs), DepthAlwaysFix, NegWClip
  *   - Built-in FPS + Dark-Triangle / NaN / Zero-MVP / Bad-Texture Glitch Detector
  */
 
@@ -104,10 +104,11 @@ typedef struct D3D8BackendOps {
 extern void d3d8_register_backend(const D3D8BackendOps *ops);
 
 /* ---- RSX Display, Shaders & 8 MB Vertex Ring Buffer ---- */
-#define RSX_NUM_BUFS     3
-#define RSX_WIDTH        1280u
-#define RSX_HEIGHT       720u
-#define RSX_VRING_BYTES  (8u * 1024u * 1024u)
+#define RSX_NUM_BUFS       3
+#define RSX_WIDTH          1280u
+#define RSX_HEIGHT         720u
+#define RSX_VRING_BYTES    (8u * 1024u * 1024u)
+#define RSX_DEFER_FREE_MAX 128u
 
 typedef struct {
     float x, y, z, w;
@@ -124,6 +125,11 @@ typedef struct {
     gcmTexture gcm_tex;
 } RsxTex;
 
+typedef struct {
+    void *ptr;
+    u32   retire_frame;
+} RsxDeferFree;
+
 static gcmContextData *g_ctx = NULL;
 static void           *g_host_mem = NULL;
 static void           *g_color_buf[RSX_NUM_BUFS];
@@ -137,6 +143,7 @@ static int             g_rsx_ready = 0;
 static u32             g_frame_count = 0;
 static u32             g_negw_clips = 0;
 static RsxTex          g_rsx_texs[D3D8_MAX_TEXTURES];
+static RsxDeferFree    g_defer_free[RSX_DEFER_FREE_MAX];
 
 /* Shaders, 1x1 White Texture & Dynamic VRAM Vertex Ring */
 static rsxVertexProgram   *g_vp = NULL;
@@ -150,13 +157,39 @@ static void               *g_vring_ptr = NULL;
 static u32                 g_vring_off = 0;
 static u32                 g_vring_cursor = 0;
 static int                 g_first_flip = 1;
-static u32                 g_finish_ref = 1u;
 #define RSX_VRING_SLICE    ((RSX_VRING_BYTES / RSX_NUM_BUFS) & ~127u)
 
 static inline void rsx_mem_barrier(void) {
 #if defined(__PPU__) || defined(__powerpc__) || defined(__powerpc64__)
     __asm__ volatile("eieio" ::: "memory");
 #endif
+}
+
+static void rsx_defer_vram_free(void *ptr) {
+    if (!ptr) return;
+    for (u32 i = 0; i < RSX_DEFER_FREE_MAX; i++) {
+        if (!g_defer_free[i].ptr) {
+            g_defer_free[i].ptr = ptr;
+            g_defer_free[i].retire_frame = g_frame_count + 4u;
+            return;
+        }
+    }
+    /* Queue full: retire oldest entry immediately */
+    if (g_defer_free[0].ptr) {
+        rsxFree(g_defer_free[0].ptr);
+    }
+    g_defer_free[0].ptr = ptr;
+    g_defer_free[0].retire_frame = g_frame_count + 4u;
+}
+
+static void rsx_pump_deferred_frees(void) {
+    for (u32 i = 0; i < RSX_DEFER_FREE_MAX; i++) {
+        if (g_defer_free[i].ptr && g_frame_count >= g_defer_free[i].retire_frame) {
+            rsxFree(g_defer_free[i].ptr);
+            g_defer_free[i].ptr = NULL;
+            g_defer_free[i].retire_frame = 0;
+        }
+    }
 }
 
 static RsxTex              g_white_tex;
@@ -306,6 +339,13 @@ static void rsx_bind_render_target(u8 idx) {
     sf.colorLocation[0] = GCM_LOCATION_RSX;
     sf.colorOffset[0]   = g_color_off[idx];
     sf.colorPitch[0]    = g_color_pitch;
+    /* NV47 RSX hardware requires non-zero (>=64) pitch on unused MRT slots 1..3 */
+    sf.colorLocation[1] = GCM_LOCATION_RSX;
+    sf.colorLocation[2] = GCM_LOCATION_RSX;
+    sf.colorLocation[3] = GCM_LOCATION_RSX;
+    sf.colorPitch[1]    = 64u;
+    sf.colorPitch[2]    = 64u;
+    sf.colorPitch[3]    = 64u;
     sf.depthFormat      = GCM_SURFACE_ZETA_Z24S8;
     sf.depthLocation    = GCM_LOCATION_RSX;
     sf.depthOffset      = g_depth_off;
@@ -345,6 +385,7 @@ static void rsx_init_shaders_and_ring(void) {
     if (g_white_tex.vram_ptr) {
         uint32_t *px = (uint32_t *)g_white_tex.vram_ptr;
         px[0] = 0xFFFFFFFFu;
+        rsx_mem_barrier();
         rsxAddressToOffset(g_white_tex.vram_ptr, &g_white_tex.vram_offset);
         g_white_tex.gcm_tex.format    = (u8)(0x85u | 0x20u);
         g_white_tex.gcm_tex.mipmap    = 1u;
@@ -374,17 +415,20 @@ static void rsx_init_shaders_and_ring(void) {
             memcpy(g_fp_vram, fp_ucode, fp_size);
             rsx_mem_barrier();
             rsxAddressToOffset(g_fp_vram, &g_fp_offset);
-            rsxLoadVertexProgram(g_ctx, g_vp, g_vp_ucode);
-            rsxLoadFragmentProgramLocation(g_ctx, g_fp, g_fp_offset, GCM_LOCATION_RSX);
             g_shaders_ready = 1;
             const u32 *fw = (const u32 *)fp_ucode;
             u32 w0 = (fp_size >= 4u)  ? fw[0] : 0u;
             u32 w1 = (fp_size >= 8u)  ? fw[1] : 0u;
             u32 w2 = (fp_size >= 12u) ? fw[2] : 0u;
             u32 w3 = (fp_size >= 16u) ? fw[3] : 0u;
-            igi2_logf("RSX", "Shaders loaded OK (vp=%uB fp=%uB vring=8MB fp0=%08X %08X %08X %08X)",
+            u32 w4 = (fp_size >= 20u) ? fw[4] : 0u;
+            u32 w5 = (fp_size >= 24u) ? fw[5] : 0u;
+            u32 w6 = (fp_size >= 28u) ? fw[6] : 0u;
+            u32 w7 = (fp_size >= 32u) ? fw[7] : 0u;
+            igi2_logf("RSX", "Shaders loaded OK (vp=%uB fp=%uB vring=8MB fp0=%08X %08X %08X %08X fp1=%08X %08X %08X %08X)",
                       (unsigned)vp_size, (unsigned)fp_size,
-                      (unsigned)w0, (unsigned)w1, (unsigned)w2, (unsigned)w3);
+                      (unsigned)w0, (unsigned)w1, (unsigned)w2, (unsigned)w3,
+                      (unsigned)w4, (unsigned)w5, (unsigned)w6, (unsigned)w7);
         }
     }
 }
@@ -429,15 +473,9 @@ static void rsx_on_init(uint32_t width, uint32_t height) {
     (void)width; (void)height;
     if (g_rsx_ready) return;
     memset(g_rsx_texs, 0, sizeof(g_rsx_texs));
+    memset(g_defer_free, 0, sizeof(g_defer_free));
 
-    videoConfiguration vcfg;
-    memset(&vcfg, 0, sizeof(vcfg));
-    vcfg.resolution = VIDEO_RESOLUTION_720;
-    vcfg.format     = VIDEO_BUFFER_FORMAT_XRGB;
-    vcfg.aspect     = VIDEO_ASPECT_16_9;
-    vcfg.pitch      = g_color_pitch;
-    videoConfigure(0, &vcfg, NULL, 0);
-
+    /* Step 1: Initialize RSX context FIRST (PSL1GHT rsx.h init sequence) */
     g_host_mem = malloc(0x100000u + 0x100000u);
     if (!g_host_mem) {
         igi2_logf("RSX", "ERROR: malloc(2MB) for RSX host mem failed!");
@@ -449,20 +487,39 @@ static void rsx_on_init(uint32_t width, uint32_t height) {
         return;
     }
 
+    /* Step 2: Configure 720p XRGB video output */
+    videoConfiguration vcfg;
+    memset(&vcfg, 0, sizeof(vcfg));
+    vcfg.resolution = VIDEO_RESOLUTION_720;
+    vcfg.format     = VIDEO_BUFFER_FORMAT_XRGB;
+    vcfg.aspect     = VIDEO_ASPECT_16_9;
+    vcfg.pitch      = g_color_pitch;
+    videoConfigure(0, &vcfg, NULL, 0);
+
     gcmSetFlipMode(GCM_FLIP_VSYNC);
 
+    /* Step 3: Allocate triple-buffered color + depth buffers in VRAM */
     u32 color_sz = g_color_pitch * RSX_HEIGHT;
     for (u8 i = 0; i < RSX_NUM_BUFS; i++) {
         g_color_buf[i] = rsxMemalign(64u, color_sz);
-        rsxAddressToOffset(g_color_buf[i], &g_color_off[i]);
-        gcmSetDisplayBuffer(i, g_color_off[i], g_color_pitch, RSX_WIDTH, RSX_HEIGHT);
+        if (g_color_buf[i]) {
+            memset(g_color_buf[i], 0, color_sz);
+            rsx_mem_barrier();
+            rsxAddressToOffset(g_color_buf[i], &g_color_off[i]);
+            s32 drc = gcmSetDisplayBuffer(i, g_color_off[i], g_color_pitch, RSX_WIDTH, RSX_HEIGHT);
+            if (drc != 0) {
+                igi2_logf("RSX", "WARN: gcmSetDisplayBuffer(%u) rc=%d", (unsigned)i, (int)drc);
+            }
+        }
     }
     g_depth_buf = rsxMemalign(64u, g_depth_pitch * RSX_HEIGHT);
     rsxAddressToOffset(g_depth_buf, &g_depth_off);
 
+    /* Step 4: Load shaders & ring, bind initial surface, reset flip status */
+    rsx_init_shaders_and_ring();
     g_cur_buf = 0;
     rsx_bind_render_target(g_cur_buf);
-    rsx_init_shaders_and_ring();
+    gcmResetFlipStatus();
     g_rsx_ready = 1;
     igi2_logf("RSX", "Initialized 1280x720 TripleBuf RSX backend");
 }
@@ -492,8 +549,7 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
 
     RsxTex *rt = &g_rsx_texs[tex_id];
     if (rt->used && rt->vram_ptr) {
-        rsxFinish(g_ctx, ++g_finish_ref); /* SafeTexFree */
-        rsxFree(rt->vram_ptr);
+        rsx_defer_vram_free(rt->vram_ptr);
         rt->vram_ptr = NULL;
     }
 
@@ -547,8 +603,7 @@ static void rsx_on_tex_destroy(int32_t tex_id) {
     if (!g_rsx_ready || tex_id < 0 || tex_id >= D3D8_MAX_TEXTURES) return;
     RsxTex *rt = &g_rsx_texs[tex_id];
     if (rt->used && rt->vram_ptr) {
-        rsxFinish(g_ctx, ++g_finish_ref);
-        rsxFree(rt->vram_ptr);
+        rsx_defer_vram_free(rt->vram_ptr);
         rt->vram_ptr = NULL;
     }
     rt->used = 0;
@@ -676,18 +731,24 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
 
 static void rsx_on_present(void) {
     if (!g_rsx_ready) return;
+    u32 wait_loops = 0;
     if (!g_first_flip) {
-        u32 wait_loops = 0;
-        while (gcmGetFlipStatus() != 0 && wait_loops < 2500u) {
+        while (gcmGetFlipStatus() != 0 && wait_loops < 500u) {
             usleep(200);
             wait_loops++;
         }
     }
     g_first_flip = 0;
     gcmResetFlipStatus();
-    gcmSetFlip(g_ctx, g_cur_buf);
+    s32 frc = gcmSetFlip(g_ctx, g_cur_buf);
     rsxFlushBuffer(g_ctx);
     gcmSetWaitFlip(g_ctx);
+
+    if (g_frame_count < 3u) {
+        igi2_logf("RSX", "FLIP #%u: buf=%u rc=%d wait=%u",
+                  (unsigned)(g_frame_count + 1u), (unsigned)g_cur_buf,
+                  (int)frc, (unsigned)wait_loops);
+    }
 
     if (g_frame_draws > 0u) {
         if (g_prev_frame_draws >= 4u &&
@@ -715,6 +776,7 @@ static void rsx_on_present(void) {
     rsx_bind_render_target(g_cur_buf);
     g_vring_cursor = 0;
     g_frame_count++;
+    rsx_pump_deferred_frees();
 
     uint32_t now_ms = ps3_get_ticks_ms();
     if (g_diag_win_start_ms == 0u) {
