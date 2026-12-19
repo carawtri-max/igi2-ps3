@@ -58,7 +58,7 @@ extern void igi2_logf(const char *tag, const char *fmt, ...);
 #define IGI2_STACK_PAGE_MAX   0x93u
 #define IGI2_SPARSE_MAX_QW    4096u       /* proactive sparse compression limit (~3.1% full) */
 #define IGI2_SPARSE_EMERG_QW  8192u       /* emergency OOM sparse compression limit (~6.2% full) */
-#define IGI2_LRU_PROTECT      8u          /* protect 8 most recently faulted pages on proact sweep */
+#define IGI2_LRU_PROTECT      32u         /* protect 32 most recently faulted pages against thrashing */
 #define IGI2_MAX_SWAP_SLOTS   384u        /* up to 384 MB compact swap file on PS3 HDD */
 
 #ifdef __lv2ppu__
@@ -569,16 +569,18 @@ uint8_t *guest_page_fault(uint32_t page_idx) {
         }
     }
 
-    /* 2. Pre-swap fast sparse reclaim (compresses ~60 MB sparse .bss before HDD swap) + 162 MB soft ceiling */
-    if (g_committed_pages >= (IGI2_SWAP_SOFT_MB - 6u)) {
-        if (g_last_emerg_tick == 0u || (g_fault_tick - g_last_emerg_tick) >= 16u) {
-            g_last_emerg_tick = g_fault_tick;
-            guest_mem_reclaim_pages(page_idx, 1);
-        }
-    }
+    /* 2. At 162 MB soft ceiling: compress only COLD sparse .bss (32-fault LRU protected, 128-fault cooldown),
+     *    then batch-evict coldest heap pages to HDD swap so hot .bss pages NEVER thrash! */
     if (g_committed_pages >= IGI2_SWAP_SOFT_MB) {
-        while (g_committed_pages >= IGI2_SWAP_SOFT_MB) {
-            if (!swap_out_lru_page(page_idx)) break;
+        if (g_last_emerg_tick == 0u || (g_fault_tick - g_last_emerg_tick) >= 128u) {
+            g_last_emerg_tick = g_fault_tick;
+            guest_mem_reclaim_pages(page_idx, 0);
+        }
+        uint32_t target_mb = (IGI2_SWAP_SOFT_MB > 4u) ? (IGI2_SWAP_SOFT_MB - 4u) : IGI2_SWAP_SOFT_MB;
+        if (g_committed_pages >= IGI2_SWAP_SOFT_MB) {
+            while (g_committed_pages > target_mb) {
+                if (!swap_out_lru_page(page_idx)) break;
+            }
         }
     }
 
