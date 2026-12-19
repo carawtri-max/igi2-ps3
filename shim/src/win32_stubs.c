@@ -504,7 +504,11 @@ static uint32_t win32_create_file(uint32_t lpFileName, uint32_t dwAccess, uint32
             struct stat st;
             uint64_t ft = 126890000000000000ULL; /* ~2003-01-01 fallback */
             if (stat(ps3_path, &st) == 0) {
+#if defined(__PS3__) || defined(__lv2ppu__)
+                ft = ((uint64_t)st.st_mtim.tv_sec * 10000000ULL) + 116444736000000000ULL;
+#else
                 ft = ((uint64_t)st.st_mtime * 10000000ULL) + 116444736000000000ULL;
+#endif
             }
             g_files[i] = fp;
             g_file_ft[i] = ft;
