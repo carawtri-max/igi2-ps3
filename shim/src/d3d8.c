@@ -16,8 +16,10 @@
 #include <string.h>
 #include <stdio.h>
 
-/* ---- External guest allocator (runtime/src/guest_mem.c) ---- */
+/* ---- External guest allocator (runtime/src/guest_mem.c & win32_stubs.c free-list) ---- */
 extern uint32_t guest_virt_alloc(uint32_t size);
+extern uint32_t igi2_heap_alloc(uint32_t size);
+extern void     igi2_heap_free(uint32_t addr);
 extern void     igi2_logf(const char *tag, const char *fmt, ...);
 
 /* ---- Synthetic COM Thunk VA Range (0x7F100000 .. 0x7F1FFFFF) ---- */
@@ -188,10 +190,12 @@ typedef struct {
     uint32_t levels;
     uint32_t usage;
     uint32_t format;
+    uint32_t pool;
     uint32_t guest_mips[12];
     uint32_t mip_pitch[12];
     uint32_t mip_size[12];
     uint32_t surf_guest[12];
+    uint8_t  mip_keep[12];
     int      refcount;
 } D3D8Tex;
 
@@ -653,9 +657,34 @@ static int32_t find_surf(uint32_t obj) {
 }
 
 static uint32_t alloc_com_obj(uint32_t vtbl) {
-    uint32_t obj = guest_virt_alloc(16u);
+    uint32_t obj = igi2_heap_alloc(16u);
     if (obj) WR32(obj, vtbl);
     return obj;
+}
+
+static uint32_t d3d8_tex_ensure_mip(int32_t tid, uint32_t lv) {
+    if (tid < 0 || lv >= g_texs[tid].levels) return 0u;
+    D3D8Tex *t = &g_texs[tid];
+    if (!t->guest_mips[lv] && t->mip_size[lv] > 0u) {
+        t->guest_mips[lv] = igi2_heap_alloc(t->mip_size[lv]);
+    }
+    return t->guest_mips[lv];
+}
+
+static void d3d8_tex_release_mip_staging(int32_t tid, uint32_t lv) {
+    if (tid < 0 || lv >= g_texs[tid].levels) return;
+    D3D8Tex *t = &g_texs[tid];
+    if (t->pool == 2u || t->mip_keep[lv]) return;
+    if (t->guest_mips[lv]) {
+        igi2_heap_free(t->guest_mips[lv]);
+        t->guest_mips[lv] = 0u;
+    }
+    if (t->surf_guest[lv]) {
+        int32_t sid = find_surf(t->surf_guest[lv]);
+        if (sid >= 0 && g_surfs[sid].parent_tex == tid) {
+            g_surfs[sid].guest_data = 0u;
+        }
+    }
 }
 
 static uint32_t build_vtable(uint32_t iface, uint32_t num_slots) {
@@ -896,7 +925,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             t->used = 1; t->refcount = 1;
             t->guest_obj = alloc_com_obj(g_vtbl_tex);
             t->width = a1 ? a1 : 1u; t->height = a2 ? a2 : 1u;
-            t->usage = a4; t->format = a5;
+            t->usage = a4; t->format = a5; t->pool = a6;
             uint32_t lv = a3;
             if (lv == 0u) {
                 uint32_t m = (t->width > t->height) ? t->width : t->height;
@@ -908,7 +937,8 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 uint32_t mw = t->width >> l;  if (mw == 0) mw = 1;
                 uint32_t mh = t->height >> l; if (mh == 0) mh = 1;
                 d3d8_calc_surface_layout(t->format, mw, mh, &t->mip_pitch[l], &t->mip_size[l]);
-                t->guest_mips[l] = guest_virt_alloc(t->mip_size[l]);
+                t->guest_mips[l] = 0u;
+                t->mip_keep[l] = 0u;
             }
             {
                 static int s_ctex_logged = 0;
@@ -933,7 +963,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             vb->used = 1; vb->refcount = 1;
             vb->guest_obj = alloc_com_obj(g_vtbl_vb);
             vb->length = a1 ? a1 : 64u; vb->usage = a2; vb->fvf = a3;
-            vb->guest_data = guest_virt_alloc(vb->length);
+            vb->guest_data = igi2_heap_alloc(vb->length);
             if (a5) WR32(a5, vb->guest_obj);
             return D3D_OK;
         }
@@ -946,7 +976,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             ib->used = 1; ib->refcount = 1;
             ib->guest_obj = alloc_com_obj(g_vtbl_ib);
             ib->length = a1 ? a1 : 64u; ib->usage = a2; ib->format = a3;
-            ib->guest_data = guest_virt_alloc(ib->length);
+            ib->guest_data = igi2_heap_alloc(ib->length);
             if (a5) WR32(a5, ib->guest_obj);
             return D3D_OK;
         }
@@ -966,7 +996,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             sf->format = a3; sf->parent_tex = -1;
             uint32_t sz = 0;
             d3d8_calc_surface_layout(sf->format, sf->width, sf->height, &sf->pitch, &sz);
-            sf->guest_data = guest_virt_alloc(sz);
+            sf->guest_data = igi2_heap_alloc(sz);
             if (pp) WR32(pp, sf->guest_obj);
             return D3D_OK;
         }
@@ -974,6 +1004,12 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             *out_pop = 24u;
             int32_t sid = find_surf(a1);
             int32_t did = find_surf(a4);
+            if (sid >= 0 && g_surfs[sid].parent_tex >= 0 && !g_surfs[sid].guest_data) {
+                g_surfs[sid].guest_data = d3d8_tex_ensure_mip(g_surfs[sid].parent_tex, g_surfs[sid].parent_level);
+            }
+            if (did >= 0 && g_surfs[did].parent_tex >= 0) {
+                g_surfs[did].guest_data = d3d8_tex_ensure_mip(g_surfs[did].parent_tex, g_surfs[did].parent_level);
+            }
             if (sid >= 0 && did >= 0 && g_surfs[sid].guest_data && g_surfs[did].guest_data) {
                 D3D8Surf *ss = &g_surfs[sid];
                 D3D8Surf *ds = &g_surfs[did];
@@ -1035,7 +1071,11 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                                   (int)ds->parent_tex, (unsigned)ds->parent_level,
                                   (unsigned)ds->width, (unsigned)ds->height, (unsigned)ds->format);
                     }
+                    if (!is_dxt && a2 != 0u && a3 != 0u) {
+                        g_texs[ds->parent_tex].mip_keep[ds->parent_level] = 1u;
+                    }
                     d3d8_upload_texture_level(ds->parent_tex, ds->parent_level);
+                    d3d8_tex_release_mip_staging(ds->parent_tex, ds->parent_level);
                 }
             }
             return D3D_OK;
@@ -1049,11 +1089,15 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 D3D8Tex *dt = &g_texs[did];
                 uint32_t lv = (st->levels < dt->levels) ? st->levels : dt->levels;
                 for (uint32_t l = 0; l < lv; l++) {
-                    if (st->guest_mips[l] && dt->guest_mips[l]) {
-                        uint32_t nbytes = (st->mip_size[l] < dt->mip_size[l]) ? st->mip_size[l] : dt->mip_size[l];
-                        for (uint32_t i = 0; i < nbytes; i++)
-                            WR8(dt->guest_mips[l] + i, RD8(st->guest_mips[l] + i));
-                        d3d8_upload_texture_level(did, l);
+                    if (st->guest_mips[l]) {
+                        uint32_t dst_va = d3d8_tex_ensure_mip(did, l);
+                        if (dst_va) {
+                            uint32_t nbytes = (st->mip_size[l] < dt->mip_size[l]) ? st->mip_size[l] : dt->mip_size[l];
+                            for (uint32_t i = 0; i < nbytes; i++)
+                                WR8(dst_va + i, RD8(st->guest_mips[l] + i));
+                            d3d8_upload_texture_level(did, l);
+                            d3d8_tex_release_mip_staging(did, l);
+                        }
                     }
                 }
                 static int s_ut_logged = 0;
@@ -1410,7 +1454,14 @@ static uint32_t dispatch_vb(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
     switch (slot) {
         case 0:  *out_pop = 12u; if (RD32(esp+12u)) WR32(RD32(esp+12u), obj); return D3D_OK;
         case 1:  *out_pop = 4u;  return (id >= 0) ? (uint32_t)(++g_vbs[id].refcount) : 1u;
-        case 2:  *out_pop = 4u;  if (id >= 0 && --g_vbs[id].refcount <= 0) { g_vbs[id].used = 0; return 0u; } return 1u;
+        case 2:  *out_pop = 4u;
+            if (id >= 0 && --g_vbs[id].refcount <= 0) {
+                if (g_vbs[id].guest_data) { igi2_heap_free(g_vbs[id].guest_data); g_vbs[id].guest_data = 0u; }
+                if (g_vbs[id].guest_obj)  { igi2_heap_free(g_vbs[id].guest_obj);  g_vbs[id].guest_obj  = 0u; }
+                g_vbs[id].used = 0;
+                return 0u;
+            }
+            return 1u;
         case 3:  *out_pop = 8u;  if (a1) WR32(a1, g_device_obj); return D3D_OK;
         case 10: *out_pop = 4u;  return 6u;
         case 11: /* Lock(offset, size, ppbData, flags) */
@@ -1443,7 +1494,14 @@ static uint32_t dispatch_ib(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
     switch (slot) {
         case 0:  *out_pop = 12u; if (RD32(esp+12u)) WR32(RD32(esp+12u), obj); return D3D_OK;
         case 1:  *out_pop = 4u;  return (id >= 0) ? (uint32_t)(++g_ibs[id].refcount) : 1u;
-        case 2:  *out_pop = 4u;  if (id >= 0 && --g_ibs[id].refcount <= 0) { g_ibs[id].used = 0; return 0u; } return 1u;
+        case 2:  *out_pop = 4u;
+            if (id >= 0 && --g_ibs[id].refcount <= 0) {
+                if (g_ibs[id].guest_data) { igi2_heap_free(g_ibs[id].guest_data); g_ibs[id].guest_data = 0u; }
+                if (g_ibs[id].guest_obj)  { igi2_heap_free(g_ibs[id].guest_obj);  g_ibs[id].guest_obj  = 0u; }
+                g_ibs[id].used = 0;
+                return 0u;
+            }
+            return 1u;
         case 3:  *out_pop = 8u;  if (a1) WR32(a1, g_device_obj); return D3D_OK;
         case 10: *out_pop = 4u;  return 7u;
         case 11: /* Lock */
@@ -1478,6 +1536,21 @@ static uint32_t dispatch_tex(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
         case 2:  *out_pop = 4u;
             if (id >= 0 && --g_texs[id].refcount <= 0) {
                 if (g_backend.on_tex_destroy) g_backend.on_tex_destroy(id);
+                for (uint32_t l = 0; l < g_texs[id].levels && l < 12u; l++) {
+                    if (g_texs[id].guest_mips[l]) {
+                        igi2_heap_free(g_texs[id].guest_mips[l]);
+                        g_texs[id].guest_mips[l] = 0u;
+                    }
+                    if (g_texs[id].surf_guest[l]) {
+                        int32_t sid = find_surf(g_texs[id].surf_guest[l]);
+                        if (sid >= 2) {
+                            if (g_surfs[sid].guest_obj) igi2_heap_free(g_surfs[sid].guest_obj);
+                            g_surfs[sid].used = 0;
+                        }
+                        g_texs[id].surf_guest[l] = 0u;
+                    }
+                }
+                if (g_texs[id].guest_obj) { igi2_heap_free(g_texs[id].guest_obj); g_texs[id].guest_obj = 0u; }
                 g_texs[id].used = 0;
                 return 0u;
             }
@@ -1524,15 +1597,22 @@ static uint32_t dispatch_tex(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
             }
             WR32(a2, g_texs[id].surf_guest[a1]);
             return D3D_OK;
-        case 16: /* LockRect(level, pLockedRect, pRect, flags) */
+        case 16: { /* LockRect(level, pLockedRect, pRect, flags) */
             *out_pop = 20u;
             if (id < 0 || a1 >= g_texs[id].levels || !a2) return D3DERR_INVALIDCALL;
+            uint32_t pRect = RD32(esp + 16u);
+            if (pRect != 0u) g_texs[id].mip_keep[a1] = 1u;
+            uint32_t va = d3d8_tex_ensure_mip(id, a1);
             WR32(a2 + 0u, g_texs[id].mip_pitch[a1]);
-            WR32(a2 + 4u, g_texs[id].guest_mips[a1]);
+            WR32(a2 + 4u, va);
             return D3D_OK;
+        }
         case 17: /* UnlockRect(level) */
             *out_pop = 8u;
-            if (id >= 0 && a1 < g_texs[id].levels) d3d8_upload_texture_level(id, a1);
+            if (id >= 0 && a1 < g_texs[id].levels) {
+                d3d8_upload_texture_level(id, a1);
+                d3d8_tex_release_mip_staging(id, a1);
+            }
             return D3D_OK;
         case 18: *out_pop = 8u; return D3D_OK;
         default:
@@ -1548,7 +1628,28 @@ static uint32_t dispatch_surf(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
     switch (slot) {
         case 0: *out_pop = 12u; if (RD32(esp+12u)) WR32(RD32(esp+12u), obj); return D3D_OK;
         case 1: *out_pop = 4u;  return (id >= 0) ? (uint32_t)(++g_surfs[id].refcount) : 1u;
-        case 2: *out_pop = 4u;  return 1u;
+        case 2: *out_pop = 4u;
+            if (id >= 2 && --g_surfs[id].refcount <= 0) {
+                if (g_surfs[id].parent_tex < 0) {
+                    if (g_surfs[id].guest_data) {
+                        igi2_heap_free(g_surfs[id].guest_data);
+                        g_surfs[id].guest_data = 0u;
+                    }
+                } else {
+                    int32_t pt = g_surfs[id].parent_tex;
+                    uint32_t pl = g_surfs[id].parent_level;
+                    if (pt >= 0 && pt < D3D8_MAX_TEXTURES && pl < 12u && g_texs[pt].surf_guest[pl] == g_surfs[id].guest_obj) {
+                        g_texs[pt].surf_guest[pl] = 0u;
+                    }
+                }
+                if (g_surfs[id].guest_obj) {
+                    igi2_heap_free(g_surfs[id].guest_obj);
+                    g_surfs[id].guest_obj = 0u;
+                }
+                g_surfs[id].used = 0;
+                return 0u;
+            }
+            return (id >= 0 && g_surfs[id].refcount > 0) ? (uint32_t)g_surfs[id].refcount : 1u;
         case 3: *out_pop = 8u;  if (a1) WR32(a1, g_device_obj); return D3D_OK;
         case 8: /* GetDesc */
             *out_pop = 8u;
@@ -1563,16 +1664,24 @@ static uint32_t dispatch_surf(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
                 WR32(a1 + 28u, g_surfs[id].height);
             }
             return D3D_OK;
-        case 9: /* LockRect(pLockedRect, pRect, flags) */
+        case 9: { /* LockRect(pLockedRect, pRect, flags) */
             *out_pop = 16u;
             if (id < 0 || !a1) return D3DERR_INVALIDCALL;
+            uint32_t pRect = RD32(esp + 12u);
+            if (g_surfs[id].parent_tex >= 0) {
+                if (pRect != 0u) g_texs[g_surfs[id].parent_tex].mip_keep[g_surfs[id].parent_level] = 1u;
+                g_surfs[id].guest_data = d3d8_tex_ensure_mip(g_surfs[id].parent_tex, g_surfs[id].parent_level);
+            }
             WR32(a1 + 0u, g_surfs[id].pitch);
             WR32(a1 + 4u, g_surfs[id].guest_data);
             return D3D_OK;
+        }
         case 10: /* UnlockRect */
             *out_pop = 4u;
-            if (id >= 0 && g_surfs[id].parent_tex >= 0)
+            if (id >= 0 && g_surfs[id].parent_tex >= 0) {
                 d3d8_upload_texture_level(g_surfs[id].parent_tex, g_surfs[id].parent_level);
+                d3d8_tex_release_mip_staging(g_surfs[id].parent_tex, g_surfs[id].parent_level);
+            }
             return D3D_OK;
         default:
             *out_pop = (slot == 4) ? 20u : (slot == 5 ? 16u : (slot == 7 ? 12u : 8u));

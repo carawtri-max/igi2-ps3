@@ -60,30 +60,131 @@ static uint32_t g_main_hwnd = 0x00010001u;
 static uint32_t g_main_hdc  = 0x00020001u;
 static uint32_t g_wndproc_va = 0;
 
-/* Track HeapAlloc sizes for HeapSize / HeapReAlloc */
-#define MAX_HEAP_TRACK 4096
-typedef struct { uint32_t va; uint32_t sz; } HeapRec;
-static HeapRec g_heap_recs[MAX_HEAP_TRACK];
+/* Coalescing best-fit free-list allocator over guest_virt_alloc()
+ * Reuses freed Win32 + D3D8 guest-RAM blocks so PS3 stays well under the 170 MB LV2 ceiling. */
+#define MAX_HEAP_TRACK 8192
+typedef struct {
+    uint32_t va;
+    uint32_t cap;   /* 16-byte aligned capacity */
+    uint32_t sz;    /* requested size (for HeapSize / HeapReAlloc) */
+    uint8_t  used;  /* 1 = live, 0 = free/reusable */
+} HeapRec;
+
+static HeapRec  g_heap_recs[MAX_HEAP_TRACK];
 static uint32_t g_heap_rec_n = 0;
+static uint32_t g_heap_reuse_cnt = 0;
+
+static int32_t heap_find_empty_slot(void) {
+    for (uint32_t i = 0; i < g_heap_rec_n; i++) {
+        if (g_heap_recs[i].cap == 0u) return (int32_t)i;
+    }
+    if (g_heap_rec_n < MAX_HEAP_TRACK) return (int32_t)(g_heap_rec_n++);
+    return -1;
+}
+
+uint32_t igi2_heap_alloc(uint32_t sz) {
+    uint32_t req  = sz ? sz : 16u;
+    uint32_t need = (req + 15u) & ~15u;
+
+    /* 1. Best-fit search in free list */
+    int32_t best = -1;
+    uint32_t best_cap = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < g_heap_rec_n; i++) {
+        if (!g_heap_recs[i].used && g_heap_recs[i].cap >= need) {
+            if (g_heap_recs[i].cap < best_cap) {
+                best = (int32_t)i;
+                best_cap = g_heap_recs[i].cap;
+                if (best_cap == need) break;
+            }
+        }
+    }
+
+    if (best >= 0) {
+        uint32_t va  = g_heap_recs[best].va;
+        uint32_t rem = g_heap_recs[best].cap - need;
+        if (rem >= 64u) {
+            int32_t tail = heap_find_empty_slot();
+            if (tail >= 0) {
+                g_heap_recs[tail].va   = va + need;
+                g_heap_recs[tail].cap  = rem;
+                g_heap_recs[tail].sz   = 0u;
+                g_heap_recs[tail].used = 0u;
+                g_heap_recs[best].cap  = need;
+            }
+        }
+        g_heap_recs[best].used = 1u;
+        g_heap_recs[best].sz   = req;
+        g_heap_reuse_cnt++;
+        return va;
+    }
+
+    /* 2. Bump from LV2 sparse guest RAM */
+    uint32_t va = guest_virt_alloc(need);
+    if (!va) return 0u;
+    int32_t slot = heap_find_empty_slot();
+    if (slot >= 0) {
+        g_heap_recs[slot].va   = va;
+        g_heap_recs[slot].cap  = need;
+        g_heap_recs[slot].sz   = req;
+        g_heap_recs[slot].used = 1u;
+    }
+    return va;
+}
+
+void igi2_heap_free(uint32_t va) {
+    if (!va) return;
+    int32_t idx = -1;
+    for (uint32_t i = 0; i < g_heap_rec_n; i++) {
+        if (g_heap_recs[i].used && g_heap_recs[i].va == va) {
+            idx = (int32_t)i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        guest_virt_free(va);
+        return;
+    }
+    g_heap_recs[idx].used = 0u;
+    g_heap_recs[idx].sz   = 0u;
+
+    /* Coalesce with any immediately adjacent free blocks */
+    int merged = 1;
+    while (merged) {
+        merged = 0;
+        uint32_t cur_va  = g_heap_recs[idx].va;
+        uint32_t cur_end = cur_va + g_heap_recs[idx].cap;
+        for (uint32_t i = 0; i < g_heap_rec_n; i++) {
+            if ((int32_t)i == idx || g_heap_recs[i].used || g_heap_recs[i].cap == 0u) continue;
+            if (g_heap_recs[i].va + g_heap_recs[i].cap == cur_va) {
+                g_heap_recs[idx].va  = g_heap_recs[i].va;
+                g_heap_recs[idx].cap += g_heap_recs[i].cap;
+                g_heap_recs[i].va = 0u; g_heap_recs[i].cap = 0u;
+                merged = 1;
+                break;
+            }
+            if (g_heap_recs[i].va == cur_end) {
+                g_heap_recs[idx].cap += g_heap_recs[i].cap;
+                g_heap_recs[i].va = 0u; g_heap_recs[i].cap = 0u;
+                merged = 1;
+                break;
+            }
+        }
+    }
+}
 
 static uint32_t heap_alloc_tracked(uint32_t flags, uint32_t sz) {
     uint32_t alloc_sz = sz ? sz : 16u;
-    uint32_t va = guest_virt_alloc(alloc_sz);
+    uint32_t va = igi2_heap_alloc(alloc_sz);
     if (!va) return 0u;
     if (flags & 0x00000008u) { /* HEAP_ZERO_MEMORY */
         for (uint32_t i = 0; i < alloc_sz; i++) WR8(va + i, 0u);
-    }
-    if (g_heap_rec_n < MAX_HEAP_TRACK) {
-        g_heap_recs[g_heap_rec_n].va = va;
-        g_heap_recs[g_heap_rec_n].sz = alloc_sz;
-        g_heap_rec_n++;
     }
     return va;
 }
 
 static uint32_t heap_get_size(uint32_t va) {
-    for (uint32_t i = g_heap_rec_n; i > 0; i--) {
-        if (g_heap_recs[i - 1].va == va) return g_heap_recs[i - 1].sz;
+    for (uint32_t i = 0; i < g_heap_rec_n; i++) {
+        if (g_heap_recs[i].used && g_heap_recs[i].va == va) return g_heap_recs[i].sz;
     }
     return 0x1000u;
 }
@@ -94,7 +195,7 @@ static uint32_t heap_realloc_tracked(uint32_t flags, uint32_t old_va, uint32_t n
     if (!new_va) return 0u;
     uint32_t cp = old_sz < new_sz ? old_sz : new_sz;
     for (uint32_t i = 0; i < cp; i++) WR8(new_va + i, RD8(old_va + i));
-    if (old_va) guest_virt_free(old_va);
+    if (old_va) igi2_heap_free(old_va);
     return new_va;
 }
 
@@ -693,22 +794,22 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         if (strcmp(name, "HeapDestroy") == 0)         { *out_eax = 1u; *io_esp += 8u; return 1; }
         if (strcmp(name, "HeapAlloc") == 0)           { *out_eax = heap_alloc_tracked(a2, a3); *io_esp += 16u; return 1; }
         if (strcmp(name, "HeapReAlloc") == 0)         { *out_eax = heap_realloc_tracked(a2, a3, a4); *io_esp += 20u; return 1; }
-        if (strcmp(name, "HeapFree") == 0)            { if (a3) guest_virt_free(a3); *out_eax = 1u; *io_esp += 16u; return 1; }
+        if (strcmp(name, "HeapFree") == 0)            { if (a3) igi2_heap_free(a3); *out_eax = 1u; *io_esp += 16u; return 1; }
         if (strcmp(name, "HeapSize") == 0)            { *out_eax = heap_get_size(a3); *io_esp += 16u; return 1; }
         if (strcmp(name, "HeapValidate") == 0)        { *out_eax = 1u; *io_esp += 16u; return 1; }
         if (strcmp(name, "VirtualAlloc") == 0)        { *out_eax = heap_alloc_tracked(8u, a2); *io_esp += 20u; return 1; }
-        if (strcmp(name, "VirtualFree") == 0)         { if (a1) guest_virt_free(a1); *out_eax = 1u; *io_esp += 16u; return 1; }
+        if (strcmp(name, "VirtualFree") == 0)         { if (a1) igi2_heap_free(a1); *out_eax = 1u; *io_esp += 16u; return 1; }
         if (strcmp(name, "VirtualProtect") == 0)      { if (a4) WR32(a4, 0x40u); *out_eax = 1u; *io_esp += 20u; return 1; }
         if (strcmp(name, "GlobalAlloc") == 0)         { *out_eax = heap_alloc_tracked(8u, a2); *io_esp += 12u; return 1; }
-        if (strcmp(name, "GlobalFree") == 0)          { if (a1) guest_virt_free(a1); *out_eax = 0u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "GlobalFree") == 0)          { if (a1) igi2_heap_free(a1); *out_eax = 0u; *io_esp += 8u; return 1; }
         if (strcmp(name, "GlobalLock") == 0)          { *out_eax = a1; *io_esp += 8u; return 1; }
         if (strcmp(name, "GlobalUnlock") == 0)        { *out_eax = 1u; *io_esp += 8u; return 1; }
         if (strcmp(name, "GlobalMemoryStatus") == 0) {
             if (a1) {
                 WR32(a1 +  0u, 32u);
                 WR32(a1 +  4u, 25u);
-                WR32(a1 +  8u, 256u * 1024u * 1024u);
-                WR32(a1 + 12u, 192u * 1024u * 1024u);
+                WR32(a1 +  8u, 128u * 1024u * 1024u);
+                WR32(a1 + 12u, 96u * 1024u * 1024u);
                 WR32(a1 + 16u, 512u * 1024u * 1024u);
                 WR32(a1 + 20u, 384u * 1024u * 1024u);
                 WR32(a1 + 24u, 0x7FFFFFFFu);
@@ -717,7 +818,7 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             *io_esp += 8u; return 1;
         }
         if (strcmp(name, "LocalAlloc") == 0)          { *out_eax = heap_alloc_tracked(8u, a2); *io_esp += 12u; return 1; }
-        if (strcmp(name, "LocalFree") == 0)           { if (a1) guest_virt_free(a1); *out_eax = 0u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "LocalFree") == 0)           { if (a1) igi2_heap_free(a1); *out_eax = 0u; *io_esp += 8u; return 1; }
         if (strcmp(name, "IsBadReadPtr") == 0 || strcmp(name, "IsBadWritePtr") == 0) { *out_eax = 0u; *io_esp += 12u; return 1; }
         if (strcmp(name, "IsBadCodePtr") == 0)        { *out_eax = 0u; *io_esp += 8u; return 1; }
 
@@ -730,8 +831,10 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             *io_esp += 16u; return 1;
         }
         if (strcmp(name, "LoadLibraryA") == 0) {
+            static int s_d3d_ll_cnt = 0;
             char lib[128]; rd_cstr(a1, lib, sizeof(lib));
-            boot_log("LOADLIB:", lib);
+            if ((ci_cmp(lib, "d3d8.dll") != 0 && ci_cmp(lib, "d3d8d.dll") != 0) || ++s_d3d_ll_cnt <= 2)
+                boot_log("LOADLIB:", lib);
             if (ci_cmp(lib, "d3d8.dll") == 0 || ci_cmp(lib, "d3d8") == 0)            *out_eax = 0x7E000001u;
             else if (ci_cmp(lib, "dinput8.dll") == 0 || ci_cmp(lib, "dinput8") == 0) *out_eax = 0x7E000002u;
             else if (ci_cmp(lib, "mss32.dll") == 0 || ci_cmp(lib, "mss32") == 0)     *out_eax = 0x7E000003u;
@@ -740,10 +843,12 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         }
         if (strcmp(name, "FreeLibrary") == 0)         { *out_eax = 1u; *io_esp += 8u; return 1; }
         if (strcmp(name, "GetProcAddress") == 0) {
+            static int s_dsm_cnt = 0;
             char proc[128];
             if (a2 < 0x10000u) snprintf(proc, sizeof(proc), "#%u", a2);
             else rd_cstr(a2, proc, sizeof(proc));
-            boot_log("GETPROC:", proc);
+            if (strcmp(proc, "DebugSetMute") != 0 || ++s_dsm_cnt <= 2)
+                boot_log("GETPROC:", proc);
             if (strcmp(proc, "Direct3DCreate8") == 0)        *out_eax = 0x7F0F0001u;
             else if (strcmp(proc, "DirectInput8Create") == 0) *out_eax = 0x7F0F0002u;
             else *out_eax = 0u;
@@ -1046,11 +1151,11 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
                 wbuf[wi++] = (wc < 128u) ? (char)wc : '_';
             }
             wbuf[wi] = '\0';
-            uint32_t tmp = guest_virt_alloc(512u);
+            uint32_t tmp = igi2_heap_alloc(512u);
             if (tmp) {
                 wr_cstr(tmp, wbuf, 512u);
                 *out_eax = win32_create_file(tmp, a2, a5);
-                guest_virt_free(tmp);
+                igi2_heap_free(tmp);
             } else {
                 *out_eax = 0xFFFFFFFFu;
             }
@@ -1075,7 +1180,7 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
                     uint32_t off = a4;
                     uint32_t want = a5 ? a5 : ((fsz > (long)off) ? (uint32_t)(fsz - (long)off) : 0u);
                     if (want > 0u) {
-                        base = guest_virt_alloc(want);
+                        base = igi2_heap_alloc(want);
                         if (base) {
                             fseek(fp, (long)off, SEEK_SET);
                             uint8_t buf[4096];
@@ -1094,7 +1199,7 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             }
             *out_eax = base; *io_esp += 24u; return 1;
         }
-        if (strcmp(name, "UnmapViewOfFile") == 0)     { *out_eax = 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "UnmapViewOfFile") == 0)     { if (a1) igi2_heap_free(a1); *out_eax = 1u; *io_esp += 8u; return 1; }
         if (strcmp(name, "CompareStringA") == 0) {
             int n1 = (int32_t)a4, n2 = (int32_t)a6;
             int nocase = (a2 & 1u) != 0u;
@@ -1267,7 +1372,7 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         if (strcmp(name, "DeleteDC") == 0)            { *out_eax = 1u; *io_esp += 8u; return 1; }
         if (strcmp(name, "SetDeviceGammaRamp") == 0 || strcmp(name, "GetDeviceGammaRamp") == 0) { *out_eax = 1u; *io_esp += 12u; return 1; }
         if (strcmp(name, "CreateDIBSection") == 0) {
-            uint32_t bits = guest_virt_alloc(256u * 256u * 4u);
+            uint32_t bits = igi2_heap_alloc(256u * 256u * 4u);
             if (a4) WR32(a4, bits);
             *out_eax = 0x44440002u; *io_esp += 28u; return 1;
         }
