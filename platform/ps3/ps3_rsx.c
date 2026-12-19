@@ -150,6 +150,7 @@ static void               *g_vring_ptr = NULL;
 static u32                 g_vring_off = 0;
 static u32                 g_vring_cursor = 0;
 static int                 g_first_flip = 1;
+static u32                 g_finish_ref = 1u;
 #define RSX_VRING_SLICE    ((RSX_VRING_BYTES / RSX_NUM_BUFS) & ~127u)
 
 static inline void rsx_mem_barrier(void) {
@@ -376,8 +377,14 @@ static void rsx_init_shaders_and_ring(void) {
             rsxLoadVertexProgram(g_ctx, g_vp, g_vp_ucode);
             rsxLoadFragmentProgramLocation(g_ctx, g_fp, g_fp_offset, GCM_LOCATION_RSX);
             g_shaders_ready = 1;
-            igi2_logf("RSX", "Shaders loaded OK (vp=%uB fp=%uB vring=8MB)",
-                      (unsigned)vp_size, (unsigned)fp_size);
+            const u32 *fw = (const u32 *)fp_ucode;
+            u32 w0 = (fp_size >= 4u)  ? fw[0] : 0u;
+            u32 w1 = (fp_size >= 8u)  ? fw[1] : 0u;
+            u32 w2 = (fp_size >= 12u) ? fw[2] : 0u;
+            u32 w3 = (fp_size >= 16u) ? fw[3] : 0u;
+            igi2_logf("RSX", "Shaders loaded OK (vp=%uB fp=%uB vring=8MB fp0=%08X %08X %08X %08X)",
+                      (unsigned)vp_size, (unsigned)fp_size,
+                      (unsigned)w0, (unsigned)w1, (unsigned)w2, (unsigned)w3);
         }
     }
 }
@@ -485,7 +492,7 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
 
     RsxTex *rt = &g_rsx_texs[tex_id];
     if (rt->used && rt->vram_ptr) {
-        rsxFinish(g_ctx, 1u); /* SafeTexFree */
+        rsxFinish(g_ctx, ++g_finish_ref); /* SafeTexFree */
         rsxFree(rt->vram_ptr);
         rt->vram_ptr = NULL;
     }
@@ -540,7 +547,7 @@ static void rsx_on_tex_destroy(int32_t tex_id) {
     if (!g_rsx_ready || tex_id < 0 || tex_id >= D3D8_MAX_TEXTURES) return;
     RsxTex *rt = &g_rsx_texs[tex_id];
     if (rt->used && rt->vram_ptr) {
-        rsxFinish(g_ctx, 1u);
+        rsxFinish(g_ctx, ++g_finish_ref);
         rsxFree(rt->vram_ptr);
         rt->vram_ptr = NULL;
     }
