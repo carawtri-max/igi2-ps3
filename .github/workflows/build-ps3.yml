@@ -304,77 +304,27 @@ jobs:
           fi
           ls -lh recomp_cache/libigi2_recomp.a
 
-      - name: Compile RSX Shaders (Verify NV40 TEX+MUL microcode)
+      - name: Compile RSX Shaders (Verify 32B NV40 TEX+MUL microcode)
         run: |
           set -e
           export PS3DEV=/opt/ps3dk-src/stage/ps3dev
           mkdir -p build
           "$PS3DEV/bin/cgcomp" -v -a shaders/igi2_vp.vcg build/igi2_vp.vpo
           python3 - << 'EOF'
-          import os, re, struct, subprocess, sys
+          import os, struct, subprocess, sys
 
           ps3dev = os.environ["PS3DEV"]
           cgcomp = os.path.join(ps3dev, "bin", "cgcomp")
 
-          # Parse struct _rsx_fp from PSL1GHT rsx_program.h to get num_insn offset
-          hdr_path = os.path.join(ps3dev, "ppu", "include", "rsx", "rsx_program.h")
-          fp_offsets = {}
-          if os.path.exists(hdr_path):
-              hdr = open(hdr_path, "r", errors="replace").read()
-              m = re.search(r"struct\s+_rsx_fp\s*\{([^}]*)\}", hdr, re.S)
-              if m:
-                  body = m.group(1)
-                  off = 0
-                  sizes = {"u8": 1, "s8": 1, "uint8_t": 1, "int8_t": 1,
-                           "u16": 2, "s16": 2, "uint16_t": 2, "int16_t": 2,
-                           "u32": 4, "s32": 4, "f32": 4, "uint32_t": 4, "int32_t": 4}
-                  for line in body.splitlines():
-                      line = re.sub(r"//.*", "", line)
-                      line = re.sub(r"/\*.*?\*/", "", line).strip()
-                      if not line or not line.endswith(";"):
-                          continue
-                      toks = line[:-1].split()
-                      if len(toks) < 2:
-                          continue
-                      sz = sizes.get(toks[0], 4)
-                      if off % sz:
-                          off += sz - (off % sz)
-                      name = toks[1].split("[")[0].lstrip("*")
-                      cnt = 1
-                      am = re.search(r"\[(\d+)\]", toks[1])
-                      if am:
-                          cnt = int(am.group(1))
-                      fp_offsets[name] = (off, sz)
-                      off += sz * cnt
+          def decode_insn(chunk):
+              w0, w1, w2, w3 = struct.unpack(">4I", chunk)
+              # NV40 RSX fragment ucode stores 16-bit halfwords swapped
+              hw0 = ((w0 & 0xFFFF) << 16) | ((w0 >> 16) & 0xFFFF)
+              op = (hw0 >> 24) & 0x3F
+              last = hw0 & 1
+              return op, last, f"{w0:08X}_{w1:08X}_{w2:08X}_{w3:08X}"
 
-          def read_field(data, name, default_off):
-              off, sz = fp_offsets.get(name, (default_off, 4))
-              if off + sz > len(data):
-                  return 0
-              fmt = ">H" if sz == 2 else (">B" if sz == 1 else ">I")
-              return struct.unpack(fmt, data[off:off + sz])[0]
-
-          def inspect_fpo(data):
-              num_insn = read_field(data, "num_insn", 12)
-              if num_insn == 0 or num_insn * 16 > len(data):
-                  num_insn = 1
-              # In PSL1GHT .fpo files, the 16-byte-aligned NV40 ucode sits at the tail of the file
-              ucode_start = len(data) - num_insn * 16
-              insns = []
-              has_tex = False
-              for i in range(num_insn):
-                  chunk = data[ucode_start + i * 16 : ucode_start + (i + 1) * 16]
-                  w0, w1, w2, w3 = struct.unpack(">4I", chunk)
-                  # NV40 RSX fragment ucode stores 16-bit halfwords swapped
-                  hw0 = ((w0 & 0xFFFF) << 16) | ((w0 >> 16) & 0xFFFF)
-                  op = (hw0 >> 24) & 0x3F
-                  last = hw0 & 1
-                  if op in (0x17, 0x18, 0x19):  # TEX / TXP / TXD
-                      has_tex = True
-                  insns.append(f"i{i}:op=0x{op:02X},last={last},{w0:08X}_{w1:08X}_{w2:08X}_{w3:08X}")
-              return num_insn, ucode_start, has_tex, insns
-
-          # Prefer fp20_cgc_fp40 (full #var TEXUNIT0 metadata + 2-insn ucode), then ARBfp1.0 variants
+          # Prefer fp20_cgc_fp40 (full #var TEXUNIT0 metadata + 32B 2-insn ucode), then ARBfp1.0 variants
           candidates = [
               ("fp20_cgc_fp40", ["-f", "-a"],
                "!!FP2.0\n#profile fp40\n#var float4 col : $vin.COLOR0 : COL0 : 0 : 1\n#var float2 uv : $vin.TEXCOORD0 : TEX0 : 1 : 1\n#var sampler2D tex : TEXUNIT0 : texunit 0 : 2 : 1\n#var float4 main : $vout.COLOR : COL : -1 : 1\nTEX   R0, f[TEX0].xyxx, TEX0, 2D;\nMULR  o[COLR], R0, f[COL0];\nEND\n"),
@@ -387,8 +337,6 @@ jobs:
           ]
 
           chosen = None
-          fallback_2insn = None
-
           for name, flags, src in candidates:
               tmp_src = f"build/test_{name}.fcg"
               tmp_out = f"build/test_{name}.fpo"
@@ -398,16 +346,18 @@ jobs:
                   print(f"[FP_TEST] {name}: rc={r.returncode} err={r.stderr.strip()}")
                   continue
               data = open(tmp_out, "rb").read()
-              num_insn, ucode_start, has_tex, insns = inspect_fpo(data)
-              print(f"[FP_TEST] {name}: file={len(data)}B num_insn={num_insn} ({num_insn*16}B) ucode_start={ucode_start} has_tex={has_tex} [{' | '.join(insns)}]")
-              if has_tex and num_insn >= 2 and chosen is None:
+              if len(data) < 80:
+                  print(f"[FP_TEST] {name}: file={len(data)}B (too small for 2-insn ucode)")
+                  continue
+              op0, last0, hex0 = decode_insn(data[-32:-16])
+              op1, last1, hex1 = decode_insn(data[-16:])
+              is_valid_2insn = (last0 == 0 and last1 == 1 and op0 != 0)
+              print(f"[FP_TEST] {name}: file={len(data)}B valid2={is_valid_2insn} [i0:op=0x{op0:02X},last={last0},{hex0} | i1:op=0x{op1:02X},last={last1},{hex1}]")
+              if is_valid_2insn and chosen is None:
                   chosen = (name, tmp_out)
-              elif num_insn >= 2 and fallback_2insn is None:
-                  fallback_2insn = (name, tmp_out)
 
-          chosen = chosen or fallback_2insn
           if not chosen:
-              print("ERROR: No FP candidate produced num_insn >= 2!")
+              print("ERROR: No FP candidate produced a valid 2-instruction (32B) NV40 shader!")
               sys.exit(1)
 
           print(f"[FP_SELECTED] {chosen[0]} -> build/igi2_fp.fpo")
