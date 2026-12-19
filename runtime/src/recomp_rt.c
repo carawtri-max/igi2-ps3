@@ -374,8 +374,38 @@ static void igi2_jpeg_idct_ifast_native(uint32_t coef_block,
 }
 
 /* ---- Indirect Call / Jump Dispatchers ---- */
+static uint32_t g_icall_null_n = 0u;
+static uint32_t g_seen_null_ret[16];
+static uint32_t g_seen_null_ret_n = 0u;
+
 void rt_dispatch(Ctx *c, uint32_t target) {
-    if (target == 0u) return;
+    if (target == 0u) {
+        uint32_t esp_now = c->r[4];
+        uint32_t ret_va  = igi2_rd32(esp_now);
+        if (g_icall_null_n < 12u) {
+            g_icall_null_n++;
+            igi2_logf("ICALL_NULL",
+                      "#%u ret=0x%08X esp=0x%08X ebp=0x%08X eax=0x%08X ecx=0x%08X edx=0x%08X ebx=0x%08X esi=0x%08X edi=0x%08X",
+                      (unsigned)g_icall_null_n, (unsigned)ret_va, (unsigned)esp_now,
+                      (unsigned)c->r[5], (unsigned)c->r[0], (unsigned)c->r[1],
+                      (unsigned)c->r[2], (unsigned)c->r[3], (unsigned)c->r[6], (unsigned)c->r[7]);
+            igi2_logf("ICALL_NULL_STK",
+                      "stk[0..5]=%08X %08X %08X %08X %08X %08X",
+                      (unsigned)igi2_rd32(esp_now + 0u),  (unsigned)igi2_rd32(esp_now + 4u),
+                      (unsigned)igi2_rd32(esp_now + 8u),  (unsigned)igi2_rd32(esp_now + 12u),
+                      (unsigned)igi2_rd32(esp_now + 16u), (unsigned)igi2_rd32(esp_now + 20u));
+            if (ret_va >= 0x00400080u && ret_va < 0x00800000u &&
+                !seen_before(g_seen_null_ret, &g_seen_null_ret_n, ret_va)) {
+                log_x86_bytes("ICALL_NULL_RET", ret_va - 24u, 32u);
+            }
+        }
+        /* Break out of 0x0056A3C0 dispatch loop cleanly if it hits a null handler */
+        if (ret_va == 0x0056A3D9u) {
+            igi2_wr32(c->r[6] + 0x2Cu, 1u);
+        }
+        c->r[4] += 4u; /* MUST pop return address so ESP never leaks */
+        return;
+    }
 
     /* 1. D3D8 COM methods (0x7F100000..0x7F1FFFFF) */
     {
@@ -525,6 +555,39 @@ void rt_dispatch(Ctx *c, uint32_t target) {
     c->r[4] += 4u; /* pop return address */
 }
 
+static uint32_t g_esp_low_n = 0u;
+static uint32_t g_seen_low_fn[16];
+static uint32_t g_seen_low_fn_n = 0u;
+static uint32_t g_seen_low_ret[16];
+static uint32_t g_seen_low_ret_n = 0u;
+
+static uint32_t log_esp_low(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx, uint32_t eax) {
+    if (esp >= 0x09380000u || g_esp_low_n >= 10u) return 0u;
+    uint32_t id = ++g_esp_low_n;
+    uint32_t rv = igi2_rd32(esp);
+    igi2_logf("ESP_LOW",
+              "#%u target=0x%08X ret=0x%08X esp=0x%08X ebp=0x%08X eax=0x%08X ecx=0x%08X edx=0x%08X ebx=0x%08X esi=0x%08X edi=0x%08X",
+              (unsigned)id, (unsigned)target, (unsigned)rv, (unsigned)esp,
+              (unsigned)c->r[5], (unsigned)eax, (unsigned)ecx,
+              (unsigned)c->r[2], (unsigned)c->r[3], (unsigned)c->r[6], (unsigned)c->r[7]);
+    igi2_logf("ESP_LOW_STK",
+              "#%u stk[0..7]=%08X %08X %08X %08X %08X %08X %08X %08X",
+              (unsigned)id,
+              (unsigned)igi2_rd32(esp + 0u),  (unsigned)igi2_rd32(esp + 4u),
+              (unsigned)igi2_rd32(esp + 8u),  (unsigned)igi2_rd32(esp + 12u),
+              (unsigned)igi2_rd32(esp + 16u), (unsigned)igi2_rd32(esp + 20u),
+              (unsigned)igi2_rd32(esp + 24u), (unsigned)igi2_rd32(esp + 28u));
+    if (g_seen_low_fn_n < 4u && target >= 0x00400000u && target < 0x00800000u &&
+        !seen_before(g_seen_low_fn, &g_seen_low_fn_n, target)) {
+        log_x86_bytes("ESP_LOW_FN", target, 64u);
+    }
+    if (g_seen_low_ret_n < 4u && rv >= 0x00400080u && rv < 0x00800000u &&
+        !seen_before(g_seen_low_ret, &g_seen_low_ret_n, rv)) {
+        log_x86_bytes("ESP_LOW_RET", rv - 24u, 48u);
+    }
+    return id;
+}
+
 uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx, uint32_t eax,
                              const GuestFunc **ic) {
     if (target == 0x006660E7u) {
@@ -582,9 +645,15 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
         }
     }
     if (ic && *ic && (*ic)->addr == target && (*ic)->fast) {
+        uint32_t low_id = (esp < 0x09380000u && g_esp_low_n < 10u) ? log_esp_low(c, target, esp, ecx, eax) : 0u;
         uint32_t ret_va = (g_seen_begin_scene && (g_post_bs_trace_n < 20u || esp < 0x09200000u)) ? igi2_rd32(esp) : 0u;
         uint64_t res = (*ic)->fast(c, esp, ecx, eax);
         uint32_t esp_after = (uint32_t)(res >> 32);
+        if (low_id && low_id <= 6u) {
+            igi2_logf("ESP_LOW_POST", "#%u target=0x%08X esp:0x%08X->0x%08X eax=0x%08X",
+                      (unsigned)low_id, (unsigned)target, (unsigned)esp, (unsigned)esp_after,
+                      (unsigned)(res & 0xFFFFFFFFu));
+        }
         if (g_in_44e310 && target < IAT_THUNK_BASE) {
             igi2_logf("CB_44E310", "target=0x%08X esp:0x%08X->0x%08X eax=0x%08X",
                       (unsigned)target, (unsigned)esp, (unsigned)esp_after,
@@ -627,9 +696,15 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
         const GuestFunc *gf = lookup_guest_func(target);
         if (gf && gf->fast) {
             if (ic) *ic = gf;
+            uint32_t low_id = (esp < 0x09380000u && g_esp_low_n < 10u) ? log_esp_low(c, target, esp, ecx, eax) : 0u;
             uint32_t ret_va = (g_seen_begin_scene && (g_post_bs_trace_n < 20u || esp < 0x09200000u)) ? igi2_rd32(esp) : 0u;
             uint64_t res = gf->fast(c, esp, ecx, eax);
             uint32_t esp_after = (uint32_t)(res >> 32);
+            if (low_id && low_id <= 6u) {
+                igi2_logf("ESP_LOW_POST", "#%u target=0x%08X esp:0x%08X->0x%08X eax=0x%08X",
+                          (unsigned)low_id, (unsigned)target, (unsigned)esp, (unsigned)esp_after,
+                          (unsigned)(res & 0xFFFFFFFFu));
+            }
             if (g_in_44e310) {
                 igi2_logf("CB_44E310", "target=0x%08X esp:0x%08X->0x%08X eax=0x%08X",
                           (unsigned)target, (unsigned)esp, (unsigned)esp_after,
