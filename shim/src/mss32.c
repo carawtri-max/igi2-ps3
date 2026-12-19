@@ -54,6 +54,7 @@ typedef struct {
     uint32_t host_channels;  /* 1 or 2 */
     uint32_t rate;
     uint32_t fmt;
+    int      signed_pcm;     /* 1 if signed PCM (DIG_PCM_SIGN or 16-bit), 0 if unsigned 8-bit */
     int32_t  loop_count;
     float    vol_l, vol_r;
     double   pos_frames;
@@ -91,6 +92,7 @@ static MssStream g_streams[MSS_MAX_STREAMS];
 static uint32_t  g_diag_plays = 0u;
 static uint32_t  g_diag_streams = 0u;
 static uint32_t  g_diag_unsup = 0u;
+static uint32_t  g_diag_cfg = 0u;
 
 /* IMA ADPCM standard tables */
 static const int8_t g_ima_idx_tbl[16] = {
@@ -271,12 +273,32 @@ static void set_vol_pan_raw(MssVoice *v, uint32_t raw_vol, uint32_t raw_pan) {
     v->vol_r = g * (1.0f - (p < 0.5f ? (0.5f - p) * 2.0f : 0.0f));
 }
 
-/* Detect MP3 frame sync or ID3v2 header so we never play compressed MP3 bytes as raw PCM static */
+/* Detect MP3 frame sync or ID3v2 header (scanning past leading zero padding up to 512B)
+ * so we never play compressed MP3 bytes as raw PCM buzz/static */
 static int looks_like_mp3(uint32_t base, uint32_t len) {
     if (!base || len < 4u) return 0;
-    uint8_t b0 = RD8(base), b1 = RD8(base + 1u), b2 = RD8(base + 2u);
-    if (b0 == 'I' && b1 == 'D' && b2 == '3') return 1;
-    if (b0 == 0xFFu && (b1 & 0xE0u) == 0xE0u && (b1 & 0x06u) != 0x00u) return 1;
+    uint32_t scan = (len < 512u) ? (len - 3u) : 509u;
+    for (uint32_t i = 0; i <= scan; i++) {
+        uint8_t b0 = RD8(base + i);
+        if (b0 == 'I' && RD8(base + i + 1u) == 'D' && RD8(base + i + 2u) == '3') {
+            return 1;
+        }
+        if (b0 == 0xFFu) {
+            uint8_t b1 = RD8(base + i + 1u);
+            uint8_t b2 = RD8(base + i + 2u);
+            /* Valid MPEG-1/2 Layer III frame header: sync 11 bits, ver!=01, layer==01 (MP3),
+             * bitrate_idx!=15, samplerate_idx!=3 */
+            if ((b1 & 0xE0u) == 0xE0u &&
+                (b1 & 0x18u) != 0x08u &&
+                (b1 & 0x06u) == 0x02u &&
+                (b2 & 0xF0u) != 0xF0u &&
+                (b2 & 0x0Cu) != 0x0Cu) {
+                return 1;
+            }
+        }
+        /* Stop scanning after first non-zero region if not a header/sync */
+        if (i >= 16u && b0 != 0u) break;
+    }
     return 0;
 }
 
@@ -326,11 +348,13 @@ static int load_guest_sample_file(MssVoice *v, uint32_t base, uint32_t len) {
             v->fmt        = (channels >= 2u)
                                 ? ((bits == 16u) ? MSS_DIG_STEREO_16 : MSS_DIG_STEREO_8)
                                 : ((bits == 16u) ? MSS_DIG_MONO_16 : MSS_DIG_MONO_8);
+            v->signed_pcm = (bits == 16u) ? 1 : 0;
             return 1;
         }
         if (audio_fmt == 0x11u && data_va != 0u && data_len > 0u) {
             if (decode_guest_ima_adpcm(v, data_va, data_len, channels, block_align)) {
                 v->fmt = (channels >= 2u) ? MSS_DIG_STEREO_16 : MSS_DIG_MONO_16;
+                v->signed_pcm = 1;
                 return 1;
             }
         }
@@ -446,6 +470,9 @@ static void read_voice_frame(const MssVoice *v, uint32_t idx, uint32_t ch, uint3
     if (bps == 2u) {
         *sl = (float)(int16_t)guest_mem_audio_rd16(a) * (1.0f / 32768.0f);
         *sr = (ch == 2u) ? (float)(int16_t)guest_mem_audio_rd16(a + 2u) * (1.0f / 32768.0f) : *sl;
+    } else if (v->signed_pcm) {
+        *sl = (float)(int8_t)guest_mem_audio_rd8(a) * (1.0f / 128.0f);
+        *sr = (ch == 2u) ? (float)(int8_t)guest_mem_audio_rd8(a + 1u) * (1.0f / 128.0f) : *sl;
     } else {
         *sl = ((float)guest_mem_audio_rd8(a) - 128.0f) * (1.0f / 128.0f);
         *sr = (ch == 2u) ? ((float)guest_mem_audio_rd8(a + 1u) - 128.0f) * (1.0f / 128.0f) : *sl;
@@ -644,6 +671,7 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
                 g_v2d[i].status = MSS_SMP_FREE;
                 g_v2d[i].rate = 22050u;
                 g_v2d[i].fmt = MSS_DIG_MONO_16;
+                g_v2d[i].signed_pcm = 1;
                 g_v2d[i].loop_count = 1;
                 g_v2d[i].vol_l = g_v2d[i].vol_r = 1.0f;
                 r = 0x1000u + (uint32_t)i;
@@ -678,23 +706,62 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         if (ulen) guest_mem_unpin_range(uva, ulen);
     } else if (!strcmp(name, "_AIL_set_sample_address@12")) {
         uint32_t uva = 0, ulen = 0;
+        int is_mp3 = looks_like_mp3(a[1], a[2]);
+        int zero_lead = (!is_mp3 && a[1] && a[2] >= 8u &&
+                         RD32(a[1]) == 0u && RD32(a[1] + 4u) == 0u);
         mss_lock();
         MssVoice *v = get_2d(a[0]);
         if (v) {
             v->status = MSS_SMP_STOPPED;
             voice_unpin_locked(v, &uva, &ulen);
             voice_free_host_pcm(v);
-            v->guest_addr = a[1];
-            v->byte_len   = a[2];
+            if (is_mp3) {
+                v->guest_addr = 0u;
+                v->byte_len   = 0u;
+            } else {
+                v->guest_addr = a[1];
+                v->byte_len   = a[2];
+                if (zero_lead && (v->fmt == MSS_DIG_MONO_8 || v->fmt == MSS_DIG_STEREO_8)) {
+                    v->signed_pcm = 1;
+                }
+            }
             v->pos_frames = 0.0;
         }
         mss_unlock();
         if (ulen) guest_mem_unpin_range(uva, ulen);
+        if (is_mp3 && g_diag_unsup < 8u) {
+            g_diag_unsup++;
+            igi2_logf("MSS", "UNSUP_MP3_ADDR h=0x%X va=0x%08X len=%u (silenced)",
+                      (unsigned)a[0], (unsigned)a[1], (unsigned)a[2]);
+        } else if (g_diag_cfg < 8u) {
+            g_diag_cfg++;
+            igi2_logf("MSS", "SET_ADDR h=0x%X va=0x%08X len=%u zlead=%d",
+                      (unsigned)a[0], (unsigned)a[1], (unsigned)a[2], zero_lead);
+        }
     } else if (!strcmp(name, "_AIL_set_sample_type@12")) {
+        int sgn = (a[2] & 1u) ? 1 : 0; /* DIG_PCM_SIGN = 0x0001 */
+        uint32_t ga = 0u, gl = 0u;
         mss_lock();
         MssVoice *v = get_2d(a[0]);
-        if (v) v->fmt = a[1];
+        if (v) {
+            v->fmt = a[1];
+            v->signed_pcm = (a[1] == MSS_DIG_MONO_16 || a[1] == MSS_DIG_STEREO_16) ? 1 : sgn;
+            ga = v->guest_addr;
+            gl = v->byte_len;
+        }
         mss_unlock();
+        if (ga && gl >= 8u && (a[1] == MSS_DIG_MONO_8 || a[1] == MSS_DIG_STEREO_8) && !sgn) {
+            if (RD32(ga) == 0u && RD32(ga + 4u) == 0u) {
+                mss_lock();
+                if (v) v->signed_pcm = 1;
+                mss_unlock();
+            }
+        }
+        if (g_diag_cfg < 8u) {
+            g_diag_cfg++;
+            igi2_logf("MSS", "SET_TYPE h=0x%X fmt=%u flags=0x%X",
+                      (unsigned)a[0], (unsigned)a[1], (unsigned)a[2]);
+        }
     } else if (!strcmp(name, "_AIL_set_sample_playback_rate@8")) {
         mss_lock();
         MssVoice *v = get_2d(a[0]);
@@ -788,7 +855,18 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         if (v) {
             MssVoice tmp;
             memset(&tmp, 0, sizeof(tmp));
+            mss_lock();
+            tmp.fmt        = v->fmt;
+            tmp.signed_pcm = v->signed_pcm;
+            tmp.rate       = v->rate;
+            mss_unlock();
             r = (uint32_t)load_guest_sample_file(&tmp, src_va, src_len);
+            if (!tmp.host_pcm && tmp.guest_addr && tmp.byte_len >= 8u &&
+                (tmp.fmt == MSS_DIG_MONO_8 || tmp.fmt == MSS_DIG_STEREO_8) &&
+                !tmp.signed_pcm &&
+                RD32(tmp.guest_addr) == 0u && RD32(tmp.guest_addr + 4u) == 0u) {
+                tmp.signed_pcm = 1;
+            }
             mss_lock();
             v->status = MSS_SMP_STOPPED;
             voice_unpin_locked(v, &uva, &ulen);
@@ -800,9 +878,17 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
             v->host_channels = tmp.host_channels;
             v->rate          = tmp.rate ? tmp.rate : v->rate;
             v->fmt           = tmp.fmt;
+            v->signed_pcm    = tmp.signed_pcm;
             v->pos_frames    = 0.0;
             mss_unlock();
             if (ulen) guest_mem_unpin_range(uva, ulen);
+            if (g_diag_cfg < 8u) {
+                g_diag_cfg++;
+                igi2_logf("MSS", "SET_FILE h=0x%X va=0x%08X len=%u -> fmt=%u sgn=%d rate=%u host=%d",
+                          (unsigned)a[0], (unsigned)src_va, (unsigned)src_len,
+                          (unsigned)tmp.fmt, tmp.signed_pcm, (unsigned)tmp.rate,
+                          tmp.host_pcm ? 1 : 0);
+            }
         }
     } else if (!strcmp(name, "_AIL_enumerate_3D_providers@12")) {
         static uint32_t s_prov_name0 = 0;
@@ -855,6 +941,7 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
                 g_v3d[i].status = MSS_SMP_FREE;
                 g_v3d[i].rate = 22050u;
                 g_v3d[i].fmt = MSS_DIG_MONO_16;
+                g_v3d[i].signed_pcm = 1;
                 g_v3d[i].loop_count = 1;
                 g_v3d[i].min_dist = 2.0f;
                 g_v3d[i].max_dist = 100.0f;
