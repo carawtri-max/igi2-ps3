@@ -49,7 +49,7 @@ extern void igi2_logf(const char *tag, const char *fmt, ...);
 #define IGI2_PHYS_CAP_MB      ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) + 2u)
 #define IGI2_RECLAIM_TRIG_MB  ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) > 2u ? ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) - 2u) : 1u)
 #else
-#define IGI2_SWAP_SOFT_MB     156u        /* keep >= 11 MB LV2 XDR headroom below 167 MB PS3 cap */
+#define IGI2_SWAP_SOFT_MB     162u        /* keep >= 5 MB LV2 XDR headroom below 167 MB PS3 cap */
 #define IGI2_PHYS_CAP_MB      192u        /* hard upper safety cap */
 #define IGI2_RECLAIM_TRIG_MB  148u        /* proactive sparse reclaim before HDD swap */
 #endif
@@ -101,6 +101,7 @@ static uint32_t g_heap_cursor = IGI2_SAFE_HEAP;
 static uint32_t g_heap_top    = IGI2_HEAP_LIMIT;
 static uint32_t g_oom_logged = 0;
 static uint32_t g_reclaim_next_mb = IGI2_RECLAIM_TRIG_MB;
+static uint32_t g_last_emerg_tick = 0u;
 static uint32_t g_reclaim_log_ok = 0;
 static uint32_t g_reclaim_log_zero = 0;
 static uint32_t g_heap_released_total = 0;
@@ -172,7 +173,8 @@ static int ensure_swap_file(void) {
         igi2_logf("MEM", "SWAP_OPEN_FAIL: cannot create %s", IGI2_SWAP_PATH);
         return 0;
     }
-    igi2_logf("MEM", "SWAP_INIT: opened %s (max=%u MB)", IGI2_SWAP_PATH, (unsigned)IGI2_MAX_SWAP_SLOTS);
+    setvbuf(g_swap_fp, NULL, _IONBF, 0);
+    igi2_logf("MEM", "SWAP_INIT: opened %s (max=%u MB, unbuffered)", IGI2_SWAP_PATH, (unsigned)IGI2_MAX_SWAP_SLOTS);
     return 1;
 }
 
@@ -204,9 +206,15 @@ static uint32_t count_nonzero_qwords_capped(const uint8_t *p, uint32_t max_qw) {
     return nz;
 }
 
-/* Evict the coldest non-stack, non-PE, non-pinned 1 MB page to PS3 HDD swap */
+/* Evict the coldest non-stack, non-PE, non-pinned 1 MB page to PS3 HDD swap.
+ * Tiered priority keeps hot engine .bss & low-zone objects (0x07..0x90) in RAM:
+ *   Tier 0: Top-down .res archive pages (0x100..0x1FF) - read once, rarely reused
+ *   Tier 1: Upper normal heap pages     (0x094..0x0FF)
+ *   Tier 2: Hot .bss & low-zone pages   (0x007..0x090) - last resort only
+ */
 static int swap_out_lru_page(uint32_t keep_page) {
-    uint32_t best_idx = 0u;
+    uint32_t best_idx  = 0u;
+    uint32_t best_tier = 99u;
     uint32_t best_tick = 0xFFFFFFFFu;
 
     for (uint32_t idx = 1u; idx < IGI2_VM_PAGES; idx++) {
@@ -216,8 +224,11 @@ static int swap_out_lru_page(uint32_t keep_page) {
         if (g_page_pinned[idx] > 0u) continue;      /* active audio sample buffer */
         if (!g_guest_pages[idx]) continue;
 
-        if (best_idx == 0u || g_page_last_tick[idx] < best_tick) {
+        uint32_t tier = (idx >= 0x100u) ? 0u : ((idx >= 0x094u) ? 1u : 2u);
+        if (best_idx == 0u || tier < best_tier ||
+            (tier == best_tier && g_page_last_tick[idx] < best_tick)) {
             best_idx  = idx;
+            best_tier = tier;
             best_tick = g_page_last_tick[idx];
         }
     }
@@ -544,8 +555,8 @@ uint8_t *guest_page_fault(uint32_t page_idx) {
     g_fault_tick++;
     g_page_last_tick[page_idx] = g_fault_tick;
 
-    /* 1. Proactive zero + sparse-page reclaim before touching HDD swap */
-    if (g_committed_pages >= g_reclaim_next_mb) {
+    /* 1. Proactive zero + sparse-page reclaim before HDD swap starts */
+    if (g_swap_outs_total == 0u && g_committed_pages >= g_reclaim_next_mb) {
         uint32_t freed = guest_mem_reclaim_pages(page_idx, 0);
         if (freed > 0u) {
             g_reclaim_next_mb = g_committed_pages + 24u;
@@ -557,9 +568,10 @@ uint8_t *guest_page_fault(uint32_t page_idx) {
         }
     }
 
-    /* 2. Soft physical ceiling (156 MB): emergency sparse reclaim once per 32 swaps, then fast LRU HDD swap-out */
+    /* 2. Soft physical ceiling (162 MB): emergency sparse reclaim at most once per 64 faults, then fast LRU HDD swap-out */
     if (g_committed_pages >= IGI2_SWAP_SOFT_MB) {
-        if ((g_swap_outs_total & 31u) == 0u) {
+        if (g_last_emerg_tick == 0u || (g_fault_tick - g_last_emerg_tick) >= 64u) {
+            g_last_emerg_tick = g_fault_tick;
             guest_mem_reclaim_pages(page_idx, 1);
         }
         while (g_committed_pages >= IGI2_SWAP_SOFT_MB) {
@@ -642,12 +654,13 @@ int guest_mem_init(void) {
     g_heap_top    = IGI2_HEAP_LIMIT;
     g_oom_logged = 0u;
     g_reclaim_next_mb = IGI2_RECLAIM_TRIG_MB;
+    g_last_emerg_tick = 0u;
     g_reclaim_log_ok = 0u;
     g_reclaim_log_zero = 0u;
     g_heap_released_total = 0u;
     /* Pre-allocate page 0 as safe zeroed guard page */
     guest_page_fault(0u);
-    guest_mem_log_stats("init-LV2-1M-512M-HDDSwap156M");
+    guest_mem_log_stats("init-LV2-1M-512M-FastSwap162M");
     return 0;
 }
 
