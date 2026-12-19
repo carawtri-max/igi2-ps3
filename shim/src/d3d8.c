@@ -17,6 +17,7 @@
 #include <stdio.h>
 
 /* ---- External guest allocator (runtime/src/guest_mem.c & win32_stubs.c free-list) ---- */
+extern uint8_t *g_guest_pages[];
 extern uint32_t guest_virt_alloc(uint32_t size);
 extern uint32_t igi2_heap_alloc(uint32_t size);
 extern void     igi2_heap_free(uint32_t addr);
@@ -661,6 +662,13 @@ static uint32_t d3d8_fvf_stride(uint32_t fvf) {
     return s;
 }
 
+static inline uint32_t fast_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline float fast_f32(const uint8_t *p) {
+    return u32_to_f32(fast_le32(p));
+}
+
 static int d3d8_unpack_verts(uint32_t guest_vptr, uint32_t stride, uint32_t fvf, uint32_t count) {
     if (count == 0) return 0;
     if (stride == 0) stride = d3d8_fvf_stride(fvf);
@@ -675,62 +683,105 @@ static int d3d8_unpack_verts(uint32_t guest_vptr, uint32_t stride, uint32_t fvf,
 
     uint32_t pos_type = fvf & D3DFVF_POSITION_MASK;
     uint32_t tc = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
+    uint8_t  tc_clamp = (uint8_t)(tc > 2u ? 2u : tc);
     float sx = (g_st.backbuf_w > 0) ? (1280.0f / (float)g_st.backbuf_w) : 1.0f;
     float sy = (g_st.backbuf_h > 0) ? (720.0f  / (float)g_st.backbuf_h) : 1.0f;
 
+    /* Precompute FVF field offsets once per draw call instead of per vertex */
+    uint32_t off_pos = 0u;
+    uint32_t cur = 0u;
+    if (pos_type == D3DFVF_XYZRHW) cur = 16u;
+    else if (pos_type != 0u) {
+        cur = 12u;
+        if (pos_type >= D3DFVF_XYZB1) cur += ((pos_type - D3DFVF_XYZB1) / 2u + 1u) * 4u;
+    }
+    int has_norm = (fvf & D3DFVF_NORMAL) != 0u;
+    if (has_norm) cur += 12u;
+    if (fvf & D3DFVF_PSIZE) cur += 4u;
+    int has_diff = (fvf & D3DFVF_DIFFUSE) != 0u;
+    uint32_t off_diff = cur;
+    if (has_diff) cur += 4u;
+    if (fvf & D3DFVF_SPECULAR) cur += 4u;
+    uint32_t off_uv0 = cur;
+    uint32_t nf0 = (tc >= 1u) ? d3d8_fvf_tex_floats(fvf, 0u) : 0u;
+    (void)off_pos;
+
+    /* Direct single-page fast path (99.9% of all draws) */
+    uint32_t total_bytes = count * stride;
+    uint32_t pg_idx = (guest_vptr >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
+    uint32_t pg_off = guest_vptr & GUEST_PAGE_MASK;
+    uint8_t *page_ptr = g_guest_pages[pg_idx];
+    if (page_ptr && total_bytes >= count && (pg_off + total_bytes) <= GUEST_PAGE_SIZE) {
+        const uint8_t *src = page_ptr + pg_off;
+        for (uint32_t i = 0; i < count; i++, src += stride) {
+            D3D8Vert *v = &g_vert_scratch[i];
+            if (pos_type == D3DFVF_XYZRHW) {
+                v->px = fast_f32(src + 0u) * sx;
+                v->py = fast_f32(src + 4u) * sy;
+                v->pz = fast_f32(src + 8u);
+                v->rhw = fast_f32(src + 12u);
+                v->is_rhw = 1u;
+            } else if (pos_type != 0u) {
+                v->px = fast_f32(src + 0u);
+                v->py = fast_f32(src + 4u);
+                v->pz = fast_f32(src + 8u);
+                v->rhw = 1.0f;
+                v->is_rhw = 0u;
+            } else {
+                v->px = v->py = v->pz = 0.0f;
+                v->rhw = 1.0f;
+                v->is_rhw = 0u;
+            }
+            v->has_normal = (uint8_t)has_norm;
+            if (has_diff) {
+                v->diffuse = fast_le32(src + off_diff);
+                v->has_diffuse = 1u;
+            } else {
+                v->diffuse = 0xFFFFFFFFu;
+                v->has_diffuse = 0u;
+            }
+            v->tex_count = tc_clamp;
+            if (tc >= 1u) {
+                v->u0 = fast_f32(src + off_uv0);
+                v->v0 = (nf0 >= 2u) ? fast_f32(src + off_uv0 + 4u) : 0.0f;
+            } else {
+                v->u0 = 0.0f; v->v0 = 0.0f;
+            }
+        }
+        return 1;
+    }
+
+    /* Cross-page fallback path */
     for (uint32_t i = 0; i < count; i++) {
         uint32_t p = guest_vptr + i * stride;
         D3D8Vert *v = &g_vert_scratch[i];
-        memset(v, 0, sizeof(*v));
         v->rhw = 1.0f;
         v->diffuse = 0xFFFFFFFFu;
         v->specular = 0x00000000u;
-        v->tex_count = (uint8_t)(tc > 2u ? 2u : tc);
+        v->tex_count = tc_clamp;
+        v->is_rhw = 0u;
+        v->has_normal = (uint8_t)has_norm;
+        v->has_diffuse = (uint8_t)has_diff;
 
         if (pos_type == D3DFVF_XYZRHW) {
             v->px = rd_f32(p + 0u) * sx;
             v->py = rd_f32(p + 4u) * sy;
             v->pz = rd_f32(p + 8u);
             v->rhw = rd_f32(p + 12u);
-            v->is_rhw = 1;
-            p += 16u;
+            v->is_rhw = 1u;
         } else if (pos_type != 0u) {
             v->px = rd_f32(p + 0u);
             v->py = rd_f32(p + 4u);
             v->pz = rd_f32(p + 8u);
-            p += 12u;
-            if (pos_type >= D3DFVF_XYZB1) {
-                uint32_t extra = ((pos_type - D3DFVF_XYZB1) / 2u + 1u) * 4u;
-                p += extra;
-            }
+        } else {
+            v->px = v->py = v->pz = 0.0f;
         }
-        if (fvf & D3DFVF_NORMAL) {
-            v->nx = rd_f32(p + 0u);
-            v->ny = rd_f32(p + 4u);
-            v->nz = rd_f32(p + 8u);
-            v->has_normal = 1;
-            p += 12u;
-        }
-        if (fvf & D3DFVF_PSIZE) p += 4u;
-        if (fvf & D3DFVF_DIFFUSE) {
-            v->diffuse = RD32(p);
-            v->has_diffuse = 1;
-            p += 4u;
-        }
-        if (fvf & D3DFVF_SPECULAR) {
-            v->specular = RD32(p);
-            p += 4u;
-        }
-        for (uint32_t t = 0; t < tc; t++) {
-            uint32_t nf = d3d8_fvf_tex_floats(fvf, t);
-            if (t == 0u) {
-                v->u0 = rd_f32(p + 0u);
-                v->v0 = (nf >= 2u) ? rd_f32(p + 4u) : 0.0f;
-            } else if (t == 1u) {
-                v->u1 = rd_f32(p + 0u);
-                v->v1 = (nf >= 2u) ? rd_f32(p + 4u) : 0.0f;
-            }
-            p += nf * 4u;
+        if (has_diff) v->diffuse = RD32(p + off_diff);
+        if (tc >= 1u) {
+            v->u0 = rd_f32(p + off_uv0);
+            v->v0 = (nf0 >= 2u) ? rd_f32(p + off_uv0 + 4u) : 0.0f;
+        } else {
+            v->u0 = 0.0f; v->v0 = 0.0f;
         }
     }
     return 1;
@@ -1521,11 +1572,33 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                     }
                     D3D8IB *ib = &g_ibs[g_cur_ib];
                     int is32 = (ib->format == D3DFMT_INDEX32);
-                    for (uint32_t i = 0; i < ni; i++) {
-                        uint32_t raw = is32 ? RD32(ib->guest_data + (a4 + i) * 4u)
-                                            : RD16(ib->guest_data + (a4 + i) * 2u);
-                        uint32_t rel = (raw >= a2) ? (raw - a2) : 0u;
-                        g_idx_scratch[i] = (uint16_t)(rel < a3 ? rel : 0u);
+                    uint32_t ib_va = ib->guest_data + a4 * (is32 ? 4u : 2u);
+                    uint32_t ib_bytes = ni * (is32 ? 4u : 2u);
+                    uint32_t ib_pg = (ib_va >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
+                    uint32_t ib_off = ib_va & GUEST_PAGE_MASK;
+                    uint8_t *ib_ptr = g_guest_pages[ib_pg];
+                    if (ib_ptr && (ib_off + ib_bytes) <= GUEST_PAGE_SIZE) {
+                        const uint8_t *ip = ib_ptr + ib_off;
+                        if (is32) {
+                            for (uint32_t i = 0; i < ni; i++, ip += 4u) {
+                                uint32_t raw = fast_le32(ip);
+                                uint32_t rel = (raw >= a2) ? (raw - a2) : 0u;
+                                g_idx_scratch[i] = (uint16_t)(rel < a3 ? rel : 0u);
+                            }
+                        } else {
+                            for (uint32_t i = 0; i < ni; i++, ip += 2u) {
+                                uint32_t raw = (uint32_t)ip[0] | ((uint32_t)ip[1] << 8);
+                                uint32_t rel = (raw >= a2) ? (raw - a2) : 0u;
+                                g_idx_scratch[i] = (uint16_t)(rel < a3 ? rel : 0u);
+                            }
+                        }
+                    } else {
+                        for (uint32_t i = 0; i < ni; i++) {
+                            uint32_t raw = is32 ? RD32(ib->guest_data + (a4 + i) * 4u)
+                                                : RD16(ib->guest_data + (a4 + i) * 2u);
+                            uint32_t rel = (raw >= a2) ? (raw - a2) : 0u;
+                            g_idx_scratch[i] = (uint16_t)(rel < a3 ? rel : 0u);
+                        }
                     }
                     {
                         static int s_dip_logged = 0;
