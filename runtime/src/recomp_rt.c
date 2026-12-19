@@ -373,6 +373,110 @@ static void igi2_jpeg_idct_ifast_native(uint32_t coef_block,
     }
 }
 
+/* ---- MSVC memcpy/memmove TrailUp/TrailDown jump-table handler ---- */
+static int try_exec_msvc_memcpy_tail(Ctx *c, uint32_t target) {
+    if (target < 0x00400000u || target >= 0x00800000u) return 0;
+    /* Pass 1: verify instruction sequence ends cleanly with RET (0xC3) within 32 bytes */
+    uint32_t pc = target;
+    int saw_ret = 0;
+    for (int step = 0; step < 24; step++) {
+        uint8_t b0 = igi2_rd8(pc);
+        if (b0 == 0x8Au) {
+            uint8_t b1 = igi2_rd8(pc + 1u);
+            if (b1 == 0x06u) { pc += 2u; continue; }            /* mov al, [esi] */
+            if (b1 == 0x46u) { pc += 3u; continue; }            /* mov al, [esi+disp8] */
+            return 0;
+        } else if (b0 == 0x88u) {
+            uint8_t b1 = igi2_rd8(pc + 1u);
+            if (b1 == 0x07u) { pc += 2u; continue; }            /* mov [edi], al */
+            if (b1 == 0x47u) { pc += 3u; continue; }            /* mov [edi+disp8], al */
+            return 0;
+        } else if (b0 == 0x8Bu) {
+            uint8_t b1 = igi2_rd8(pc + 1u);
+            if (b1 == 0x45u && igi2_rd8(pc + 2u) == 0x08u) { pc += 3u; continue; } /* mov eax, [ebp+8] */
+            if (b1 == 0xE5u) { pc += 2u; continue; }            /* mov esp, ebp */
+            return 0;
+        } else if (b0 == 0xEB) {
+            int8_t rel = (int8_t)igi2_rd8(pc + 1u);
+            pc = (uint32_t)((int32_t)pc + 2 + (int32_t)rel);
+            continue;
+        } else if (b0 == 0x5Eu || b0 == 0x5Fu || b0 == 0x5Du || b0 == 0xC9u || b0 == 0xFCu || b0 == 0x90u) {
+            pc += 1u; continue;                                 /* pop esi/edi/ebp / leave / cld / nop */
+        } else if (b0 == 0xC3u) {
+            saw_ret = 1;
+            break;
+        } else {
+            return 0;
+        }
+    }
+    if (!saw_ret) return 0;
+
+    /* Pass 2: execute exact tail-copy + epilogue */
+    static uint32_t s_tail_logged = 0u;
+    if (s_tail_logged < 4u) {
+        s_tail_logged++;
+        igi2_logf("CRT", "memcpy_tail #%u target=0x%08X esi=0x%08X edi=0x%08X esp=0x%08X ebp=0x%08X",
+                  (unsigned)s_tail_logged, (unsigned)target,
+                  (unsigned)c->r[6], (unsigned)c->r[7], (unsigned)c->r[4], (unsigned)c->r[5]);
+    }
+    pc = target;
+    for (int step = 0; step < 24; step++) {
+        uint8_t b0 = igi2_rd8(pc);
+        if (b0 == 0x8Au) {
+            uint8_t b1 = igi2_rd8(pc + 1u);
+            if (b1 == 0x06u) {
+                uint8_t v = igi2_rd8(c->r[6]);
+                c->r[0] = (c->r[0] & 0xFFFFFF00u) | (uint32_t)v;
+                pc += 2u;
+            } else {
+                int8_t d = (int8_t)igi2_rd8(pc + 2u);
+                uint8_t v = igi2_rd8((uint32_t)((int32_t)c->r[6] + (int32_t)d));
+                c->r[0] = (c->r[0] & 0xFFFFFF00u) | (uint32_t)v;
+                pc += 3u;
+            }
+        } else if (b0 == 0x88u) {
+            uint8_t b1 = igi2_rd8(pc + 1u);
+            if (b1 == 0x07u) {
+                igi2_wr8(c->r[7], (uint8_t)(c->r[0] & 0xFFu));
+                pc += 2u;
+            } else {
+                int8_t d = (int8_t)igi2_rd8(pc + 2u);
+                igi2_wr8((uint32_t)((int32_t)c->r[7] + (int32_t)d), (uint8_t)(c->r[0] & 0xFFu));
+                pc += 3u;
+            }
+        } else if (b0 == 0x8Bu) {
+            uint8_t b1 = igi2_rd8(pc + 1u);
+            if (b1 == 0x45u) {
+                c->r[0] = igi2_rd32(c->r[5] + 8u);
+                pc += 3u;
+            } else {
+                c->r[4] = c->r[5];
+                pc += 2u;
+            }
+        } else if (b0 == 0xEB) {
+            int8_t rel = (int8_t)igi2_rd8(pc + 1u);
+            pc = (uint32_t)((int32_t)pc + 2 + (int32_t)rel);
+        } else if (b0 == 0xFCu || b0 == 0x90u) {
+            pc += 1u;
+        } else if (b0 == 0x5Eu) {
+            c->r[6] = igi2_rd32(c->r[4]); c->r[4] += 4u; pc += 1u;
+        } else if (b0 == 0x5Fu) {
+            c->r[7] = igi2_rd32(c->r[4]); c->r[4] += 4u; pc += 1u;
+        } else if (b0 == 0x5Du) {
+            c->r[5] = igi2_rd32(c->r[4]); c->r[4] += 4u; pc += 1u;
+        } else if (b0 == 0xC9u) {
+            c->r[4] = c->r[5];
+            c->r[5] = igi2_rd32(c->r[4]);
+            c->r[4] += 4u;
+            pc += 1u;
+        } else if (b0 == 0xC3u) {
+            c->r[4] += 4u; /* pop return address */
+            return 1;
+        }
+    }
+    return 1;
+}
+
 /* ---- Indirect Call / Jump Dispatchers ---- */
 static uint32_t g_icall_null_n = 0u;
 static uint32_t g_seen_null_ret[16];
@@ -522,6 +626,10 @@ void rt_dispatch(Ctx *c, uint32_t target) {
                 log_x86_bytes("ESP_DROP_FN", target, 64u);
             }
         }
+        return;
+    }
+
+    if (try_exec_msvc_memcpy_tail(c, target)) {
         return;
     }
 
