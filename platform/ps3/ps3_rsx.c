@@ -122,6 +122,8 @@ typedef struct {
     u32        vram_offset;
     u32        width, height, pitch;
     u32        d3dfmt;
+    u32        sample_argb;
+    u32        alpha_nz;
     gcmTexture gcm_tex;
 } RsxTex;
 
@@ -589,6 +591,19 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
     rt->pitch  = pitch;
     rt->d3dfmt = d3dfmt;
     rt->used   = 1;
+    rt->sample_argb = 0u;
+    rt->alpha_nz = 0u;
+    if (d3dfmt != D3DFMT_DXT1 && d3dfmt != D3DFMT_DXT3 && d3dfmt != D3DFMT_DXT5 && w > 0u && h > 0u) {
+        const uint32_t *px = (const uint32_t *)pixels;
+        uint32_t npix = w * h;
+        rt->sample_argb = px[(h / 2u) * w + (w / 2u)];
+        uint32_t step = (npix > 256u) ? (npix / 256u) : 1u;
+        for (uint32_t i = 0; i < npix; i += step) {
+            if ((px[i] >> 24) > 8u) rt->alpha_nz++;
+        }
+    } else {
+        rt->alpha_nz = 256u;
+    }
     g_diag_tex_uploads++;
     if (g_diag_tex_uploads == 1u && w > 0u && h > 0u && d3dfmt != D3DFMT_DXT1 && d3dfmt != D3DFMT_DXT3 && d3dfmt != D3DFMT_DXT5) {
         const uint32_t *px = (const uint32_t *)pixels;
@@ -687,11 +702,12 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         }
     }
 
-    /* Bind Texture 0 (or 1x1 white fallback if untextured) */
+    /* Bind Texture 0 (or 1x1 white fallback if untextured or D3DTSS_COLOROP == D3DTOP_DISABLE) */
     int32_t t0 = st->bound_tex[0];
-    const gcmTexture *tex = (t0 >= 0 && t0 < D3D8_MAX_TEXTURES && g_rsx_texs[t0].used)
-                            ? &g_rsx_texs[t0].gcm_tex
-                            : &g_white_tex.gcm_tex;
+    uint32_t cop0 = st->tss[0][1];
+    uint32_t aop0 = st->tss[0][4];
+    int use_tex0 = (t0 >= 0 && t0 < D3D8_MAX_TEXTURES && g_rsx_texs[t0].used && cop0 != 1u);
+    const gcmTexture *tex = use_tex0 ? &g_rsx_texs[t0].gcm_tex : &g_white_tex.gcm_tex;
     rsxLoadTexture(g_ctx, 0u, tex);
     rsxTextureControl(g_ctx, 0u, GCM_TRUE, 0u, 12u << 8, 0u);
     rsxTextureFilter(g_ctx, 0u, 0u, RSX_TEX_LINEAR, RSX_TEX_LINEAR, RSX_TEX_CONV_QUINCUNX);
@@ -715,6 +731,21 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                       (double)out[0].x, (double)out[0].y, (double)out[0].z,
                       (double)out[0].r, (double)out[0].g, (double)out[0].b, (double)out[0].a,
                       (double)out[0].u, (double)out[0].v, (unsigned)cull, (unsigned)bl_en);
+        }
+        if (g_frame_count == 300u && g_frame_draws <= 32u) {
+            uint32_t tw = (t0 >= 0 && t0 < D3D8_MAX_TEXTURES && g_rsx_texs[t0].used) ? g_rsx_texs[t0].width : 0u;
+            uint32_t th = (t0 >= 0 && t0 < D3D8_MAX_TEXTURES && g_rsx_texs[t0].used) ? g_rsx_texs[t0].height : 0u;
+            uint32_t anz = (t0 >= 0 && t0 < D3D8_MAX_TEXTURES && g_rsx_texs[t0].used) ? g_rsx_texs[t0].alpha_nz : 0u;
+            uint32_t sargb = (t0 >= 0 && t0 < D3D8_MAX_TEXTURES && g_rsx_texs[t0].used) ? g_rsx_texs[t0].sample_argb : 0u;
+            igi2_logf("MENU_DRAW", "#%u nv=%u rhw=%u t0=%d(%ux%u anz=%u c=0x%08X) v0=(%.2f,%.2f,%.2f) col=(%.2f,%.2f,%.2f,%.2f) uv=(%.2f,%.2f) bl=%u(%u,%u) at=%u(%u,%u) cop=%u aop=%u",
+                      (unsigned)g_frame_draws, (unsigned)draw_verts, (unsigned)verts[0].is_rhw,
+                      (int)t0, (unsigned)tw, (unsigned)th, (unsigned)anz, (unsigned)sargb,
+                      (double)out[0].x, (double)out[0].y, (double)out[0].z,
+                      (double)out[0].r, (double)out[0].g, (double)out[0].b, (double)out[0].a,
+                      (double)out[0].u, (double)out[0].v,
+                      (unsigned)bl_en, (unsigned)st->rs[D3DRS_SRCBLEND], (unsigned)st->rs[D3DRS_DESTBLEND],
+                      (unsigned)at_en, (unsigned)st->rs[D3DRS_ALPHAFUNC], (unsigned)(st->rs[D3DRS_ALPHAREF] & 0xFFu),
+                      (unsigned)cop0, (unsigned)aop0);
         }
     }
 
