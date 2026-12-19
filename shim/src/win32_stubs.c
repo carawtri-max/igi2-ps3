@@ -62,7 +62,7 @@ static uint32_t g_wndproc_va = 0;
 
 /* Coalescing best-fit free-list allocator over guest_virt_alloc()
  * Reuses freed Win32 + D3D8 guest-RAM blocks so PS3 stays well under the 170 MB LV2 ceiling. */
-#define MAX_HEAP_TRACK 8192
+#define MAX_HEAP_TRACK 32768
 typedef struct {
     uint32_t va;
     uint32_t cap;   /* 16-byte aligned capacity */
