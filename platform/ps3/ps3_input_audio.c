@@ -13,6 +13,7 @@
 #include <sys/systime.h>
 
 /* ---- External Shim Hooks ---- */
+extern void igi2_logf(const char *tag, const char *fmt, ...);
 extern void mss32_mix_block(float *out_lr, uint32_t frames);
 extern void dinput8_set_key(uint8_t dik_code, int down);
 extern void dinput8_add_mouse_delta(int32_t dx, int32_t dy, int32_t dz);
@@ -48,12 +49,16 @@ static void ps3_audio_thread(void *arg) {
     (void)arg;
     u32 last_block = 0xFFFFFFFFu;
     float *ring = (float *)(uintptr_t)g_audio_cfg.audioDataStart;
-    volatile u32 *read_idx_ptr = (volatile u32 *)(uintptr_t)g_audio_cfg.readIndex;
+    /* CRITICAL PS3 BIG-ENDIAN FIX:
+     * PSL1GHT audioPortConfig.readIndex points to a 64-bit u64 counter!
+     * Reading it as volatile u32* on big-endian PPU read the upper 32 bits
+     * (always 0), stalling the audio thread after block 1 forever! */
+    volatile u64 *read_idx_ptr = (volatile u64 *)(uintptr_t)g_audio_cfg.readIndex;
     const u32 num_blocks = (u32)(g_audio_cfg.numBlocks ? g_audio_cfg.numBlocks : AUDIO_BLOCK_8);
 
     while (g_audio_running) {
-        u32 cur_read = *read_idx_ptr;
-        u32 write_blk = (cur_read + 1u) % num_blocks;
+        u32 cur_read = (u32)(*read_idx_ptr);
+        u32 write_blk = (cur_read + 2u) % num_blocks;
         if (write_blk != last_block) {
             last_block = write_blk;
             float *dst = ring + (size_t)write_blk * AUDIO_BLOCK_SAMPLES * 2u;
@@ -66,7 +71,11 @@ static void ps3_audio_thread(void *arg) {
 
 void ps3_audio_init(void) {
     if (g_audio_running) return;
-    if (audioInit() != 0) return;
+    s32 rc = audioInit();
+    if (rc != 0) {
+        igi2_logf("AUD", "audioInit failed rc=0x%08X", (unsigned)rc);
+        return;
+    }
 
     audioPortParam ap;
     memset(&ap, 0, sizeof(ap));
@@ -75,12 +84,26 @@ void ps3_audio_init(void) {
     ap.attrib      = 0;
     ap.level       = 1.0f;
 
-    if (audioPortOpen(&ap, &g_audio_port) != 0) return;
-    if (audioGetPortConfig(g_audio_port, &g_audio_cfg) != 0) return;
-    if (audioPortStart(g_audio_port) != 0) return;
+    rc = audioPortOpen(&ap, &g_audio_port);
+    if (rc != 0) {
+        igi2_logf("AUD", "audioPortOpen failed rc=0x%08X", (unsigned)rc);
+        return;
+    }
+    rc = audioGetPortConfig(g_audio_port, &g_audio_cfg);
+    if (rc != 0) {
+        igi2_logf("AUD", "audioGetPortConfig failed rc=0x%08X", (unsigned)rc);
+        return;
+    }
+    rc = audioPortStart(g_audio_port);
+    if (rc != 0) {
+        igi2_logf("AUD", "audioPortStart failed rc=0x%08X", (unsigned)rc);
+        return;
+    }
 
     g_audio_running = 1;
     sysThreadCreate(&g_audio_tid, ps3_audio_thread, NULL, 500, 0x10000, 0, "igi2_audio");
+    igi2_logf("AUD", "PS3 cellAudio 48kHz stereo started (port=%u blocks=%u)",
+              (unsigned)g_audio_port, (unsigned)g_audio_cfg.numBlocks);
 }
 
 void ps3_audio_shutdown(void) {
