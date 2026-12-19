@@ -1,6 +1,6 @@
 /*
  * platform/ps3/ps3_input_audio.c
- * PS3 Hardware Clock (Anti-Slow-Mo) + High-Priority 48kHz Audio Thread + USB KBM & DS3 Input
+ * PS3 Hardware Clock (Anti-Slow-Mo) + Glitch-Free 48kHz Audio Thread + USB KBM & DS3 Input
  */
 
 #include <stdint.h>
@@ -47,23 +47,24 @@ static sys_ppu_thread_t g_audio_tid     = 0;
 
 static void ps3_audio_thread(void *arg) {
     (void)arg;
-    u32 last_block = 0xFFFFFFFFu;
     float *ring = (float *)(uintptr_t)g_audio_cfg.audioDataStart;
-    /* CRITICAL PS3 BIG-ENDIAN FIX:
-     * PSL1GHT audioPortConfig.readIndex points to a 64-bit u64 counter!
-     * Reading it as volatile u32* on big-endian PPU read the upper 32 bits
-     * (always 0), stalling the audio thread after block 1 forever! */
+    /* PSL1GHT audioPortConfig.readIndex points to a 64-bit u64 counter on big-endian PPU */
     volatile u64 *read_idx_ptr = (volatile u64 *)(uintptr_t)g_audio_cfg.readIndex;
     const u32 num_blocks = (u32)(g_audio_cfg.numBlocks ? g_audio_cfg.numBlocks : AUDIO_BLOCK_8);
+    u32 next_write = ((u32)(*read_idx_ptr) + 2u) % num_blocks;
 
     while (g_audio_running) {
-        u32 cur_read = (u32)(*read_idx_ptr);
-        u32 write_blk = (cur_read + 2u) % num_blocks;
-        if (write_blk != last_block) {
-            last_block = write_blk;
-            float *dst = ring + (size_t)write_blk * AUDIO_BLOCK_SAMPLES * 2u;
+        u32 cur_read = (u32)(*read_idx_ptr) % num_blocks;
+        /* Keep 2 blocks filled ahead of hardware read pointer; never skip missed blocks */
+        u32 target = (cur_read + 3u) % num_blocks;
+        u32 filled = 0u;
+        while (next_write != target && filled < num_blocks) {
+            float *dst = ring + (size_t)next_write * AUDIO_BLOCK_SAMPLES * 2u;
             mss32_mix_block(dst, AUDIO_BLOCK_SAMPLES);
-        } else {
+            next_write = (next_write + 1u) % num_blocks;
+            filled++;
+        }
+        if (filled == 0u) {
             sysUsleep(1000); /* 1 ms sleep, zero CPU waste */
         }
     }
@@ -94,6 +95,13 @@ void ps3_audio_init(void) {
         igi2_logf("AUD", "audioGetPortConfig failed rc=0x%08X", (unsigned)rc);
         return;
     }
+
+    /* Zero the entire audio ring buffer before starting DMA playback */
+    if (g_audio_cfg.audioDataStart && g_audio_cfg.numBlocks) {
+        size_t ring_bytes = (size_t)g_audio_cfg.numBlocks * AUDIO_BLOCK_SAMPLES * 2u * sizeof(float);
+        memset((void *)(uintptr_t)g_audio_cfg.audioDataStart, 0, ring_bytes);
+    }
+
     rc = audioPortStart(g_audio_port);
     if (rc != 0) {
         igi2_logf("AUD", "audioPortStart failed rc=0x%08X", (unsigned)rc);
