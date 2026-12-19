@@ -1,3 +1,4 @@
+#define _DEFAULT_SOURCE 1
 /*
  * platform/ps3/ps3_rsx.c
  * Direct RSX 720p Triple-Buffered Hardware Renderer for I.G.I.-2: Covert Strike (PS3)
@@ -18,6 +19,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#include <unistd.h>
 #include <rsx/rsx.h>
 #include <sysutil/video.h>
 #include <sysutil/sysutil.h>
@@ -147,6 +149,14 @@ static int                 g_shaders_ready = 0;
 static void               *g_vring_ptr = NULL;
 static u32                 g_vring_off = 0;
 static u32                 g_vring_cursor = 0;
+static int                 g_first_flip = 1;
+#define RSX_VRING_SLICE    ((RSX_VRING_BYTES / RSX_NUM_BUFS) & ~127u)
+
+static inline void rsx_mem_barrier(void) {
+#if defined(__PPU__) || defined(__powerpc__) || defined(__powerpc64__)
+    __asm__ volatile("eieio" ::: "memory");
+#endif
+}
 
 static RsxTex              g_white_tex;
 
@@ -361,6 +371,7 @@ static void rsx_init_shaders_and_ring(void) {
         g_fp_vram = rsxMemalign(64u, fp_size);
         if (g_fp_vram) {
             memcpy(g_fp_vram, fp_ucode, fp_size);
+            rsx_mem_barrier();
             rsxAddressToOffset(g_fp_vram, &g_fp_offset);
             rsxLoadVertexProgram(g_ctx, g_vp, g_vp_ucode);
             rsxLoadFragmentProgramLocation(g_ctx, g_fp, g_fp_offset, GCM_LOCATION_RSX);
@@ -482,6 +493,7 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
     rt->vram_ptr = rsxMemalign(128u, byte_size);
     if (!rt->vram_ptr) return;
     memcpy(rt->vram_ptr, pixels, byte_size);
+    rsx_mem_barrier();
     rsxAddressToOffset(rt->vram_ptr, &rt->vram_offset);
 
     u8 gcm_fmt = (u8)(0x85u | 0x20u);
@@ -591,13 +603,14 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     if (draw_verts < 3u) return;
 
     u32 need_bytes = draw_verts * (u32)sizeof(RsxGpuVert);
-    if (need_bytes >= RSX_VRING_BYTES) return;
-    if (g_vring_cursor + need_bytes > RSX_VRING_BYTES) {
+    if (need_bytes >= RSX_VRING_SLICE) return;
+    if (g_vring_cursor + need_bytes > RSX_VRING_SLICE) {
         g_vring_cursor = 0;
     }
 
-    u32 base_off = g_vring_off + g_vring_cursor;
-    RsxGpuVert *out = (RsxGpuVert *)((uint8_t *)g_vring_ptr + g_vring_cursor);
+    u32 slice_off = (u32)g_cur_buf * RSX_VRING_SLICE;
+    u32 base_off = g_vring_off + slice_off + g_vring_cursor;
+    RsxGpuVert *out = (RsxGpuVert *)((uint8_t *)g_vring_ptr + slice_off + g_vring_cursor);
     g_vring_cursor = (g_vring_cursor + need_bytes + 15u) & ~15u;
 
     if (indices) {
@@ -627,7 +640,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         wrap_st = RSX_TEX_WRAP_CLAMP; /* NPOT linear textures on RSX require CLAMP_TO_EDGE */
     }
     rsxTextureWrapMode(g_ctx, 0u, wrap_st, wrap_st,
-                       RSX_TEX_WRAP_CLAMP, 0u, 1u, 0u);
+                       RSX_TEX_WRAP_CLAMP, 0u, 0u, 0u);
 
     {
         static int s_fdraw_logged = 0;
@@ -649,12 +662,22 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     rsxBindVertexArrayAttrib(g_ctx, 3u, 0u, base_off + 16u, stride, 4u, RSX_VTX_F32, GCM_LOCATION_RSX);
     rsxBindVertexArrayAttrib(g_ctx, 8u, 0u, base_off + 32u, stride, 2u, RSX_VTX_F32, GCM_LOCATION_RSX);
 
+    rsx_mem_barrier();
     rsxInvalidateVertexCache(g_ctx);
     rsxDrawVertexArray(g_ctx, rsx_prim, 0u, draw_verts);
 }
 
 static void rsx_on_present(void) {
     if (!g_rsx_ready) return;
+    if (!g_first_flip) {
+        u32 wait_loops = 0;
+        while (gcmGetFlipStatus() != 0 && wait_loops < 2500u) {
+            usleep(200);
+            wait_loops++;
+        }
+    }
+    g_first_flip = 0;
+    gcmResetFlipStatus();
     gcmSetFlip(g_ctx, g_cur_buf);
     rsxFlushBuffer(g_ctx);
     gcmSetWaitFlip(g_ctx);
