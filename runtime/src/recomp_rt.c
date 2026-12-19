@@ -982,6 +982,56 @@ void rt_unimplemented(Ctx *c, uint32_t eip, const char *insn) {
         c->r[4] += 8u;                     /* pop ebp + ret */
         return;
     }
+    if (eip == 0x0065F07Du || eip == 0x0065F0CDu || eip == 0x0065F11Du) {
+        /* MSVC CRT strspn (0x0065F060), strcspn (0x0065F0B0), strpbrk (0x0065F100):
+         * Prologue: push ebp; mov ebp,esp; push esi; xor eax,eax; 8x push eax (32B bitmap).
+         * Args: [ebp+8] = str, [ebp+12] = ctrl. Callee-saved: [ebp-4] = esi. __cdecl (ret). */
+        uint32_t bp      = c->r[5];
+        uint32_t str_va  = igi2_rd32(bp + 8u);
+        uint32_t ctrl_va = igi2_rd32(bp + 12u);
+        uint8_t  map[256];
+        memset(map, 0, sizeof(map));
+        if (ctrl_va) {
+            for (uint32_t i = 0; i < 65536u; i++) {
+                uint8_t ch = igi2_rd8(ctrl_va + i);
+                if (ch == 0u) break;
+                map[ch] = 1u;
+            }
+        }
+        uint32_t res = 0u;
+        if (str_va) {
+            if (eip == 0x0065F07Du) {
+                /* strspn: count leading chars in str that ARE in ctrl */
+                while (res < 0x1000000u) {
+                    uint8_t ch = igi2_rd8(str_va + res);
+                    if (ch == 0u || !map[ch]) break;
+                    res++;
+                }
+            } else if (eip == 0x0065F0CDu) {
+                /* strcspn: count leading chars in str that are NOT in ctrl */
+                while (res < 0x1000000u) {
+                    uint8_t ch = igi2_rd8(str_va + res);
+                    if (ch == 0u || map[ch]) break;
+                    res++;
+                }
+            } else {
+                /* strpbrk: pointer to first char in str that IS in ctrl, or NULL */
+                for (uint32_t i = 0; i < 0x1000000u; i++) {
+                    uint8_t ch = igi2_rd8(str_va + i);
+                    if (ch == 0u) break;
+                    if (map[ch]) {
+                        res = str_va + i;
+                        break;
+                    }
+                }
+            }
+        }
+        c->r[0] = res;                     /* eax = result */
+        c->r[6] = igi2_rd32(bp - 4u);      /* pop esi */
+        c->r[5] = igi2_rd32(bp);           /* pop ebp */
+        c->r[4] = bp + 8u;                 /* unwind frame + pop return address */
+        return;
+    }
 }
 
 void rt_x87_mismatch(Ctx *c, uint32_t addr, uint32_t expect) {
