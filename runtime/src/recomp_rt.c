@@ -12,16 +12,37 @@
 #include <setjmp.h>
 
 #define IGI2_BOOT_LOG_PATH "/dev_hdd0/game/IGI200000/USRDIR/igi2_boot.log"
+static FILE    *g_log_fp = NULL;
+static char     g_log_buf[16384];
+static uint32_t g_log_lines = 0;
+
+static int log_tag_urgent(const char *tag) {
+    if (!tag) return 0;
+    return (tag[0] == 'I' && tag[1] == 'C') || /* ICALL_* */
+           (tag[0] == 'E' && tag[1] == 'S') || /* ESP_* */
+           (tag[0] == 'U' && tag[1] == 'N') || /* UNIMP_* */
+           (tag[0] == 'M' && (tag[1] == 'S' || tag[1] == 'E')) || /* MSGBOX / MEM / MSS */
+           (tag[0] == 'N' && tag[1] == 'O') || /* NORETURN */
+           (tag[0] == 'B' && tag[1] == 'O') || /* BOOT */
+           (tag[0] == 'P' && tag[1] == 'E');   /* PERF */
+}
+
 void igi2_logf(const char *tag, const char *fmt, ...) {
-    FILE *fp = fopen(IGI2_BOOT_LOG_PATH, "a");
+    if (!g_log_fp) {
+        g_log_fp = fopen(IGI2_BOOT_LOG_PATH, "a");
+        if (g_log_fp) setvbuf(g_log_fp, g_log_buf, _IOFBF, sizeof(g_log_buf));
+    }
     va_list ap;
-    if (fp) {
-        fprintf(fp, "[%s] ", tag ? tag : "IGI2");
+    if (g_log_fp) {
+        fprintf(g_log_fp, "[%s] ", tag ? tag : "IGI2");
         va_start(ap, fmt);
-        vfprintf(fp, fmt, ap);
+        vfprintf(g_log_fp, fmt, ap);
         va_end(ap);
-        fputc('\n', fp);
-        fclose(fp);
+        fputc('\n', g_log_fp);
+        g_log_lines++;
+        if (log_tag_urgent(tag) || (g_log_lines & 31u) == 0u) {
+            fflush(g_log_fp);
+        }
     }
     printf("[%s] ", tag ? tag : "IGI2");
     va_start(ap, fmt);
@@ -42,6 +63,7 @@ static uint32_t g_di8_trace_n = 0;
 static int      g_seen_begin_scene = 0;
 static uint32_t g_post_bs_trace_n = 0;
 static uint32_t g_esp_jump_n = 0;
+static uint32_t g_esp_drop_n = 0;
 static int g_in_44e310 = 0;
 #define MAX_COM_TRACE 200u
 
@@ -459,6 +481,17 @@ void rt_dispatch(Ctx *c, uint32_t target) {
                       (unsigned)esp_before, (unsigned)esp_after,
                       (unsigned)c->r[5], (unsigned)c->r[0], (unsigned)c->r[3], (unsigned)c->r[7]);
         }
+        if (esp_before >= 0x09100000u && esp_after < 0x09100000u && g_esp_drop_n < 8u) {
+            g_esp_drop_n++;
+            igi2_logf("ESP_DROP",
+                      "#%u target=0x%08X ret=0x%08X esp:0x%08X->0x%08X ebp=0x%08X eax=0x%08X ebx=0x%08X esi=0x%08X edi=0x%08X",
+                      (unsigned)g_esp_drop_n, (unsigned)target, (unsigned)ret_va,
+                      (unsigned)esp_before, (unsigned)esp_after,
+                      (unsigned)c->r[5], (unsigned)c->r[0], (unsigned)c->r[3], (unsigned)c->r[6], (unsigned)c->r[7]);
+            if (target >= 0x00400000u && target < 0x00800000u) {
+                log_x86_bytes("ESP_DROP_FN", target, 64u);
+            }
+        }
         return;
     }
 
@@ -477,8 +510,16 @@ void rt_dispatch(Ctx *c, uint32_t target) {
                   (unsigned)igi2_rd32(esp_now + 16u), (unsigned)igi2_rd32(esp_now + 20u),
                   (unsigned)igi2_rd32(target + 0u),   (unsigned)igi2_rd32(target + 4u),
                   (unsigned)igi2_rd32(target + 8u),   (unsigned)igi2_rd32(target + 12u));
-        if (ret_va >= 0x00400040u && ret_va < 0x00800000u) {
+        if (ret_va >= 0x00400080u && ret_va < 0x00800000u) {
             log_x86_bytes("ICALL_RET", ret_va - 24u, 32u);
+            if (esp_now < 0x09100000u) {
+                log_x86_bytes("ICALL_PRE", ret_va - 96u, 72u);
+                igi2_logf("ICALL_DUMP", "m0=%08X %08X %08X %08X | tbl=%08X %08X %08X %08X",
+                          (unsigned)igi2_rd32(0x00000000u), (unsigned)igi2_rd32(0x00000004u),
+                          (unsigned)igi2_rd32(0x00000014u), (unsigned)igi2_rd32(0x0000002Cu),
+                          (unsigned)igi2_rd32(0x084D5A68u), (unsigned)igi2_rd32(0x084D5A80u),
+                          (unsigned)igi2_rd32(0x084D5A98u), (unsigned)igi2_rd32(0x084D5AB0u));
+            }
         }
     }
     c->r[4] += 4u; /* pop return address */
@@ -569,6 +610,17 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
                       (unsigned)esp, (unsigned)esp_after,
                       (unsigned)c->r[5], (unsigned)(res & 0xFFFFFFFFu), (unsigned)c->r[3], (unsigned)c->r[7]);
         }
+        if (esp >= 0x09100000u && esp_after < 0x09100000u && g_esp_drop_n < 8u) {
+            g_esp_drop_n++;
+            igi2_logf("ESP_DROP",
+                      "#%u target=0x%08X ret=0x%08X esp:0x%08X->0x%08X ebp=0x%08X eax=0x%08X ebx=0x%08X esi=0x%08X edi=0x%08X",
+                      (unsigned)g_esp_drop_n, (unsigned)target, (unsigned)ret_va,
+                      (unsigned)esp, (unsigned)esp_after,
+                      (unsigned)c->r[5], (unsigned)(res & 0xFFFFFFFFu), (unsigned)c->r[3], (unsigned)c->r[6], (unsigned)c->r[7]);
+            if (target >= 0x00400000u && target < 0x00800000u) {
+                log_x86_bytes("ESP_DROP_FN", target, 64u);
+            }
+        }
         return res;
     }
     if (target < IAT_THUNK_BASE) {
@@ -602,6 +654,17 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
                           (unsigned)g_esp_jump_n, (unsigned)target, (unsigned)ret_va,
                           (unsigned)esp, (unsigned)esp_after,
                           (unsigned)c->r[5], (unsigned)(res & 0xFFFFFFFFu), (unsigned)c->r[3], (unsigned)c->r[7]);
+            }
+            if (esp >= 0x09100000u && esp_after < 0x09100000u && g_esp_drop_n < 8u) {
+                g_esp_drop_n++;
+                igi2_logf("ESP_DROP",
+                          "#%u target=0x%08X ret=0x%08X esp:0x%08X->0x%08X ebp=0x%08X eax=0x%08X ebx=0x%08X esi=0x%08X edi=0x%08X",
+                          (unsigned)g_esp_drop_n, (unsigned)target, (unsigned)ret_va,
+                          (unsigned)esp, (unsigned)esp_after,
+                          (unsigned)c->r[5], (unsigned)(res & 0xFFFFFFFFu), (unsigned)c->r[3], (unsigned)c->r[6], (unsigned)c->r[7]);
+                if (target >= 0x00400000u && target < 0x00800000u) {
+                    log_x86_bytes("ESP_DROP_FN", target, 64u);
+                }
             }
             return res;
         }
