@@ -304,7 +304,7 @@ jobs:
           fi
           ls -lh recomp_cache/libigi2_recomp.a
 
-      - name: Compile RSX Shaders (NV40 asm + verify 32B FP)
+      - name: Compile RSX Shaders (Cg + NV40 asm + verify num_insn>=2)
         run: |
           set -e
           export PS3DEV=/opt/ps3dk-src/stage/ps3dev
@@ -314,43 +314,51 @@ jobs:
           import os, struct, subprocess, sys
 
           cgcomp = os.path.join(os.environ["PS3DEV"], "bin", "cgcomp")
+
+          # Candidate list: (name, flags, source)
+          # 1) Try high-level Cg first (no -a flag) so cgcomp compiles tex2D() natively
+          # 2) Then try NV40 FP2.0 / ARBfp1.0 assembly variants with -a
           candidates = [
-              ("repo_file", open("shaders/igi2_fp.fcg").read()),
-              ("fp20_tex_mulr_r0",
+              ("cg_hl_tex2d", ["-f"],
+               "void main(float4 color : COLOR0, float2 uv : TEXCOORD0, uniform sampler2D tex : TEXUNIT0, out float4 oColor : COLOR) {\n    oColor = tex2D(tex, uv) * color;\n}\n"),
+              ("fp20_tex_mulr_r0", ["-f", "-a"],
                "!!FP2.0\nTEX R0, f[TEX0], TEX0, 2D;\nMULR R0, R0, f[COL0];\nEND\n"),
-              ("fp20_tex_mul_r0",
+              ("fp20_tex_mul_r0", ["-f", "-a"],
                "!!FP2.0\nTEX R0, f[TEX0], TEX0, 2D;\nMUL R0, R0, f[COL0];\nEND\n"),
-              ("fp20_texr_mulr_ocol",
-               "!!FP2.0\nTEXR R0, f[TEX0], TEX0, 2D;\nMULR o[COLR], R0, f[COL0];\nEND\n"),
-              ("fp20_arbfp_nv",
-               "!!ARBfp1.0\nOPTION NV_fragment_program2;\nTEMP R0;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nMULR result.color, R0, fragment.color.primary;\nEND\n"),
-              ("fp20_cgc_fp40",
-               "!!FP2.0\n#profile fp40\n#var float4 col : $vin.COLOR0 : COL0 : 0 : 1\n#var float2 uv : $vin.TEXCOORD0 : TEX0 : 1 : 1\n#var sampler2D tex : TEXUNIT0 : texunit 0 : 2 : 1\n#var float4 main : $vout.COLOR : COL : -1 : 1\nTEX   R0, f[TEX0].xyxx, TEX0, 2D;\nMULR  o[COLR], R0, f[COL0];\nEND\n"),
-              ("fp20_tex_mov_mul",
+              ("fp20_tex_mulr_ocol", ["-f", "-a"],
+               "!!FP2.0\nTEX R0, f[TEX0], TEX0, 2D;\nMULR o[COLR], R0, f[COL0];\nEND\n"),
+              ("fp20_tex_mov_mul", ["-f", "-a"],
                "!!FP2.0\nTEX R0, f[TEX0], TEX0, 2D;\nMOV R1, f[COL0];\nMULR o[COLR], R0, R1;\nEND\n"),
+              ("fp20_cgc_fp40", ["-f", "-a"],
+               "!!FP2.0\n#profile fp40\n#var float4 col : $vin.COLOR0 : COL0 : 0 : 1\n#var float2 uv : $vin.TEXCOORD0 : TEX0 : 1 : 1\n#var sampler2D tex : TEXUNIT0 : texunit 0 : 2 : 1\n#var float4 main : $vout.COLOR : COL : -1 : 1\nTEX   R0, f[TEX0].xyxx, TEX0, 2D;\nMULR  o[COLR], R0, f[COL0];\nEND\n"),
+              ("arbfp_nv", ["-f", "-a"],
+               "!!ARBfp1.0\nOPTION NV_fragment_program2;\nTEMP R0;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nMUL result.color, R0, fragment.color.primary;\nEND\n"),
+              ("repo_file", ["-f", "-a"],
+               open("shaders/igi2_fp.fcg").read()),
           ]
 
           chosen = None
-          for name, src in candidates:
+          for name, flags, src in candidates:
               tmp_src = f"build/test_{name}.fcg"
               tmp_out = f"build/test_{name}.fpo"
               open(tmp_src, "w").write(src)
-              r = subprocess.run([cgcomp, "-f", "-a", tmp_src, tmp_out], capture_output=True, text=True)
+              r = subprocess.run([cgcomp] + flags + [tmp_src, tmp_out], capture_output=True, text=True)
               if r.returncode != 0 or not os.path.exists(tmp_out):
                   print(f"[FP_TEST] {name}: rc={r.returncode} err={r.stderr.strip()}")
                   continue
               data = open(tmp_out, "rb").read()
-              # PSL1GHT rsxFragmentProgram header: u16 magic, u16 num_regs, u32 num_insn, u32 ucode_off ...
+              # PSL1GHT rsxFragmentProgram: u16 magic, u16 num_regs, u32 num_insn, u32 ucode_off ...
+              # rsxFragmentProgramGetUCode returns size = num_insn * 16!
               num_insn = struct.unpack(">I", data[4:8])[0] if len(data) >= 8 else 0
               ucode_off = struct.unpack(">I", data[8:12])[0] if len(data) >= 12 else 0
-              ucode_sz = len(data) - ucode_off if ucode_off and ucode_off < len(data) else 0
-              print(f"[FP_TEST] {name}: file={len(data)}B num_insn={num_insn} ucode_off={ucode_off} ucode_sz={ucode_sz}B hex={data.hex()}")
-              if chosen is None and ucode_sz >= 32:
+              ucode_hex = data[ucode_off:ucode_off + num_insn * 16].hex() if ucode_off + num_insn * 16 <= len(data) else ""
+              print(f"[FP_TEST] {name}: file={len(data)}B num_insn={num_insn} ({num_insn*16}B) ucode_off={ucode_off} ucode={ucode_hex}")
+              if chosen is None and num_insn >= 2:
                   chosen = (name, tmp_out)
                   break
 
           if not chosen:
-              print("ERROR: No FP candidate produced >= 32B ucode! Check [FP_TEST] output above.")
+              print("ERROR: No FP candidate produced num_insn >= 2 (>=32B ucode)! Check [FP_TEST] output above.")
               sys.exit(1)
 
           print(f"[FP_SELECTED] {chosen[0]} -> build/igi2_fp.fpo")
