@@ -27,6 +27,8 @@ extern void     igi2_wr16(uint32_t addr, uint16_t val);
 extern void     igi2_wr32(uint32_t addr, uint32_t val);
 extern uint32_t guest_virt_alloc(uint32_t size);
 extern void guest_mem_release_range(uint32_t start_va, uint32_t end_va);
+extern int  guest_virt_try_rewind(uint32_t va, uint32_t cap);
+extern void guest_mem_zero(uint32_t va, uint32_t len);
 
 extern void     guest_virt_free(uint32_t addr);
 
@@ -172,7 +174,24 @@ void igi2_heap_free(uint32_t va) {
             }
         }
     }
-    if (g_heap_recs[idx].cap >= 0x100000u) {
+    if (guest_virt_try_rewind(g_heap_recs[idx].va, g_heap_recs[idx].cap)) {
+        g_heap_recs[idx].va  = 0u;
+        g_heap_recs[idx].cap = 0u;
+        /* Cascade rewind any adjacent free blocks now touching a cursor */
+        int rewound = 1;
+        while (rewound) {
+            rewound = 0;
+            for (uint32_t i = 0; i < g_heap_rec_n; i++) {
+                if (!g_heap_recs[i].used && g_heap_recs[i].cap > 0u) {
+                    if (guest_virt_try_rewind(g_heap_recs[i].va, g_heap_recs[i].cap)) {
+                        g_heap_recs[i].va  = 0u;
+                        g_heap_recs[i].cap = 0u;
+                        rewound = 1;
+                    }
+                }
+            }
+        }
+    } else if (g_heap_recs[idx].cap >= 0x100000u) {
         guest_mem_release_range(g_heap_recs[idx].va, g_heap_recs[idx].va + g_heap_recs[idx].cap);
     }
 }
@@ -182,7 +201,7 @@ static uint32_t heap_alloc_tracked(uint32_t flags, uint32_t sz) {
     uint32_t va = igi2_heap_alloc(alloc_sz);
     if (!va) return 0u;
     if (flags & 0x00000008u) { /* HEAP_ZERO_MEMORY */
-        for (uint32_t i = 0; i < alloc_sz; i++) WR8(va + i, 0u);
+        guest_mem_zero(va, alloc_sz);
     }
     return va;
 }
