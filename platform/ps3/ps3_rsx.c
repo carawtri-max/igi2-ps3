@@ -30,7 +30,7 @@ extern void     ps3_poll_input(void);
 extern uint32_t ps3_get_ticks_ms(void);
 extern void     igi2_logf(const char *tag, const char *fmt, ...);
 
-#define D3D8_MAX_TEXTURES 1024
+#define D3D8_MAX_TEXTURES 4096
 #define D3D8_MAX_STAGES   8
 #define D3D8_MAX_RS       256
 #define D3D8_MAX_TSS      32
