@@ -405,14 +405,12 @@ static void d3d8_calc_surface_layout(uint32_t fmt, uint32_t w, uint32_t h,
     }
 }
 
-static void d3d8_upload_texture_level(int32_t tid, uint32_t level) {
+static void d3d8_upload_texture_from_addr(int32_t tid, uint32_t level, uint32_t gaddr, uint32_t pitch) {
     if (tid < 0 || tid >= D3D8_MAX_TEXTURES || !g_texs[tid].used) return;
-    if (!g_backend.on_tex_upload || level >= 12) return;
+    if (!g_backend.on_tex_upload || level >= 12 || !gaddr) return;
     D3D8Tex *t = &g_texs[tid];
     uint32_t w = t->width >> level;  if (w == 0) w = 1;
     uint32_t h = t->height >> level; if (h == 0) h = 1;
-    uint32_t gaddr = t->guest_mips[level];
-    if (!gaddr) return;
 
     /* DXT1/3/5: copy raw guest block bytes directly for RSX hardware DXT */
     if (t->format == D3DFMT_DXT1 || t->format == D3DFMT_DXT3 || t->format == D3DFMT_DXT5) {
@@ -438,7 +436,7 @@ static void d3d8_upload_texture_level(int32_t tid, uint32_t level) {
         g_tex_scratch = nb;
         g_tex_cap = npix;
     }
-    uint32_t pitch = t->mip_pitch[level];
+    if (pitch == 0u) pitch = t->mip_pitch[level];
     for (uint32_t y = 0; y < h; y++) {
         uint32_t row = gaddr + y * pitch;
         uint32_t *out = g_tex_scratch + y * w;
@@ -514,6 +512,11 @@ static void d3d8_upload_texture_level(int32_t tid, uint32_t level) {
         }
     }
     g_backend.on_tex_upload(tid, level, w, h, D3DFMT_A8R8G8B8, g_tex_scratch, npix * 4u, 1);
+}
+
+static void d3d8_upload_texture_level(int32_t tid, uint32_t level) {
+    if (tid < 0 || tid >= D3D8_MAX_TEXTURES || !g_texs[tid].used || level >= 12) return;
+    d3d8_upload_texture_from_addr(tid, level, g_texs[tid].guest_mips[level], g_texs[tid].mip_pitch[level]);
 }
 
 /* ---- FVF Vertex Unpacker ---- */
@@ -1007,6 +1010,35 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             if (sid >= 0 && g_surfs[sid].parent_tex >= 0 && !g_surfs[sid].guest_data) {
                 g_surfs[sid].guest_data = d3d8_tex_ensure_mip(g_surfs[sid].parent_tex, g_surfs[sid].parent_level);
             }
+            if (sid >= 0 && did >= 0 && g_surfs[sid].guest_data && g_surfs[did].parent_tex >= 0) {
+                D3D8Surf *ss = &g_surfs[sid];
+                D3D8Surf *ds = &g_surfs[did];
+                int is_full = (a2 == 0u || a3 == 0u);
+                if (!is_full && a3 == 1u) {
+                    int32_t sx0 = (int32_t)RD32(a2 + 0u), sy0 = (int32_t)RD32(a2 + 4u);
+                    int32_t sx1 = (int32_t)RD32(a2 + 8u), sy1 = (int32_t)RD32(a2 + 12u);
+                    int32_t dx0 = a5 ? (int32_t)RD32(a5 + 0u) : sx0;
+                    int32_t dy0 = a5 ? (int32_t)RD32(a5 + 4u) : sy0;
+                    if (sx0 == 0 && sy0 == 0 && dx0 == 0 && dy0 == 0 &&
+                        (uint32_t)sx1 >= ds->width && (uint32_t)sy1 >= ds->height) {
+                        is_full = 1;
+                    }
+                }
+                if (is_full && ss->format == ds->format && ss->width == ds->width && ss->height == ds->height &&
+                    !g_texs[ds->parent_tex].mip_keep[ds->parent_level]) {
+                    uint32_t spitch = 0, ssize = 0;
+                    d3d8_calc_surface_layout(ss->format, ss->width, ss->height, &spitch, &ssize);
+                    static int s_cr_fast_logged = 0;
+                    if (!s_cr_fast_logged) {
+                        s_cr_fast_logged = 1;
+                        igi2_logf("D3D8", "FIRST CopyRects -> tex=%d lv=%u (%ux%u fmt=0x%X direct)",
+                                  (int)ds->parent_tex, (unsigned)ds->parent_level,
+                                  (unsigned)ds->width, (unsigned)ds->height, (unsigned)ds->format);
+                    }
+                    d3d8_upload_texture_from_addr(ds->parent_tex, ds->parent_level, ss->guest_data, spitch);
+                    return D3D_OK;
+                }
+            }
             if (did >= 0 && g_surfs[did].parent_tex >= 0) {
                 g_surfs[did].guest_data = d3d8_tex_ensure_mip(g_surfs[did].parent_tex, g_surfs[did].parent_level);
             }
@@ -1090,13 +1122,17 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 uint32_t lv = (st->levels < dt->levels) ? st->levels : dt->levels;
                 for (uint32_t l = 0; l < lv; l++) {
                     if (st->guest_mips[l]) {
-                        uint32_t dst_va = d3d8_tex_ensure_mip(did, l);
-                        if (dst_va) {
-                            uint32_t nbytes = (st->mip_size[l] < dt->mip_size[l]) ? st->mip_size[l] : dt->mip_size[l];
-                            for (uint32_t i = 0; i < nbytes; i++)
-                                WR8(dst_va + i, RD8(st->guest_mips[l] + i));
-                            d3d8_upload_texture_level(did, l);
-                            d3d8_tex_release_mip_staging(did, l);
+                        if (st->format == dt->format && st->width == dt->width && st->height == dt->height) {
+                            d3d8_upload_texture_from_addr(did, l, st->guest_mips[l], st->mip_pitch[l]);
+                        } else {
+                            uint32_t dst_va = d3d8_tex_ensure_mip(did, l);
+                            if (dst_va) {
+                                uint32_t nbytes = (st->mip_size[l] < dt->mip_size[l]) ? st->mip_size[l] : dt->mip_size[l];
+                                for (uint32_t i = 0; i < nbytes; i++)
+                                    WR8(dst_va + i, RD8(st->guest_mips[l] + i));
+                                d3d8_upload_texture_level(did, l);
+                                d3d8_tex_release_mip_staging(did, l);
+                            }
                         }
                     }
                 }
