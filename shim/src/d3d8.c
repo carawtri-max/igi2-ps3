@@ -21,6 +21,7 @@ extern uint32_t guest_virt_alloc(uint32_t size);
 extern uint32_t igi2_heap_alloc(uint32_t size);
 extern void     igi2_heap_free(uint32_t addr);
 extern void     igi2_logf(const char *tag, const char *fmt, ...);
+extern uint32_t ps3_get_ticks_ms(void);
 
 /* ---- Synthetic COM Thunk VA Range (0x7F100000 .. 0x7F1FFFFF) ---- */
 #define D3D8_THUNK_BASE   0x7F100000u
@@ -208,6 +209,10 @@ typedef struct {
     uint32_t parent_level;
     uint32_t guest_data;
     uint32_t pitch;
+    uint32_t lr_ret;
+    uint32_t lr_rect;
+    uint32_t lr_flags;
+    uint8_t  has_sentinel;
     int      refcount;
 } D3D8Surf;
 
@@ -460,24 +465,42 @@ static uint32_t d3d8_rect_byte_offset(uint32_t fmt, uint32_t pitch, uint32_t pRe
 }
 
 static void d3d8_log_tex_diag(const char *via, int32_t tid, uint32_t lv,
-                              uint32_t gaddr, uint32_t pitch, uint32_t extra_fmt) {
+                              uint32_t gaddr, uint32_t pitch, uint32_t extra_fmt,
+                              uint32_t cr_ret, int32_t src_sid) {
     static uint32_t s_diag_n = 0u;
     if (lv != 0u || tid < 0 || tid >= D3D8_MAX_TEXTURES) return;
-    if (s_diag_n >= 32u && tid != 0 && tid != 6 && tid != 50) return;
-    if (s_diag_n >= 40u) return;
+    if (s_diag_n >= 16u && tid != 0 && tid != 6 && tid != 50) return;
+    if (s_diag_n >= 24u) return;
     s_diag_n++;
     D3D8Tex *t = &g_texs[tid];
-    uint32_t nz = 0u;
     uint32_t sz = t->mip_size[0];
+    uint32_t w0 = gaddr ? RD32(gaddr) : 0u;
+    uint32_t mid = (gaddr && sz >= 8u) ? RD32(gaddr + (sz / 2u)) : 0u;
+    int touched = -1;
+    uint32_t lr_ret = 0u, lr_rect = 0u, lr_fl = 0u;
+    if (src_sid >= 0 && src_sid < D3D8_MAX_SURFACES) {
+        D3D8Surf *ss = &g_surfs[src_sid];
+        lr_ret = ss->lr_ret;
+        lr_rect = ss->lr_rect;
+        lr_fl = ss->lr_flags;
+        if (ss->has_sentinel) {
+            touched = (w0 != 0xCAFEBABEu || mid != 0xCAFEBABEu) ? 1 : 0;
+            if (w0 == 0xCAFEBABEu) { WR32(gaddr, 0u); w0 = 0u; }
+            if (mid == 0xCAFEBABEu && sz >= 8u) { WR32(gaddr + (sz / 2u), 0u); mid = 0u; }
+            ss->has_sentinel = 0;
+        }
+    }
+    uint32_t nz = 0u;
     uint32_t scan = (sz < 256u) ? sz : 256u;
     for (uint32_t i = 0; i < scan; i++) {
         if (RD8(gaddr + i) != 0u) nz++;
     }
-    uint32_t mid = (sz >= 8u) ? RD32(gaddr + (sz / 2u)) : 0u;
-    igi2_logf("TEX_DIAG", "#%u via=%s tid=%d %ux%u fmt=0x%X sfmt=0x%X pool=%u pitch=%u nz256=%u w0=0x%08X mid=0x%08X",
-              (unsigned)s_diag_n, via, (int)tid, (unsigned)t->width, (unsigned)t->height,
-              (unsigned)t->format, (unsigned)extra_fmt, (unsigned)t->pool, (unsigned)pitch,
-              (unsigned)nz, (unsigned)RD32(gaddr), (unsigned)mid);
+    igi2_logf("TEX_DIAG", "#%u ms=%u via=%s tid=%d %ux%u fmt=0x%X nz256=%u w0=0x%08X mid=0x%08X tch=%d cr=0x%08X lr=0x%08X rect=0x%X fl=0x%X",
+              (unsigned)s_diag_n, (unsigned)ps3_get_ticks_ms(), via, (int)tid,
+              (unsigned)t->width, (unsigned)t->height, (unsigned)t->format,
+              (unsigned)nz, (unsigned)w0, (unsigned)mid, touched,
+              (unsigned)cr_ret, (unsigned)lr_ret, (unsigned)lr_rect, (unsigned)lr_fl);
+    (void)pitch; (void)extra_fmt;
 }
 
 static void d3d8_upload_texture_from_addr(int32_t tid, uint32_t level, uint32_t gaddr, uint32_t pitch) {
@@ -1075,6 +1098,15 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             uint32_t sz = 0;
             d3d8_calc_surface_layout(sf->format, sf->width, sf->height, &sf->pitch, &sz);
             sf->guest_data = igi2_heap_alloc(sz);
+            if (slot == 27 && sf->guest_data && sz >= 8u && sf->width != 640u) {
+                static uint32_t s_sent_n = 0u;
+                if (s_sent_n < 12u) {
+                    s_sent_n++;
+                    WR32(sf->guest_data, 0xCAFEBABEu);
+                    WR32(sf->guest_data + (sz / 2u), 0xCAFEBABEu);
+                    sf->has_sentinel = 1;
+                }
+            }
             if (pp) WR32(pp, sf->guest_obj);
             return D3D_OK;
         }
@@ -1110,7 +1142,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                                   (int)ds->parent_tex, (unsigned)ds->parent_level,
                                   (unsigned)ds->width, (unsigned)ds->height, (unsigned)ds->format);
                     }
-                    d3d8_log_tex_diag("CR_FAST", ds->parent_tex, ds->parent_level, ss->guest_data, spitch, ss->format);
+                    d3d8_log_tex_diag("CR_FAST", ds->parent_tex, ds->parent_level, ss->guest_data, spitch, ss->format, RD32(esp), sid);
                     d3d8_upload_texture_from_addr(ds->parent_tex, ds->parent_level, ss->guest_data, spitch);
                     return D3D_OK;
                 }
@@ -1184,7 +1216,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                     }
                     d3d8_log_tex_diag("CR_SLOW", ds->parent_tex, ds->parent_level,
                                       g_texs[ds->parent_tex].guest_mips[ds->parent_level],
-                                      g_texs[ds->parent_tex].mip_pitch[ds->parent_level], ss->format);
+                                      g_texs[ds->parent_tex].mip_pitch[ds->parent_level], ss->format, RD32(esp), sid);
                     d3d8_upload_texture_level(ds->parent_tex, ds->parent_level);
                     d3d8_tex_release_mip_staging(ds->parent_tex, ds->parent_level);
                 }
@@ -1202,7 +1234,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 for (uint32_t l = 0; l < lv; l++) {
                     if (st->guest_mips[l]) {
                         if (st->format == dt->format && st->width == dt->width && st->height == dt->height) {
-                            d3d8_log_tex_diag("UT_FAST", did, l, st->guest_mips[l], st->mip_pitch[l], st->format);
+                            d3d8_log_tex_diag("UT_FAST", did, l, st->guest_mips[l], st->mip_pitch[l], st->format, RD32(esp), -1);
                             d3d8_upload_texture_from_addr(did, l, st->guest_mips[l], st->mip_pitch[l]);
                         } else {
                             uint32_t dst_va = d3d8_tex_ensure_mip(did, l);
@@ -1210,7 +1242,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                                 uint32_t nbytes = (st->mip_size[l] < dt->mip_size[l]) ? st->mip_size[l] : dt->mip_size[l];
                                 for (uint32_t i = 0; i < nbytes; i++)
                                     WR8(dst_va + i, RD8(st->guest_mips[l] + i));
-                                d3d8_log_tex_diag("UT_SLOW", did, l, dt->guest_mips[l], dt->mip_pitch[l], st->format);
+                                d3d8_log_tex_diag("UT_SLOW", did, l, dt->guest_mips[l], dt->mip_pitch[l], st->format, RD32(esp), -1);
                                 d3d8_upload_texture_level(did, l);
                                 d3d8_tex_release_mip_staging(did, l);
                             }
@@ -1731,7 +1763,7 @@ static uint32_t dispatch_tex(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
         case 17: /* UnlockRect(level) */
             *out_pop = 8u;
             if (id >= 0 && a1 < g_texs[id].levels) {
-                d3d8_log_tex_diag("TEX_UL", id, a1, g_texs[id].guest_mips[a1], g_texs[id].mip_pitch[a1], g_texs[id].format);
+                d3d8_log_tex_diag("TEX_UL", id, a1, g_texs[id].guest_mips[a1], g_texs[id].mip_pitch[a1], g_texs[id].format, RD32(esp), -1);
                 d3d8_upload_texture_level(id, a1);
                 d3d8_tex_release_mip_staging(id, a1);
             }
@@ -1773,6 +1805,18 @@ static uint32_t dispatch_surf(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
             }
             return (id >= 0 && g_surfs[id].refcount > 0) ? (uint32_t)g_surfs[id].refcount : 1u;
         case 3: *out_pop = 8u;  if (a1) WR32(a1, g_device_obj); return D3D_OK;
+        case 7: { /* GetContainer(riid, ppContainer) */
+            *out_pop = 12u;
+            uint32_t pp = RD32(esp + 12u);
+            if (id >= 0 && g_surfs[id].parent_tex >= 0 && pp) {
+                int32_t pt = g_surfs[id].parent_tex;
+                g_texs[pt].refcount++;
+                WR32(pp, g_texs[pt].guest_obj);
+                return D3D_OK;
+            }
+            if (pp) WR32(pp, 0u);
+            return 0x80004002u; /* E_NOINTERFACE */
+        }
         case 8: /* GetDesc */
             *out_pop = 8u;
             if (id >= 0 && a1) {
@@ -1790,6 +1834,9 @@ static uint32_t dispatch_surf(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
             *out_pop = 16u;
             if (id < 0 || !a1) return D3DERR_INVALIDCALL;
             uint32_t pRect = RD32(esp + 12u);
+            g_surfs[id].lr_ret   = RD32(esp);
+            g_surfs[id].lr_rect  = pRect;
+            g_surfs[id].lr_flags = RD32(esp + 16u);
             if (g_surfs[id].parent_tex >= 0) {
                 if (pRect != 0u) g_texs[g_surfs[id].parent_tex].mip_keep[g_surfs[id].parent_level] = 1u;
                 g_surfs[id].guest_data = d3d8_tex_ensure_mip(g_surfs[id].parent_tex, g_surfs[id].parent_level);
@@ -1805,7 +1852,7 @@ static uint32_t dispatch_surf(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
             if (id >= 0 && g_surfs[id].parent_tex >= 0) {
                 int32_t pt = g_surfs[id].parent_tex;
                 uint32_t pl = g_surfs[id].parent_level;
-                d3d8_log_tex_diag("SURF_UL", pt, pl, g_texs[pt].guest_mips[pl], g_texs[pt].mip_pitch[pl], g_texs[pt].format);
+                d3d8_log_tex_diag("SURF_UL", pt, pl, g_texs[pt].guest_mips[pl], g_texs[pt].mip_pitch[pl], g_texs[pt].format, RD32(esp), id);
                 d3d8_upload_texture_level(pt, pl);
                 d3d8_tex_release_mip_staging(pt, pl);
             }
