@@ -5,7 +5,11 @@
 #include <math.h>
 
 extern uint32_t guest_virt_alloc(uint32_t size);
-extern void igi2_logf(const char *tag, const char *fmt, ...);
+extern void     guest_mem_pin_range(uint32_t va, uint32_t len);
+extern void     guest_mem_unpin_range(uint32_t va, uint32_t len);
+extern uint8_t  guest_mem_audio_rd8(uint32_t addr);
+extern uint16_t guest_mem_audio_rd16(uint32_t addr);
+extern void     igi2_logf(const char *tag, const char *fmt, ...);
 
 static void mss_log(const char *msg) {
     igi2_logf("MSS", "%s", msg ? msg : "");
@@ -43,6 +47,8 @@ typedef struct {
     volatile uint32_t status;
     uint32_t guest_addr;
     uint32_t byte_len;
+    uint32_t pinned_addr;    /* guest RAM range currently pinned for audio thread */
+    uint32_t pinned_len;
     int16_t *host_pcm;       /* optional decoded PCM buffer (e.g. IMA ADPCM) */
     uint32_t host_frames;    /* number of frames in host_pcm */
     uint32_t host_channels;  /* 1 or 2 */
@@ -126,6 +132,18 @@ static void voice_free_host_pcm(MssVoice *v) {
         v->host_pcm = NULL;
         v->host_frames = 0u;
         v->host_channels = 0u;
+    }
+}
+
+/* Main-thread only: detach any pinned guest RAM range from a voice */
+static void voice_unpin_locked(MssVoice *v, uint32_t *out_va, uint32_t *out_len) {
+    *out_va = 0u;
+    *out_len = 0u;
+    if (v && v->pinned_len > 0u) {
+        *out_va  = v->pinned_addr;
+        *out_len = v->pinned_len;
+        v->pinned_addr = 0u;
+        v->pinned_len  = 0u;
     }
 }
 
@@ -411,6 +429,7 @@ static int stream_read_sample(MssStream *s, uint32_t byte_off, uint32_t stride, 
     return 1;
 }
 
+/* Audio-thread safe: reads only pinned RAM pages (zero page faults, zero HDD swap) */
 static void read_voice_frame(const MssVoice *v, uint32_t idx, uint32_t ch, uint32_t bps,
                              uint32_t stride, float *sl, float *sr) {
     if (v->host_pcm) {
@@ -425,11 +444,11 @@ static void read_voice_frame(const MssVoice *v, uint32_t idx, uint32_t ch, uint3
     }
     uint32_t a = v->guest_addr + idx * stride;
     if (bps == 2u) {
-        *sl = (float)(int16_t)RD16(a) * (1.0f / 32768.0f);
-        *sr = (ch == 2u) ? (float)(int16_t)RD16(a + 2u) * (1.0f / 32768.0f) : *sl;
+        *sl = (float)(int16_t)guest_mem_audio_rd16(a) * (1.0f / 32768.0f);
+        *sr = (ch == 2u) ? (float)(int16_t)guest_mem_audio_rd16(a + 2u) * (1.0f / 32768.0f) : *sl;
     } else {
-        *sl = ((float)RD8(a) - 128.0f) * (1.0f / 128.0f);
-        *sr = (ch == 2u) ? ((float)RD8(a + 1u) - 128.0f) * (1.0f / 128.0f) : *sl;
+        *sl = ((float)guest_mem_audio_rd8(a) - 128.0f) * (1.0f / 128.0f);
+        *sr = (ch == 2u) ? ((float)guest_mem_audio_rd8(a + 1u) - 128.0f) * (1.0f / 128.0f) : *sl;
     }
 }
 
@@ -566,24 +585,52 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
     uint32_t r = 0;
 
     if (!strcmp(name, "_AIL_startup@0")) {
+        uint32_t unpin_va[MSS_MAX_2D + MSS_MAX_3D];
+        uint32_t unpin_len[MSS_MAX_2D + MSS_MAX_3D];
+        int n_unpin = 0;
         mss_lock();
-        for (int i = 0; i < MSS_MAX_2D; i++) voice_free_host_pcm(&g_v2d[i]);
-        for (int i = 0; i < MSS_MAX_3D; i++) voice_free_host_pcm(&g_v3d[i]);
+        for (int i = 0; i < MSS_MAX_2D; i++) {
+            uint32_t uva = 0, ulen = 0;
+            voice_unpin_locked(&g_v2d[i], &uva, &ulen);
+            if (ulen) { unpin_va[n_unpin] = uva; unpin_len[n_unpin++] = ulen; }
+            voice_free_host_pcm(&g_v2d[i]);
+        }
+        for (int i = 0; i < MSS_MAX_3D; i++) {
+            uint32_t uva = 0, ulen = 0;
+            voice_unpin_locked(&g_v3d[i], &uva, &ulen);
+            if (ulen) { unpin_va[n_unpin] = uva; unpin_len[n_unpin++] = ulen; }
+            voice_free_host_pcm(&g_v3d[i]);
+        }
         memset(g_v2d, 0, sizeof(g_v2d));
         memset(g_v3d, 0, sizeof(g_v3d));
         memset(g_streams, 0, sizeof(g_streams));
         g_mss_started = 1;
         mss_unlock();
+        for (int i = 0; i < n_unpin; i++) guest_mem_unpin_range(unpin_va[i], unpin_len[i]);
         r = 1;
     } else if (!strcmp(name, "_AIL_shutdown@0")) {
+        uint32_t unpin_va[MSS_MAX_2D + MSS_MAX_3D];
+        uint32_t unpin_len[MSS_MAX_2D + MSS_MAX_3D];
+        int n_unpin = 0;
         mss_lock();
         g_mss_started = 0;
-        for (int i = 0; i < MSS_MAX_2D; i++) voice_free_host_pcm(&g_v2d[i]);
-        for (int i = 0; i < MSS_MAX_3D; i++) voice_free_host_pcm(&g_v3d[i]);
+        for (int i = 0; i < MSS_MAX_2D; i++) {
+            uint32_t uva = 0, ulen = 0;
+            voice_unpin_locked(&g_v2d[i], &uva, &ulen);
+            if (ulen) { unpin_va[n_unpin] = uva; unpin_len[n_unpin++] = ulen; }
+            voice_free_host_pcm(&g_v2d[i]);
+        }
+        for (int i = 0; i < MSS_MAX_3D; i++) {
+            uint32_t uva = 0, ulen = 0;
+            voice_unpin_locked(&g_v3d[i], &uva, &ulen);
+            if (ulen) { unpin_va[n_unpin] = uva; unpin_len[n_unpin++] = ulen; }
+            voice_free_host_pcm(&g_v3d[i]);
+        }
         for (int i = 0; i < MSS_MAX_STREAMS; i++) {
             if (g_streams[i].fp) { fclose(g_streams[i].fp); g_streams[i].fp = NULL; }
         }
         mss_unlock();
+        for (int i = 0; i < n_unpin; i++) guest_mem_unpin_range(unpin_va[i], unpin_len[i]);
     } else if (!strcmp(name, "_AIL_set_redist_directory@4")) {
         r = a[0];
     } else if (!strcmp(name, "_AIL_open_digital_driver@16")) {
@@ -604,26 +651,44 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         }
         mss_unlock();
     } else if (!strcmp(name, "_AIL_release_sample_handle@4")) {
-        mss_lock();
-        MssVoice *v = get_2d(a[0]);
-        if (v) { v->status = MSS_SMP_STOPPED; voice_free_host_pcm(v); v->used = 0; }
-        mss_unlock();
-    } else if (!strcmp(name, "_AIL_init_sample@4")) {
-        mss_lock();
-        MssVoice *v = get_2d(a[0]);
-        if (v) { v->status = MSS_SMP_DONE; voice_free_host_pcm(v); v->pos_frames = 0.0; v->loop_count = 1; }
-        mss_unlock();
-    } else if (!strcmp(name, "_AIL_set_sample_address@12")) {
+        uint32_t uva = 0, ulen = 0;
         mss_lock();
         MssVoice *v = get_2d(a[0]);
         if (v) {
             v->status = MSS_SMP_STOPPED;
+            voice_unpin_locked(v, &uva, &ulen);
+            voice_free_host_pcm(v);
+            v->used = 0;
+        }
+        mss_unlock();
+        if (ulen) guest_mem_unpin_range(uva, ulen);
+    } else if (!strcmp(name, "_AIL_init_sample@4")) {
+        uint32_t uva = 0, ulen = 0;
+        mss_lock();
+        MssVoice *v = get_2d(a[0]);
+        if (v) {
+            v->status = MSS_SMP_DONE;
+            voice_unpin_locked(v, &uva, &ulen);
+            voice_free_host_pcm(v);
+            v->pos_frames = 0.0;
+            v->loop_count = 1;
+        }
+        mss_unlock();
+        if (ulen) guest_mem_unpin_range(uva, ulen);
+    } else if (!strcmp(name, "_AIL_set_sample_address@12")) {
+        uint32_t uva = 0, ulen = 0;
+        mss_lock();
+        MssVoice *v = get_2d(a[0]);
+        if (v) {
+            v->status = MSS_SMP_STOPPED;
+            voice_unpin_locked(v, &uva, &ulen);
             voice_free_host_pcm(v);
             v->guest_addr = a[1];
             v->byte_len   = a[2];
             v->pos_frames = 0.0;
         }
         mss_unlock();
+        if (ulen) guest_mem_unpin_range(uva, ulen);
     } else if (!strcmp(name, "_AIL_set_sample_type@12")) {
         mss_lock();
         MssVoice *v = get_2d(a[0]);
@@ -658,50 +723,75 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
             if (a[2]) WR32(a[2], cur_ms);
         }
     } else if (!strcmp(name, "_AIL_resume_sample@4")) {
-        int do_log = 0;
-        uint32_t l_va = 0, l_len = 0, l_rate = 0, l_fmt = 0, b0 = 0, b1 = 0;
-        int l_host = 0;
-        mss_lock();
         MssVoice *v = get_2d(a[0]);
         if (v) {
+            /* Pin guest PCM pages outside spinlock so audio thread never sees swapped pages */
+            uint32_t pin_va = 0, pin_len = 0;
+            uint32_t old_va = 0, old_len = 0;
+            if (!v->host_pcm && v->guest_addr && v->byte_len) {
+                pin_va  = v->guest_addr;
+                pin_len = v->byte_len;
+                guest_mem_pin_range(pin_va, pin_len);
+            }
+            int do_log = 0;
+            uint32_t l_rate = 0, l_fmt = 0, b0 = 0, b1 = 0;
+            int l_host = 0;
+            mss_lock();
+            voice_unpin_locked(v, &old_va, &old_len);
+            v->pinned_addr = pin_va;
+            v->pinned_len  = pin_len;
             if (g_diag_plays < 8u) {
                 g_diag_plays++;
                 do_log = 1;
-                l_va   = v->guest_addr;
-                l_len  = v->byte_len;
                 l_rate = v->rate;
                 l_fmt  = v->fmt;
                 l_host = v->host_pcm ? 1 : 0;
-                b0 = l_va ? RD32(l_va) : 0u;
-                b1 = l_va ? RD32(l_va + 4u) : 0u;
+                b0 = pin_va ? RD32(pin_va) : 0u;
+                b1 = pin_va ? RD32(pin_va + 4u) : 0u;
             }
             v->status = MSS_SMP_PLAYING;
-        }
-        mss_unlock();
-        if (do_log) {
-            igi2_logf("MSS", "PLAY_2D h=0x%X va=0x%08X len=%u rate=%u fmt=%u host=%d w0=%08X w1=%08X",
-                      (unsigned)a[0], (unsigned)l_va, (unsigned)l_len,
-                      (unsigned)l_rate, (unsigned)l_fmt, l_host,
-                      (unsigned)b0, (unsigned)b1);
+            mss_unlock();
+            if (old_len) guest_mem_unpin_range(old_va, old_len);
+            if (do_log) {
+                igi2_logf("MSS", "PLAY_2D h=0x%X va=0x%08X len=%u rate=%u fmt=%u host=%d w0=%08X w1=%08X",
+                          (unsigned)a[0], (unsigned)pin_va, (unsigned)pin_len,
+                          (unsigned)l_rate, (unsigned)l_fmt, l_host,
+                          (unsigned)b0, (unsigned)b1);
+            }
         }
     } else if (!strcmp(name, "_AIL_stop_sample@4")) {
+        uint32_t uva = 0, ulen = 0;
         mss_lock();
         MssVoice *v = get_2d(a[0]);
-        if (v) v->status = MSS_SMP_STOPPED;
+        if (v) {
+            v->status = MSS_SMP_STOPPED;
+            voice_unpin_locked(v, &uva, &ulen);
+        }
         mss_unlock();
+        if (ulen) guest_mem_unpin_range(uva, ulen);
     } else if (!strcmp(name, "_AIL_sample_status@4")) {
         MssVoice *v = get_2d(a[0]);
         r = v ? v->status : MSS_SMP_DONE;
     } else if (!strcmp(name, "_AIL_set_named_sample_file@20")) {
+        uint32_t uva = 0, ulen = 0;
         mss_lock();
         MssVoice *v = get_2d(a[0]);
-        if (v) r = (uint32_t)load_guest_sample_file(v, a[2], a[3]);
+        if (v) {
+            voice_unpin_locked(v, &uva, &ulen);
+            r = (uint32_t)load_guest_sample_file(v, a[2], a[3]);
+        }
         mss_unlock();
+        if (ulen) guest_mem_unpin_range(uva, ulen);
     } else if (!strcmp(name, "_AIL_set_sample_file@12")) {
+        uint32_t uva = 0, ulen = 0;
         mss_lock();
         MssVoice *v = get_2d(a[0]);
-        if (v) r = (uint32_t)load_guest_sample_file(v, a[1], 0x400000u);
+        if (v) {
+            voice_unpin_locked(v, &uva, &ulen);
+            r = (uint32_t)load_guest_sample_file(v, a[1], 0x400000u);
+        }
         mss_unlock();
+        if (ulen) guest_mem_unpin_range(uva, ulen);
     } else if (!strcmp(name, "_AIL_enumerate_3D_providers@12")) {
         static uint32_t s_prov_name0 = 0;
         static uint32_t s_prov_name1 = 0;
@@ -762,15 +852,24 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         }
         mss_unlock();
     } else if (!strcmp(name, "_AIL_release_3D_sample_handle@4")) {
+        uint32_t uva = 0, ulen = 0;
         mss_lock();
         MssVoice *v = get_3d(a[0]);
-        if (v) { v->status = MSS_SMP_STOPPED; voice_free_host_pcm(v); v->used = 0; }
+        if (v) {
+            v->status = MSS_SMP_STOPPED;
+            voice_unpin_locked(v, &uva, &ulen);
+            voice_free_host_pcm(v);
+            v->used = 0;
+        }
         mss_unlock();
+        if (ulen) guest_mem_unpin_range(uva, ulen);
     } else if (!strcmp(name, "_AIL_set_3D_sample_info@8")) {
+        uint32_t uva = 0, ulen = 0;
         mss_lock();
         MssVoice *v = get_3d(a[0]);
         if (v && a[1]) {
             v->status = MSS_SMP_STOPPED;
+            voice_unpin_locked(v, &uva, &ulen);
             voice_free_host_pcm(v);
             v->guest_addr = RD32(a[1] + 4u);
             v->byte_len   = RD32(a[1] + 8u);
@@ -783,6 +882,7 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
             r = 1;
         }
         mss_unlock();
+        if (ulen) guest_mem_unpin_range(uva, ulen);
     } else if (!strcmp(name, "_AIL_set_3D_position@16")) {
         mss_lock();
         MssVoice *v = get_3d(a[0]);
@@ -824,34 +924,48 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         MssVoice *v = get_3d(a[0]);
         r = v ? (uint32_t)v->pos_frames : 0u;
     } else if (!strcmp(name, "_AIL_resume_3D_sample@4")) {
-        int do_log = 0;
-        uint32_t l_va = 0, l_len = 0, l_rate = 0, l_fmt = 0, b0 = 0, b1 = 0;
-        mss_lock();
         MssVoice *v = get_3d(a[0]);
         if (v) {
+            uint32_t pin_va = 0, pin_len = 0;
+            uint32_t old_va = 0, old_len = 0;
+            if (!v->host_pcm && v->guest_addr && v->byte_len) {
+                pin_va  = v->guest_addr;
+                pin_len = v->byte_len;
+                guest_mem_pin_range(pin_va, pin_len);
+            }
+            int do_log = 0;
+            uint32_t l_rate = 0, l_fmt = 0, b0 = 0, b1 = 0;
+            mss_lock();
+            voice_unpin_locked(v, &old_va, &old_len);
+            v->pinned_addr = pin_va;
+            v->pinned_len  = pin_len;
             if (g_diag_plays < 8u) {
                 g_diag_plays++;
                 do_log = 1;
-                l_va   = v->guest_addr;
-                l_len  = v->byte_len;
                 l_rate = v->rate;
                 l_fmt  = v->fmt;
-                b0 = l_va ? RD32(l_va) : 0u;
-                b1 = l_va ? RD32(l_va + 4u) : 0u;
+                b0 = pin_va ? RD32(pin_va) : 0u;
+                b1 = pin_va ? RD32(pin_va + 4u) : 0u;
             }
             v->status = MSS_SMP_PLAYING;
-        }
-        mss_unlock();
-        if (do_log) {
-            igi2_logf("MSS", "PLAY_3D h=0x%X va=0x%08X len=%u rate=%u fmt=%u w0=%08X w1=%08X",
-                      (unsigned)a[0], (unsigned)l_va, (unsigned)l_len,
-                      (unsigned)l_rate, (unsigned)l_fmt, (unsigned)b0, (unsigned)b1);
+            mss_unlock();
+            if (old_len) guest_mem_unpin_range(old_va, old_len);
+            if (do_log) {
+                igi2_logf("MSS", "PLAY_3D h=0x%X va=0x%08X len=%u rate=%u fmt=%u w0=%08X w1=%08X",
+                          (unsigned)a[0], (unsigned)pin_va, (unsigned)pin_len,
+                          (unsigned)l_rate, (unsigned)l_fmt, (unsigned)b0, (unsigned)b1);
+            }
         }
     } else if (!strcmp(name, "_AIL_stop_3D_sample@4") || !strcmp(name, "_AIL_end_3D_sample@4")) {
+        uint32_t uva = 0, ulen = 0;
         mss_lock();
         MssVoice *v = get_3d(a[0]);
-        if (v) v->status = MSS_SMP_DONE;
+        if (v) {
+            v->status = MSS_SMP_DONE;
+            voice_unpin_locked(v, &uva, &ulen);
+        }
         mss_unlock();
+        if (ulen) guest_mem_unpin_range(uva, ulen);
     } else if (!strcmp(name, "_AIL_3D_sample_status@4")) {
         MssVoice *v = get_3d(a[0]);
         r = v ? v->status : MSS_SMP_DONE;
