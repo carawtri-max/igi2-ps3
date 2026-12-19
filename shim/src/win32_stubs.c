@@ -64,135 +64,291 @@ static uint32_t g_main_hwnd = 0x00010001u;
 static uint32_t g_main_hdc  = 0x00020001u;
 static uint32_t g_wndproc_va = 0;
 
-/* Coalescing best-fit free-list allocator over guest_virt_alloc()
- * Reuses freed Win32 + D3D8 guest-RAM blocks so PS3 stays well under the 170 MB LV2 ceiling. */
-#define MAX_HEAP_TRACK 32768
+/* Dynamic O(1) hash-tracked + sorted coalescing free-list allocator over guest_virt_alloc().
+ * Handles unlimited concurrent live allocations (IGI 2 M1 exceeds 80,000 live Mem_Alloc blocks)
+ * with zero untracked leaks, O(1) free/size lookup, and O(log F) coalescing + cursor rewind. */
 typedef struct {
-    uint32_t va;
+    uint32_t va;    /* 0 = empty, 1 = tombstone, >= 0x1000 = live guest VA */
     uint32_t cap;   /* 16-byte aligned capacity */
     uint32_t sz;    /* requested size (for HeapSize / HeapReAlloc) */
-    uint8_t  used;  /* 1 = live, 0 = free/reusable */
-} HeapRec;
+} LiveRec;
 
-static HeapRec  g_heap_recs[MAX_HEAP_TRACK];
-static uint32_t g_heap_rec_n = 0;
-static uint32_t g_heap_reuse_cnt = 0;
+typedef struct {
+    uint32_t va;
+    uint32_t cap;
+} FreeRec;
 
-static int32_t heap_find_empty_slot(void) {
-    for (uint32_t i = 0; i < g_heap_rec_n; i++) {
-        if (g_heap_recs[i].cap == 0u) return (int32_t)i;
+static LiveRec *g_live = NULL;
+static uint32_t g_live_cap = 0u;   /* power of 2 */
+static uint32_t g_live_cnt = 0u;   /* active live blocks */
+static uint32_t g_live_tomb = 0u;  /* tombstones */
+static uint64_t g_live_bytes = 0u;
+
+static FreeRec *g_free = NULL;
+static uint32_t g_free_n = 0u;
+static uint32_t g_free_cap = 0u;
+static uint32_t g_free_max_cap = 0u;
+static uint64_t g_free_bytes = 0u;
+static uint32_t g_heap_reuse_cnt = 0u;
+static uint32_t g_heap_oom_diag = 0u;
+
+extern void igi2_logf(const char *tag, const char *fmt, ...);
+
+static inline uint32_t heap_hash_va(uint32_t va) {
+    uint32_t x = va >> 4;
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x;
+}
+
+static int live_rehash(uint32_t new_cap) {
+    LiveRec *nt = (LiveRec *)calloc((size_t)new_cap, sizeof(LiveRec));
+    if (!nt) return 0;
+    uint32_t mask = new_cap - 1u;
+    if (g_live) {
+        for (uint32_t i = 0u; i < g_live_cap; i++) {
+            uint32_t va = g_live[i].va;
+            if (va > 1u) {
+                uint32_t h = heap_hash_va(va) & mask;
+                while (nt[h].va != 0u) h = (h + 1u) & mask;
+                nt[h] = g_live[i];
+            }
+        }
+        free(g_live);
     }
-    if (g_heap_rec_n < MAX_HEAP_TRACK) return (int32_t)(g_heap_rec_n++);
-    return -1;
+    g_live = nt;
+    g_live_cap = new_cap;
+    g_live_tomb = 0u;
+    return 1;
+}
+
+static void live_insert(uint32_t va, uint32_t cap, uint32_t sz) {
+    if (g_live_cap == 0u) {
+        if (!live_rehash(16384u)) return;
+    } else if ((g_live_cnt + g_live_tomb + 1u) * 10u >= g_live_cap * 7u) {
+        uint32_t next_cap = (g_live_cnt * 10u >= g_live_cap * 5u) ? (g_live_cap << 1) : g_live_cap;
+        live_rehash(next_cap);
+    }
+    if (!g_live) return;
+    uint32_t mask = g_live_cap - 1u;
+    uint32_t h = heap_hash_va(va) & mask;
+    uint32_t first_tomb = 0xFFFFFFFFu;
+    for (;;) {
+        uint32_t k = g_live[h].va;
+        if (k == 0u) {
+            uint32_t dst = (first_tomb != 0xFFFFFFFFu) ? first_tomb : h;
+            if (first_tomb != 0xFFFFFFFFu && g_live_tomb > 0u) g_live_tomb--;
+            g_live[dst].va  = va;
+            g_live[dst].cap = cap;
+            g_live[dst].sz  = sz;
+            g_live_cnt++;
+            g_live_bytes += (uint64_t)cap;
+            return;
+        }
+        if (k == 1u && first_tomb == 0xFFFFFFFFu) {
+            first_tomb = h;
+        } else if (k == va) {
+            g_live_bytes -= (uint64_t)g_live[h].cap;
+            g_live[h].cap = cap;
+            g_live[h].sz  = sz;
+            g_live_bytes += (uint64_t)cap;
+            return;
+        }
+        h = (h + 1u) & mask;
+    }
+}
+
+static int live_remove(uint32_t va, uint32_t *out_cap) {
+    if (!g_live || g_live_cap == 0u || va <= 1u) return 0;
+    uint32_t mask = g_live_cap - 1u;
+    uint32_t h = heap_hash_va(va) & mask;
+    for (;;) {
+        uint32_t k = g_live[h].va;
+        if (k == 0u) return 0;
+        if (k == va) {
+            uint32_t cap = g_live[h].cap;
+            g_live[h].va  = 1u;
+            g_live[h].cap = 0u;
+            g_live[h].sz  = 0u;
+            if (g_live_cnt > 0u) g_live_cnt--;
+            g_live_tomb++;
+            if (g_live_bytes >= (uint64_t)cap) g_live_bytes -= (uint64_t)cap;
+            else g_live_bytes = 0u;
+            if (out_cap) *out_cap = cap;
+            return 1;
+        }
+        h = (h + 1u) & mask;
+    }
+}
+
+static uint32_t heap_get_size(uint32_t va) {
+    if (!g_live || g_live_cap == 0u || va <= 1u) return 0x1000u;
+    uint32_t mask = g_live_cap - 1u;
+    uint32_t h = heap_hash_va(va) & mask;
+    for (;;) {
+        uint32_t k = g_live[h].va;
+        if (k == 0u) return 0x1000u;
+        if (k == va) return g_live[h].sz;
+        h = (h + 1u) & mask;
+    }
+}
+
+static int free_ensure_cap(uint32_t need) {
+    if (need <= g_free_cap) return 1;
+    uint32_t nc = g_free_cap ? (g_free_cap << 1) : 1024u;
+    while (nc < need) nc <<= 1;
+    FreeRec *nf = (FreeRec *)realloc(g_free, (size_t)nc * sizeof(FreeRec));
+    if (!nf) return 0;
+    g_free = nf;
+    g_free_cap = nc;
+    return 1;
 }
 
 uint32_t igi2_heap_alloc(uint32_t sz) {
     uint32_t req  = sz ? sz : 16u;
     uint32_t need = (req + 15u) & ~15u;
+    if (need < req) return 0u;
 
-    /* 1. Best-fit search in free list */
-    int32_t best = -1;
-    uint32_t best_cap = 0xFFFFFFFFu;
-    for (uint32_t i = 0; i < g_heap_rec_n; i++) {
-        if (!g_heap_recs[i].used && g_heap_recs[i].cap >= need) {
-            if (g_heap_recs[i].cap < best_cap) {
+    /* 1. Best-fit search in coalesced free list (O(1) skip when need > g_free_max_cap) */
+    if (g_free_n > 0u && need <= g_free_max_cap) {
+        int32_t best = -1;
+        uint32_t best_cap = 0xFFFFFFFFu;
+        uint32_t max_seen = 0u;
+        for (uint32_t i = 0u; i < g_free_n; i++) {
+            uint32_t c = g_free[i].cap;
+            if (c > max_seen) max_seen = c;
+            if (c >= need && c < best_cap) {
                 best = (int32_t)i;
-                best_cap = g_heap_recs[i].cap;
+                best_cap = c;
                 if (best_cap == need) break;
             }
         }
-    }
-
-    if (best >= 0) {
-        uint32_t va  = g_heap_recs[best].va;
-        uint32_t rem = g_heap_recs[best].cap - need;
-        if (rem >= 64u) {
-            int32_t tail = heap_find_empty_slot();
-            if (tail >= 0) {
-                g_heap_recs[tail].va   = va + need;
-                g_heap_recs[tail].cap  = rem;
-                g_heap_recs[tail].sz   = 0u;
-                g_heap_recs[tail].used = 0u;
-                g_heap_recs[best].cap  = need;
+        if (best < 0) {
+            g_free_max_cap = max_seen;
+        } else {
+            uint32_t va  = g_free[best].va;
+            uint32_t cap = g_free[best].cap;
+            uint32_t rem = cap - need;
+            uint32_t give_cap = need;
+            if (rem >= 64u) {
+                g_free[best].va  = va + need;
+                g_free[best].cap = rem;
+            } else {
+                give_cap = cap;
+                uint32_t tail_n = g_free_n - (uint32_t)best - 1u;
+                if (tail_n > 0u) {
+                    memmove(&g_free[best], &g_free[best + 1], (size_t)tail_n * sizeof(FreeRec));
+                }
+                g_free_n--;
             }
+            if (g_free_bytes >= (uint64_t)give_cap) g_free_bytes -= (uint64_t)give_cap;
+            else g_free_bytes = 0u;
+            live_insert(va, give_cap, req);
+            g_heap_reuse_cnt++;
+            return va;
         }
-        g_heap_recs[best].used = 1u;
-        g_heap_recs[best].sz   = req;
-        g_heap_reuse_cnt++;
-        return va;
     }
 
     /* 2. Bump from LV2 sparse guest RAM */
     uint32_t va = guest_virt_alloc(need);
-    if (!va) return 0u;
-    int32_t slot = heap_find_empty_slot();
-    if (slot >= 0) {
-        g_heap_recs[slot].va   = va;
-        g_heap_recs[slot].cap  = need;
-        g_heap_recs[slot].sz   = req;
-        g_heap_recs[slot].used = 1u;
+    if (!va) {
+        if (g_heap_oom_diag < 4u) {
+            g_heap_oom_diag++;
+            igi2_logf("HEAP", "OOM_DIAG req=0x%X live=%u (%u MB) free=%u (%u MB, max=0x%X) reuse=%u",
+                      (unsigned)need, (unsigned)g_live_cnt,
+                      (unsigned)(g_live_bytes / (1024u * 1024u)),
+                      (unsigned)g_free_n, (unsigned)(g_free_bytes / (1024u * 1024u)),
+                      (unsigned)g_free_max_cap, (unsigned)g_heap_reuse_cnt);
+        }
+        return 0u;
     }
+    live_insert(va, need, req);
     return va;
 }
 
 void igi2_heap_free(uint32_t va) {
     if (!va) return;
-    int32_t idx = -1;
-    for (uint32_t i = 0; i < g_heap_rec_n; i++) {
-        if (g_heap_recs[i].used && g_heap_recs[i].va == va) {
-            idx = (int32_t)i;
-            break;
-        }
-    }
-    if (idx < 0) {
+    uint32_t cap = 0u;
+    if (!live_remove(va, &cap)) {
         guest_virt_free(va);
         return;
     }
-    g_heap_recs[idx].used = 0u;
-    g_heap_recs[idx].sz   = 0u;
 
-    /* Coalesce with any immediately adjacent free blocks */
-    int merged = 1;
-    while (merged) {
-        merged = 0;
-        uint32_t cur_va  = g_heap_recs[idx].va;
-        uint32_t cur_end = cur_va + g_heap_recs[idx].cap;
-        for (uint32_t i = 0; i < g_heap_rec_n; i++) {
-            if ((int32_t)i == idx || g_heap_recs[i].used || g_heap_recs[i].cap == 0u) continue;
-            if (g_heap_recs[i].va + g_heap_recs[i].cap == cur_va) {
-                g_heap_recs[idx].va  = g_heap_recs[i].va;
-                g_heap_recs[idx].cap += g_heap_recs[i].cap;
-                g_heap_recs[i].va = 0u; g_heap_recs[i].cap = 0u;
-                merged = 1;
-                break;
-            }
-            if (g_heap_recs[i].va == cur_end) {
-                g_heap_recs[idx].cap += g_heap_recs[i].cap;
-                g_heap_recs[i].va = 0u; g_heap_recs[i].cap = 0u;
-                merged = 1;
-                break;
-            }
-        }
+    /* Binary search sorted g_free for insertion point */
+    uint32_t lo = 0u, hi = g_free_n;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (g_free[mid].va < va) lo = mid + 1u;
+        else hi = mid;
     }
-    if (guest_virt_try_rewind(g_heap_recs[idx].va, g_heap_recs[idx].cap)) {
-        g_heap_recs[idx].va  = 0u;
-        g_heap_recs[idx].cap = 0u;
-        /* Cascade rewind any adjacent free blocks now touching a cursor */
-        int rewound = 1;
-        while (rewound) {
-            rewound = 0;
-            for (uint32_t i = 0; i < g_heap_rec_n; i++) {
-                if (!g_heap_recs[i].used && g_heap_recs[i].cap > 0u) {
-                    if (guest_virt_try_rewind(g_heap_recs[i].va, g_heap_recs[i].cap)) {
-                        g_heap_recs[i].va  = 0u;
-                        g_heap_recs[i].cap = 0u;
-                        rewound = 1;
-                    }
-                }
+    uint32_t pos = lo;
+
+    int merge_left  = (pos > 0u && (g_free[pos - 1u].va + g_free[pos - 1u].cap == va));
+    int merge_right = (pos < g_free_n && (va + cap == g_free[pos].va));
+
+    uint32_t m_va  = merge_left  ? g_free[pos - 1u].va : va;
+    uint32_t m_cap = cap
+                   + (merge_left  ? g_free[pos - 1u].cap : 0u)
+                   + (merge_right ? g_free[pos].cap      : 0u);
+
+    /* If the coalesced block borders a virtual heap cursor, rewind it immediately */
+    if (guest_virt_try_rewind(m_va, m_cap)) {
+        uint32_t sub = (merge_left ? g_free[pos - 1u].cap : 0u)
+                     + (merge_right ? g_free[pos].cap : 0u);
+        if (g_free_bytes >= (uint64_t)sub) g_free_bytes -= (uint64_t)sub;
+        else g_free_bytes = 0u;
+        if (merge_left && merge_right) {
+            uint32_t tail_n = g_free_n - (pos + 1u);
+            if (tail_n > 0u) {
+                memmove(&g_free[pos - 1u], &g_free[pos + 1u], (size_t)tail_n * sizeof(FreeRec));
             }
+            g_free_n -= 2u;
+        } else if (merge_left) {
+            uint32_t tail_n = g_free_n - pos;
+            if (tail_n > 0u) {
+                memmove(&g_free[pos - 1u], &g_free[pos], (size_t)tail_n * sizeof(FreeRec));
+            }
+            g_free_n -= 1u;
+        } else if (merge_right) {
+            uint32_t tail_n = g_free_n - (pos + 1u);
+            if (tail_n > 0u) {
+                memmove(&g_free[pos], &g_free[pos + 1u], (size_t)tail_n * sizeof(FreeRec));
+            }
+            g_free_n -= 1u;
         }
-    } else if (g_heap_recs[idx].cap >= 0x100000u) {
-        guest_mem_release_range(g_heap_recs[idx].va, g_heap_recs[idx].va + g_heap_recs[idx].cap);
+        return;
+    }
+
+    if (merge_left && merge_right) {
+        g_free[pos - 1u].cap = m_cap;
+        uint32_t tail_n = g_free_n - (pos + 1u);
+        if (tail_n > 0u) {
+            memmove(&g_free[pos], &g_free[pos + 1u], (size_t)tail_n * sizeof(FreeRec));
+        }
+        g_free_n--;
+    } else if (merge_left) {
+        g_free[pos - 1u].cap = m_cap;
+    } else if (merge_right) {
+        g_free[pos].va  = m_va;
+        g_free[pos].cap = m_cap;
+    } else {
+        if (!free_ensure_cap(g_free_n + 1u)) return;
+        uint32_t tail_n = g_free_n - pos;
+        if (tail_n > 0u) {
+            memmove(&g_free[pos + 1u], &g_free[pos], (size_t)tail_n * sizeof(FreeRec));
+        }
+        g_free[pos].va  = m_va;
+        g_free[pos].cap = m_cap;
+        g_free_n++;
+    }
+
+    g_free_bytes += (uint64_t)cap;
+    if (m_cap > g_free_max_cap) g_free_max_cap = m_cap;
+    if (m_cap >= 0x100000u) {
+        guest_mem_release_range(m_va, m_va + m_cap);
     }
 }
 
@@ -204,13 +360,6 @@ static uint32_t heap_alloc_tracked(uint32_t flags, uint32_t sz) {
         guest_mem_zero(va, alloc_sz);
     }
     return va;
-}
-
-static uint32_t heap_get_size(uint32_t va) {
-    for (uint32_t i = 0; i < g_heap_rec_n; i++) {
-        if (g_heap_recs[i].used && g_heap_recs[i].va == va) return g_heap_recs[i].sz;
-    }
-    return 0x1000u;
 }
 
 static uint32_t heap_realloc_tracked(uint32_t flags, uint32_t old_va, uint32_t new_sz) {
@@ -850,8 +999,26 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         if (strcmp(name, "HeapFree") == 0)            { if (a3) igi2_heap_free(a3); *out_eax = 1u; *io_esp += 16u; return 1; }
         if (strcmp(name, "HeapSize") == 0)            { *out_eax = heap_get_size(a3); *io_esp += 16u; return 1; }
         if (strcmp(name, "HeapValidate") == 0)        { *out_eax = 1u; *io_esp += 16u; return 1; }
-        if (strcmp(name, "VirtualAlloc") == 0)        { *out_eax = heap_alloc_tracked(8u, a2); *io_esp += 20u; return 1; }
-        if (strcmp(name, "VirtualFree") == 0)         { if (a1) igi2_heap_free(a1); *out_eax = 1u; *io_esp += 16u; return 1; }
+        if (strcmp(name, "VirtualAlloc") == 0) {
+            /* Commit inside an already-reserved region (a1 != 0, MEM_COMMIT=0x1000, !MEM_RESERVE=0x2000) */
+            if (a1 != 0u && (a3 & 0x1000u) && !(a3 & 0x2000u)) {
+                if (a2 > 0u) guest_mem_zero(a1, a2);
+                *out_eax = a1;
+            } else {
+                *out_eax = heap_alloc_tracked(8u, a2);
+            }
+            *io_esp += 20u; return 1;
+        }
+        if (strcmp(name, "VirtualFree") == 0) {
+            if (a1) {
+                if (a3 & 0x8000u) { /* MEM_RELEASE */
+                    igi2_heap_free(a1);
+                } else if ((a3 & 0x4000u) && a2 >= 0x100000u) { /* MEM_DECOMMIT */
+                    guest_mem_release_range(a1, a1 + a2);
+                }
+            }
+            *out_eax = 1u; *io_esp += 16u; return 1;
+        }
         if (strcmp(name, "VirtualProtect") == 0)      { if (a4) WR32(a4, 0x40u); *out_eax = 1u; *io_esp += 20u; return 1; }
         if (strcmp(name, "GlobalAlloc") == 0)         { *out_eax = heap_alloc_tracked(8u, a2); *io_esp += 12u; return 1; }
         if (strcmp(name, "GlobalFree") == 0)          { if (a1) igi2_heap_free(a1); *out_eax = 0u; *io_esp += 8u; return 1; }
