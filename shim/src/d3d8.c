@@ -109,10 +109,11 @@ enum {
 #define D3DRS_FOGVERTEXMODE         140u
 #define D3DRS_COLORVERTEX           141u
 
-#define D3D8_MAX_TEXTURES           1024
-#define D3D8_MAX_VBS                512
-#define D3D8_MAX_IBS                512
-#define D3D8_MAX_SURFACES           1024
+#define D3D8_MAX_TEXTURES           4096
+#define D3D8_MAX_VBS                4096
+#define D3D8_MAX_IBS                4096
+#define D3D8_MAX_SURFACES           4096
+#define D3D8_OBJ_MAGIC              0x44334438u
 #define D3D8_MAX_STATEBLOCKS        64
 #define D3D8_MAX_STAGES             8
 #define D3D8_MAX_RS                 256
@@ -735,32 +736,55 @@ static int d3d8_unpack_verts(uint32_t guest_vptr, uint32_t stride, uint32_t fvf,
     return 1;
 }
 
-/* ---- Lookup Helpers ---- */
+/* ---- Lookup Helpers (O(1) tagged fast-path + fallback) ---- */
 static int32_t find_vb(uint32_t obj) {
+    if (obj >= 0x00400000u && RD32(obj + 8u) == D3D8_OBJ_MAGIC) {
+        int32_t id = (int32_t)RD32(obj + 4u);
+        if (id >= 0 && id < D3D8_MAX_VBS && g_vbs[id].used && g_vbs[id].guest_obj == obj) return id;
+    }
     for (int32_t i = 0; i < D3D8_MAX_VBS; i++)
         if (g_vbs[i].used && g_vbs[i].guest_obj == obj) return i;
     return -1;
 }
 static int32_t find_ib(uint32_t obj) {
+    if (obj >= 0x00400000u && RD32(obj + 8u) == D3D8_OBJ_MAGIC) {
+        int32_t id = (int32_t)RD32(obj + 4u);
+        if (id >= 0 && id < D3D8_MAX_IBS && g_ibs[id].used && g_ibs[id].guest_obj == obj) return id;
+    }
     for (int32_t i = 0; i < D3D8_MAX_IBS; i++)
         if (g_ibs[i].used && g_ibs[i].guest_obj == obj) return i;
     return -1;
 }
 static int32_t find_tex(uint32_t obj) {
+    if (obj >= 0x00400000u && RD32(obj + 8u) == D3D8_OBJ_MAGIC) {
+        int32_t id = (int32_t)RD32(obj + 4u);
+        if (id >= 0 && id < D3D8_MAX_TEXTURES && g_texs[id].used && g_texs[id].guest_obj == obj) return id;
+    }
     for (int32_t i = 0; i < D3D8_MAX_TEXTURES; i++)
         if (g_texs[i].used && g_texs[i].guest_obj == obj) return i;
     return -1;
 }
 static int32_t find_surf(uint32_t obj) {
+    if (obj >= 0x00400000u && RD32(obj + 8u) == D3D8_OBJ_MAGIC) {
+        int32_t id = (int32_t)RD32(obj + 4u);
+        if (id >= 0 && id < D3D8_MAX_SURFACES && g_surfs[id].used && g_surfs[id].guest_obj == obj) return id;
+    }
     for (int32_t i = 0; i < D3D8_MAX_SURFACES; i++)
         if (g_surfs[i].used && g_surfs[i].guest_obj == obj) return i;
     return -1;
 }
 
-static uint32_t alloc_com_obj(uint32_t vtbl) {
+static uint32_t alloc_com_obj_id(uint32_t vtbl, int32_t id) {
     uint32_t obj = igi2_heap_alloc(16u);
-    if (obj) WR32(obj, vtbl);
+    if (obj) {
+        WR32(obj, vtbl);
+        WR32(obj + 4u, (uint32_t)id);
+        WR32(obj + 8u, D3D8_OBJ_MAGIC);
+    }
     return obj;
+}
+static uint32_t alloc_com_obj(uint32_t vtbl) {
+    return alloc_com_obj_id(vtbl, -1);
 }
 
 static uint32_t d3d8_tex_ensure_mip(int32_t tid, uint32_t lv) {
@@ -1020,11 +1044,11 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             *out_pop = 32u;
             int32_t id = -1;
             for (int32_t i = 0; i < D3D8_MAX_TEXTURES; i++) if (!g_texs[i].used) { id = i; break; }
-            if (id < 0) return D3DERR_OUTOFVIDEOMEMORY;
+            if (id < 0) { igi2_logf("D3D8", "OOVM: textures full (%d)", D3D8_MAX_TEXTURES); return D3DERR_OUTOFVIDEOMEMORY; }
             D3D8Tex *t = &g_texs[id];
             memset(t, 0, sizeof(*t));
             t->used = 1; t->refcount = 1;
-            t->guest_obj = alloc_com_obj(g_vtbl_tex);
+            t->guest_obj = alloc_com_obj_id(g_vtbl_tex, id);
             t->width = a1 ? a1 : 1u; t->height = a2 ? a2 : 1u;
             t->usage = a4; t->format = a5; t->pool = a6;
             uint32_t lv = a3;
@@ -1077,10 +1101,10 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             *out_pop = 24u;
             int32_t id = -1;
             for (int32_t i = 0; i < D3D8_MAX_VBS; i++) if (!g_vbs[i].used) { id = i; break; }
-            if (id < 0) return D3DERR_OUTOFVIDEOMEMORY;
+            if (id < 0) { igi2_logf("D3D8", "OOVM: VBs full (%d)", D3D8_MAX_VBS); return D3DERR_OUTOFVIDEOMEMORY; }
             D3D8VB *vb = &g_vbs[id];
             vb->used = 1; vb->refcount = 1;
-            vb->guest_obj = alloc_com_obj(g_vtbl_vb);
+            vb->guest_obj = alloc_com_obj_id(g_vtbl_vb, id);
             vb->length = a1 ? a1 : 64u; vb->usage = a2; vb->fvf = a3;
             vb->guest_data = igi2_heap_alloc(vb->length);
             if (a5) WR32(a5, vb->guest_obj);
@@ -1090,10 +1114,10 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             *out_pop = 24u;
             int32_t id = -1;
             for (int32_t i = 0; i < D3D8_MAX_IBS; i++) if (!g_ibs[i].used) { id = i; break; }
-            if (id < 0) return D3DERR_OUTOFVIDEOMEMORY;
+            if (id < 0) { igi2_logf("D3D8", "OOVM: IBs full (%d)", D3D8_MAX_IBS); return D3DERR_OUTOFVIDEOMEMORY; }
             D3D8IB *ib = &g_ibs[id];
             ib->used = 1; ib->refcount = 1;
-            ib->guest_obj = alloc_com_obj(g_vtbl_ib);
+            ib->guest_obj = alloc_com_obj_id(g_vtbl_ib, id);
             ib->length = a1 ? a1 : 64u; ib->usage = a2; ib->format = a3;
             ib->guest_data = igi2_heap_alloc(ib->length);
             if (a5) WR32(a5, ib->guest_obj);
@@ -1106,11 +1130,11 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             uint32_t pp = (slot == 25) ? a6 : (slot == 26 ? a5 : a4);
             int32_t id = -1;
             for (int32_t i = 2; i < D3D8_MAX_SURFACES; i++) if (!g_surfs[i].used) { id = i; break; }
-            if (id < 0) return D3DERR_OUTOFVIDEOMEMORY;
+            if (id < 0) { igi2_logf("D3D8", "OOVM: surfs full (%d)", D3D8_MAX_SURFACES); return D3DERR_OUTOFVIDEOMEMORY; }
             D3D8Surf *sf = &g_surfs[id];
             memset(sf, 0, sizeof(*sf));
             sf->used = 1; sf->refcount = 1;
-            sf->guest_obj = alloc_com_obj(g_vtbl_surf);
+            sf->guest_obj = alloc_com_obj_id(g_vtbl_surf, id);
             sf->width = a1 ? a1 : 1u; sf->height = a2 ? a2 : 1u;
             sf->format = a3; sf->parent_tex = -1;
             uint32_t sz = 0;
