@@ -158,6 +158,14 @@ static int                 g_shaders_ready = 0;
 static void               *g_vring_ptr = NULL;
 static u32                 g_vring_off = 0;
 static u32                 g_vring_cursor = 0;
+static RsxGpuVert         *g_xform_scratch = NULL;
+static uint32_t            g_xform_cap = 0u;
+static int                 g_st_cache_valid = 0;
+static u32                 g_c_zen, g_c_zwr, g_c_zfn, g_c_blen, g_c_sf, g_c_df, g_c_aten, g_c_afn, g_c_aref, g_c_cull_en, g_c_cull_face;
+static const gcmTexture   *g_c_tex0 = NULL;
+static uint32_t            g_f_draws_3d = 0u, g_f_draws_2d = 0u, g_f_tris = 0u, g_f_oob_idx = 0u;
+static int                 g_seen_first_3d_frame = 0;
+static int                 g_f_logged_3d_sample = 0;
 static int                 g_first_flip = 1;
 #define RSX_VRING_SLICE    ((RSX_VRING_BYTES / RSX_NUM_BUFS) & ~127u)
 
@@ -371,6 +379,9 @@ static void rsx_bind_render_target(u8 idx) {
         rsxLoadVertexProgram(g_ctx, g_vp, g_vp_ucode);
         rsxLoadFragmentProgramLocation(g_ctx, g_fp, g_fp_offset, GCM_LOCATION_RSX);
     }
+    rsxInvalidateVertexCache(g_ctx);
+    g_st_cache_valid = 0;
+    g_c_tex0 = NULL;
 }
 
 static void rsx_init_shaders_and_ring(void) {
@@ -436,7 +447,7 @@ static void rsx_init_shaders_and_ring(void) {
 }
 
 /* ---- Vertex Pack (2D RHW & 3D MVP -> Clip-Space RsxGpuVert) ---- */
-static void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src, const D3D8StateSnapshot *st) {
+static inline void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src, const D3D8StateSnapshot *st) {
     if (src->is_rhw) {
         /* d3d8_unpack_verts already scaled XYZRHW px/py into 1280x720 RSX screen space */
         dst->x = (src->px / (float)RSX_WIDTH)  * 2.0f - 1.0f;
@@ -540,7 +551,15 @@ static void rsx_on_clear(uint32_t flags, uint32_t argb, float z, uint32_t stenci
         mask |= GCM_CLEAR_Z;
     }
     if (flags & 4u) mask |= GCM_CLEAR_S;
-    if (mask) rsxClearSurface(g_ctx, mask);
+    if (mask) {
+        /* RSX ClearSurface respects DepthWriteEnable & ColorMask; force ON so 2D UI zwrite=0 never blocks Z clear! */
+        rsxSetColorMask(g_ctx, 0x01010101u);
+        if (mask & GCM_CLEAR_Z) {
+            rsxSetDepthWriteEnable(g_ctx, GCM_TRUE);
+            g_c_zwr = GCM_TRUE;
+        }
+        rsxClearSurface(g_ctx, mask);
+    }
 }
 
 static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32_t h,
@@ -612,6 +631,7 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
                   (int)tex_id, (unsigned)w, (unsigned)h, (unsigned)d3dfmt, (unsigned)pitch, (unsigned)cpx);
     }
     rsxInvalidateTextureCache(g_ctx, RSX_INVALIDATE_TEX);
+    g_c_tex0 = NULL;
 }
 
 static void rsx_on_tex_destroy(int32_t tex_id) {
@@ -633,34 +653,52 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     u32 z_wr = (st->rs[D3DRS_ZWRITEENABLE] != 0u) ? GCM_TRUE : GCM_FALSE;
     u32 z_fn = map_cmp_func(st->rs[D3DRS_ZFUNC]);
     if (!z_en && z_wr) { z_en = GCM_TRUE; z_fn = GCM_ALWAYS; g_err_zfix++; }
-    rsxSetDepthTestEnable(g_ctx, z_en);
-    rsxSetDepthWriteEnable(g_ctx, z_wr);
-    rsxSetDepthFunc(g_ctx, z_fn);
 
     u32 bl_en = (st->rs[D3DRS_ALPHABLENDENABLE] != 0u) ? GCM_TRUE : GCM_FALSE;
-    rsxSetBlendEnable(g_ctx, bl_en);
-    if (bl_en) {
-        u32 sf = map_blend_factor(st->rs[D3DRS_SRCBLEND]);
-        u32 df = map_blend_factor(st->rs[D3DRS_DESTBLEND]);
-        rsxSetBlendEquation(g_ctx, 0x8006u, 0x8006u); /* GCM_FUNC_ADD */
-        rsxSetBlendFunc(g_ctx, sf, df, sf, df);
-    }
+    u32 sf = bl_en ? map_blend_factor(st->rs[D3DRS_SRCBLEND]) : 0u;
+    u32 df = bl_en ? map_blend_factor(st->rs[D3DRS_DESTBLEND]) : 0u;
 
     u32 at_en = (st->rs[D3DRS_ALPHATESTENABLE] != 0u) ? GCM_TRUE : GCM_FALSE;
-    rsxSetAlphaTestEnable(g_ctx, at_en);
-    if (at_en) {
-        rsxSetAlphaFunc(g_ctx, map_cmp_func(st->rs[D3DRS_ALPHAFUNC]), st->rs[D3DRS_ALPHAREF] & 0xFFu);
-    }
+    u32 afn   = at_en ? map_cmp_func(st->rs[D3DRS_ALPHAFUNC]) : 0u;
+    u32 aref  = at_en ? (st->rs[D3DRS_ALPHAREF] & 0xFFu) : 0u;
 
     uint32_t cull = st->rs[D3DRS_CULLMODE];
-    if (verts[0].is_rhw || cull == 1u) {
-        rsxSetCullFaceEnable(g_ctx, GCM_FALSE);
-    } else {
-        rsxSetCullFaceEnable(g_ctx, GCM_TRUE);
-        rsxSetCullFace(g_ctx, (cull == 2u) ? 0x0404u : 0x0405u);
+    u32 cull_en   = (verts[0].is_rhw || cull == 1u) ? GCM_FALSE : GCM_TRUE;
+    u32 cull_face = (cull == 2u) ? 0x0404u : 0x0405u;
+
+    if (!g_st_cache_valid || z_en != g_c_zen) { rsxSetDepthTestEnable(g_ctx, z_en); g_c_zen = z_en; }
+    if (!g_st_cache_valid || z_wr != g_c_zwr) { rsxSetDepthWriteEnable(g_ctx, z_wr); g_c_zwr = z_wr; }
+    if (!g_st_cache_valid || z_fn != g_c_zfn) { rsxSetDepthFunc(g_ctx, z_fn); g_c_zfn = z_fn; }
+
+    if (!g_st_cache_valid || bl_en != g_c_blen) { rsxSetBlendEnable(g_ctx, bl_en); g_c_blen = bl_en; }
+    if (bl_en && (!g_st_cache_valid || sf != g_c_sf || df != g_c_df)) {
+        rsxSetBlendEquation(g_ctx, 0x8006u, 0x8006u); /* GCM_FUNC_ADD */
+        rsxSetBlendFunc(g_ctx, sf, df, sf, df);
+        g_c_sf = sf; g_c_df = df;
     }
 
-    inspect_draw_glitches(prim_type, verts, num_verts, num_indices, st);
+    if (!g_st_cache_valid || at_en != g_c_aten) { rsxSetAlphaTestEnable(g_ctx, at_en); g_c_aten = at_en; }
+    if (at_en && (!g_st_cache_valid || afn != g_c_afn || aref != g_c_aref)) {
+        rsxSetAlphaFunc(g_ctx, afn, aref);
+        g_c_afn = afn; g_c_aref = aref;
+    }
+
+    if (!g_st_cache_valid || cull_en != g_c_cull_en) { rsxSetCullFaceEnable(g_ctx, cull_en); g_c_cull_en = cull_en; }
+    if (cull_en && (!g_st_cache_valid || cull_face != g_c_cull_face)) {
+        rsxSetCullFace(g_ctx, cull_face);
+        g_c_cull_face = cull_face;
+    }
+    g_st_cache_valid = 1;
+
+    if (g_frame_count < 16u || (g_frame_draws & 15u) == 0u) {
+        inspect_draw_glitches(prim_type, verts, num_verts, num_indices, st);
+    } else {
+        g_diag_draws++;
+        g_frame_draws++;
+        uint32_t cnt = num_indices ? num_indices : num_verts;
+        if (prim_type == 4u) g_diag_tris += cnt / 3u;
+        else if (prim_type == 5u || prim_type == 6u) g_diag_tris += (cnt >= 2u ? cnt - 2u : 0u);
+    }
 
     if (verts[0].is_rhw) {
         for (uint32_t i = 0; i < num_verts; i++) {
@@ -681,8 +719,10 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
 
     u32 need_bytes = draw_verts * (u32)sizeof(RsxGpuVert);
     if (need_bytes >= RSX_VRING_SLICE) return;
+    int ring_wrapped = 0;
     if (g_vring_cursor + need_bytes > RSX_VRING_SLICE) {
         g_vring_cursor = 0;
+        ring_wrapped = 1;
     }
 
     u32 slice_off = (u32)g_cur_buf * RSX_VRING_SLICE;
@@ -690,7 +730,29 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     RsxGpuVert *out = (RsxGpuVert *)((uint8_t *)g_vring_ptr + slice_off + g_vring_cursor);
     g_vring_cursor = (g_vring_cursor + need_bytes + 15u) & ~15u;
 
-    if (indices) {
+    /* Transform unique vertices ONCE in L1-cached RAM, then stream to VRAM (4-6x faster!) */
+    if (indices && num_verts < draw_verts) {
+        if (num_verts > g_xform_cap) {
+            RsxGpuVert *nb = (RsxGpuVert *)realloc(g_xform_scratch, (size_t)num_verts * sizeof(RsxGpuVert));
+            if (nb) { g_xform_scratch = nb; g_xform_cap = num_verts; }
+        }
+        if (g_xform_scratch && num_verts <= g_xform_cap) {
+            for (uint32_t v = 0; v < num_verts; v++) {
+                pack_vertex(&g_xform_scratch[v], &verts[v], st);
+            }
+            for (uint32_t i = 0; i < draw_verts; i++) {
+                uint16_t vi = indices[i];
+                if (vi >= num_verts) { vi = 0; g_f_oob_idx++; }
+                out[i] = g_xform_scratch[vi];
+            }
+        } else {
+            for (uint32_t i = 0; i < draw_verts; i++) {
+                uint16_t vi = indices[i];
+                if (vi >= num_verts) vi = 0;
+                pack_vertex(&out[i], &verts[vi], st);
+            }
+        }
+    } else if (indices) {
         for (uint32_t i = 0; i < draw_verts; i++) {
             uint16_t vi = indices[i];
             if (vi >= num_verts) vi = 0;
@@ -702,23 +764,26 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         }
     }
 
-    /* Bind Texture 0 (or 1x1 white fallback if untextured or D3DTSS_COLOROP == D3DTOP_DISABLE) */
+    /* Bind Texture 0 (or 1x1 white fallback if untextured or COLOROP == DISABLE / SELECTARG2) */
     int32_t t0 = st->bound_tex[0];
     uint32_t cop0 = st->tss[0][1];
     uint32_t aop0 = st->tss[0][4];
-    int use_tex0 = (t0 >= 0 && t0 < D3D8_MAX_TEXTURES && g_rsx_texs[t0].used && cop0 != 1u);
+    int use_tex0 = (t0 >= 0 && t0 < D3D8_MAX_TEXTURES && g_rsx_texs[t0].used && cop0 != 1u && cop0 != 3u);
     const gcmTexture *tex = use_tex0 ? &g_rsx_texs[t0].gcm_tex : &g_white_tex.gcm_tex;
-    rsxLoadTexture(g_ctx, 0u, tex);
-    rsxTextureControl(g_ctx, 0u, GCM_TRUE, 0u, 12u << 8, 0u);
-    rsxTextureFilter(g_ctx, 0u, 0u, RSX_TEX_LINEAR, RSX_TEX_LINEAR, RSX_TEX_CONV_QUINCUNX);
-    u8 wrap_st = RSX_TEX_WRAP_REPEAT;
-    if (tex->width == 0u || tex->height == 0u ||
-        (tex->width & (tex->width - 1u)) != 0u ||
-        (tex->height & (tex->height - 1u)) != 0u) {
-        wrap_st = RSX_TEX_WRAP_CLAMP; /* NPOT linear textures on RSX require CLAMP_TO_EDGE */
+    if (tex != g_c_tex0) {
+        g_c_tex0 = tex;
+        rsxLoadTexture(g_ctx, 0u, tex);
+        rsxTextureControl(g_ctx, 0u, GCM_TRUE, 0u, 12u << 8, 0u);
+        rsxTextureFilter(g_ctx, 0u, 0u, RSX_TEX_LINEAR, RSX_TEX_LINEAR, RSX_TEX_CONV_QUINCUNX);
+        u8 wrap_st = RSX_TEX_WRAP_REPEAT;
+        if (tex->width == 0u || tex->height == 0u ||
+            (tex->width & (tex->width - 1u)) != 0u ||
+            (tex->height & (tex->height - 1u)) != 0u) {
+            wrap_st = RSX_TEX_WRAP_CLAMP; /* NPOT linear textures on RSX require CLAMP_TO_EDGE */
+        }
+        rsxTextureWrapMode(g_ctx, 0u, wrap_st, wrap_st,
+                           RSX_TEX_WRAP_CLAMP, 0u, 0u, 0u);
     }
-    rsxTextureWrapMode(g_ctx, 0u, wrap_st, wrap_st,
-                       RSX_TEX_WRAP_CLAMP, 0u, 0u, 0u);
 
     {
         static int s_fdraw_logged = 0;
@@ -756,8 +821,42 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     rsxBindVertexArrayAttrib(g_ctx, 8u, 0u, base_off + 32u, stride, 2u, RSX_VTX_F32, GCM_LOCATION_RSX);
 
     rsx_mem_barrier();
-    rsxInvalidateVertexCache(g_ctx);
+    if (ring_wrapped) rsxInvalidateVertexCache(g_ctx);
     rsxDrawVertexArray(g_ctx, rsx_prim, 0u, draw_verts);
+
+    /* Per-frame 3D vs 2D/RHW counters + 1-line [DIAG_3D] sample on first 3D frame & every 60 frames */
+    uint32_t tri_add = (prim_type == 4u) ? (draw_verts / 3u) : ((draw_verts >= 2u) ? (draw_verts - 2u) : 0u);
+    g_f_tris += tri_add;
+    if (verts[0].is_rhw) {
+        g_f_draws_2d++;
+    } else {
+        g_f_draws_3d++;
+        if (!g_f_logged_3d_sample && (!g_seen_first_3d_frame || (g_frame_count % 60u) == 0u)) {
+            g_f_logged_3d_sample = 1;
+            g_seen_first_3d_frame = 1;
+            uint16_t i0 = indices ? indices[0] : 0u;
+            uint16_t i1 = indices ? indices[1] : 1u;
+            uint16_t i2 = indices ? indices[2] : 2u;
+            uint16_t v0i = (i0 < num_verts) ? i0 : 0u;
+            uint16_t v1i = (i1 < num_verts) ? i1 : 0u;
+            uint16_t v2i = (i2 < num_verts) ? i2 : 0u;
+            igi2_logf("DIAG_3D",
+                      "f=%u raw=(%.1f,%.1f,%.1f)|(%.1f,%.1f,%.1f)|(%.1f,%.1f,%.1f) clip0=(%.2f,%.2f,%.2f,%.2f) clip1=(%.2f,%.2f,%.2f,%.2f) clip2=(%.2f,%.2f,%.2f,%.2f) idx=(%u,%u,%u) mvp_d=(%.2f,%.2f,%.2f,%.2f,%.2f) z=%u/%u/%u cull=%u bl=%u(%u,%u) at=%u t0=%d cop=%u",
+                      (unsigned)g_frame_count,
+                      (double)verts[v0i].px, (double)verts[v0i].py, (double)verts[v0i].pz,
+                      (double)verts[v1i].px, (double)verts[v1i].py, (double)verts[v1i].pz,
+                      (double)verts[v2i].px, (double)verts[v2i].py, (double)verts[v2i].pz,
+                      (double)out[0].x, (double)out[0].y, (double)out[0].z, (double)out[0].w,
+                      (double)out[1].x, (double)out[1].y, (double)out[1].z, (double)out[1].w,
+                      (double)out[2].x, (double)out[2].y, (double)out[2].z, (double)out[2].w,
+                      (unsigned)i0, (unsigned)i1, (unsigned)i2,
+                      (double)st->mat_mvp[0], (double)st->mat_mvp[5], (double)st->mat_mvp[10],
+                      (double)st->mat_mvp[14], (double)st->mat_mvp[15],
+                      (unsigned)z_en, (unsigned)z_wr, (unsigned)st->rs[D3DRS_ZFUNC],
+                      (unsigned)cull, (unsigned)bl_en, (unsigned)st->rs[D3DRS_SRCBLEND], (unsigned)st->rs[D3DRS_DESTBLEND],
+                      (unsigned)at_en, (int)t0, (unsigned)cop0);
+        }
+    }
 }
 
 static void rsx_on_present(void) {
@@ -801,6 +900,13 @@ static void rsx_on_present(void) {
                       (unsigned)g_frame_count);
         }
     }
+    if (g_f_draws_3d > 0u && (g_f_logged_3d_sample || (g_frame_count % 60u) == 0u)) {
+        igi2_logf("DIAG_3D_SUM", "f=%u draws_3d=%u draws_2d=%u tris=%u nan=%u neg_w=%u oob_idx=%u",
+                  (unsigned)g_frame_count, (unsigned)g_f_draws_3d, (unsigned)g_f_draws_2d,
+                  (unsigned)g_f_tris, (unsigned)g_err_nan_vert, (unsigned)g_negw_clips, (unsigned)g_f_oob_idx);
+    }
+    g_f_draws_3d = 0u; g_f_draws_2d = 0u; g_f_tris = 0u; g_f_oob_idx = 0u;
+    g_f_logged_3d_sample = 0;
     g_frame_draws = 0u;
 
     g_cur_buf = (u8)((g_cur_buf + 1u) % RSX_NUM_BUFS);
