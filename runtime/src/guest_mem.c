@@ -100,6 +100,7 @@ static uint32_t g_low_cursor  = IGI2_LOW_HEAP_BASE;
 static uint32_t g_heap_cursor = IGI2_SAFE_HEAP;
 static uint32_t g_heap_top    = IGI2_HEAP_LIMIT;
 static uint32_t g_oom_logged = 0;
+static uint32_t g_oom_virt_logged = 0;
 static uint32_t g_reclaim_next_mb = IGI2_RECLAIM_TRIG_MB;
 static uint32_t g_last_emerg_tick = 0u;
 static uint32_t g_reclaim_log_ok = 0;
@@ -568,12 +569,14 @@ uint8_t *guest_page_fault(uint32_t page_idx) {
         }
     }
 
-    /* 2. Soft physical ceiling (162 MB): emergency sparse reclaim at most once per 64 faults, then fast LRU HDD swap-out */
-    if (g_committed_pages >= IGI2_SWAP_SOFT_MB) {
-        if (g_last_emerg_tick == 0u || (g_fault_tick - g_last_emerg_tick) >= 64u) {
+    /* 2. Pre-swap fast sparse reclaim (compresses ~60 MB sparse .bss before HDD swap) + 162 MB soft ceiling */
+    if (g_committed_pages >= (IGI2_SWAP_SOFT_MB - 6u)) {
+        if (g_last_emerg_tick == 0u || (g_fault_tick - g_last_emerg_tick) >= 16u) {
             g_last_emerg_tick = g_fault_tick;
             guest_mem_reclaim_pages(page_idx, 1);
         }
+    }
+    if (g_committed_pages >= IGI2_SWAP_SOFT_MB) {
         while (g_committed_pages >= IGI2_SWAP_SOFT_MB) {
             if (!swap_out_lru_page(page_idx)) break;
         }
@@ -653,6 +656,7 @@ int guest_mem_init(void) {
     g_heap_cursor = IGI2_SAFE_HEAP;
     g_heap_top    = IGI2_HEAP_LIMIT;
     g_oom_logged = 0u;
+    g_oom_virt_logged = 0u;
     g_reclaim_next_mb = IGI2_RECLAIM_TRIG_MB;
     g_last_emerg_tick = 0u;
     g_reclaim_log_ok = 0u;
@@ -786,9 +790,12 @@ uint32_t guest_virt_alloc_top(uint32_t size) {
     if (size == 0u) size = 16u;
     uint32_t aligned = (size + 15u) & ~15u;
     if (aligned < size || aligned > (g_heap_top - g_heap_cursor)) {
-        igi2_logf("MEM", "OOM_VIRT_TOP: size=0x%08X (avail=0x%08X heap=0x%08X..0x%08X)",
-                  (unsigned)size, (unsigned)(g_heap_top - g_heap_cursor),
-                  (unsigned)g_heap_cursor, (unsigned)g_heap_top);
+        if (g_oom_virt_logged < 8u) {
+            g_oom_virt_logged++;
+            igi2_logf("MEM", "OOM_VIRT_TOP: size=0x%08X (avail=0x%08X heap=0x%08X..0x%08X)",
+                      (unsigned)size, (unsigned)(g_heap_top - g_heap_cursor),
+                      (unsigned)g_heap_cursor, (unsigned)g_heap_top);
+        }
         return 0u;
     }
     g_heap_top -= aligned;
@@ -819,9 +826,12 @@ uint32_t guest_virt_alloc(uint32_t size) {
 
     /* Normal allocations grow upward from 0x09200000 */
     if (aligned > (g_heap_top - g_heap_cursor)) {
-        igi2_logf("MEM", "OOM_VIRT: size=0x%08X exceeds gap (avail=0x%08X heap=0x%08X..0x%08X)",
-                  (unsigned)size, (unsigned)(g_heap_top - g_heap_cursor),
-                  (unsigned)g_heap_cursor, (unsigned)g_heap_top);
+        if (g_oom_virt_logged < 8u) {
+            g_oom_virt_logged++;
+            igi2_logf("MEM", "OOM_VIRT: size=0x%08X exceeds gap (avail=0x%08X heap=0x%08X..0x%08X)",
+                      (unsigned)size, (unsigned)(g_heap_top - g_heap_cursor),
+                      (unsigned)g_heap_cursor, (unsigned)g_heap_top);
+        }
         return 0u;
     }
     uint32_t base = g_heap_cursor;
