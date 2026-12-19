@@ -1,25 +1,25 @@
 /*
- * runtime/src/guest_mem.c - 1 MB Sparse Demand-Paged Guest RAM for I.G.I.-2 (PS3)
+ * runtime/src/guest_mem.c - 1 MB Sparse Demand-Paged Guest RAM + LRU HDD Swap for I.G.I.-2 (PS3)
  *
  * Uses direct PS3 LV2 sys_memory_allocate(..., SYS_MEMORY_PAGE_SIZE_1M) so every
- * 1 MB guest page consumes EXACTLY 1.000 MB of XDR RAM (zero dlmalloc/sbrk 2 MB
- * rounding waste that previously capped calloc() at 63 MB!).
+ * 1 MB guest page consumes EXACTLY 1.000 MB of XDR RAM.
  *
- * 512 MB Virtual Address Space + Dual-Zone 374 MB Virtual Heap (Zero OOM_VIRT):
+ * 512 MB Virtual Address Space + Dual-Zone 374 MB Virtual Heap + LRU 1 MB HDD Swap:
  *   - PE Image:  0x00400000 .. 0x086761D6 (igi2.exe .text/.data/.bss, sparse-compressed)
  *   - Low zone:  0x08700000 .. 0x09100000 (10 MB) for small allocations (< 1 MB)
- *   - Stack:     0x09100000 .. 0x09400000 (protected pages 0x91..0x93)
- *   - High zone: 0x09200000 .. 0x20000000 (366 MB, stack sits at 0x09200000..0x09400000):
+ *   - Stack:     0x09100000 .. 0x09400000 (protected pages 0x91..0x93, never evicted)
+ *   - High zone: 0x09200000 .. 0x20000000 (366 MB):
  *       * Bottom-up cursor (g_heap_cursor) for normal allocations (< 4 MB)
  *       * Top-down cursor  (g_heap_top)    for huge .res archives (>= 4 MB, e.g. 56 MB)
- *     Rewinds BOTH cursors on top/bottom free so huge temporary .res loads never fragment!
  *
- * Automatic RAM Reclaimer + 2-Tier Lossless Sparse-Page Compressor:
- *   - Triggers proactively at 148 MB so Mission 1 loading never thrashes.
- *   - 4x unrolled uint64_t OR scan for fast reclaim sweeps on PS3 PPU.
- *   - Normal sweep compresses sparse .bss pages (<= 4096 non-zero qwords).
- *   - Emergency LV2 OOM sweep compresses up to 8192 non-zero qwords (< 6.25% full).
- *   - Transparently decompresses on guest_page_fault(), serves igi2_rd*() zero-alloc.
+ * PS3 GameOS Physical XDR Ceiling (~167 MB) Bypass via Compact LRU 1 MB HDD Swap:
+ *   - Below 156 MB: zero HDD I/O (100% XDR RAM + lossless .bss sparse compressor).
+ *   - At >= 156 MB (or on real LV2 OOM): evicts the coldest non-stack, non-pinned 1 MB
+ *     page to a compact slot in /dev_hdd0/game/IGI200000/USRDIR/igi2_swap.bin and frees
+ *     its 1 MB LV2 page, leaving >= 11 MB XDR headroom for RSX/audio/libc.
+ *   - Transparently swaps pages back in on guest_page_fault() or igi2_rd*() / igi2_wr*().
+ *   - Active audio sample pages are pinned via guest_mem_pin_range() and read lock-free
+ *     by ps3_audio_thread via guest_mem_audio_rd8/16().
  */
 
 #include "recomp.h"
@@ -44,13 +44,28 @@ extern void igi2_logf(const char *tag, const char *fmt, ...);
 #define IGI2_SAFE_HEAP        0x09200000u
 #define IGI2_HEAP_LIMIT       0x20000000u
 
-#define IGI2_PHYS_CAP_MB      192u        /* let PS3 LV2 be the real physical ceiling */
+#ifdef IGI2_TEST_PHYS_CAP_MB
+#define IGI2_SWAP_SOFT_MB     ((uint32_t)(IGI2_TEST_PHYS_CAP_MB))
+#define IGI2_PHYS_CAP_MB      ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) + 2u)
+#define IGI2_RECLAIM_TRIG_MB  ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) > 2u ? ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) - 2u) : 1u)
+#else
+#define IGI2_SWAP_SOFT_MB     156u        /* keep >= 11 MB LV2 XDR headroom below 167 MB PS3 cap */
+#define IGI2_PHYS_CAP_MB      192u        /* hard upper safety cap */
+#define IGI2_RECLAIM_TRIG_MB  148u        /* proactive sparse reclaim before HDD swap */
+#endif
+
 #define IGI2_STACK_PAGE_MIN   0x91u       /* protect 0x09100000..0x093FFFFF guest stack */
 #define IGI2_STACK_PAGE_MAX   0x93u
-#define IGI2_RECLAIM_TRIG_MB  148u        /* high threshold avoids .bss scan thrashing */
 #define IGI2_SPARSE_MAX_QW    4096u       /* proactive sparse compression limit (~3.1% full) */
 #define IGI2_SPARSE_EMERG_QW  8192u       /* emergency OOM sparse compression limit (~6.2% full) */
-#define IGI2_LRU_PROTECT      8u          /* protect 8 most recently faulted pages */
+#define IGI2_LRU_PROTECT      8u          /* protect 8 most recently faulted pages on proact sweep */
+#define IGI2_MAX_SWAP_SLOTS   384u        /* up to 384 MB compact swap file on PS3 HDD */
+
+#ifdef __lv2ppu__
+#define IGI2_SWAP_PATH        "/dev_hdd0/game/IGI200000/USRDIR/igi2_swap.bin"
+#else
+#define IGI2_SWAP_PATH        "/tmp/igi2_swap_test.bin"
+#endif
 
 typedef struct {
     uint32_t qidx;   /* qword index 0..131071 (byte offset = qidx * 8) */
@@ -67,8 +82,17 @@ uint8_t *g_guest_pages[IGI2_VM_PAGES];
 static uint8_t    g_page_is_lv2[IGI2_VM_PAGES];
 static SparsePage g_sparse[IGI2_VM_PAGES];
 static uint32_t   g_page_last_tick[IGI2_VM_PAGES];
-static uint32_t   g_fault_tick = 0;
+static uint16_t   g_page_pinned[IGI2_VM_PAGES];
+static int16_t    g_page_swap_slot[IGI2_VM_PAGES];
+static uint8_t    g_swap_slot_used[IGI2_MAX_SWAP_SLOTS];
 
+static FILE      *g_swap_fp = NULL;
+static int        g_swap_open_failed = 0;
+static uint32_t   g_swapped_pages = 0;
+static uint32_t   g_swap_outs_total = 0;
+static uint32_t   g_swap_ins_total = 0;
+
+static uint32_t g_fault_tick = 0;
 static uint32_t g_committed_pages = 0;
 static uint32_t g_compressed_pages = 0;
 static uint32_t g_compressed_bytes = 0;
@@ -130,6 +154,35 @@ static void discard_sparse_page(uint32_t idx) {
     }
 }
 
+static void discard_swap_page(uint32_t idx) {
+    int16_t slot = g_page_swap_slot[idx];
+    if (slot >= 0 && (uint32_t)slot < IGI2_MAX_SWAP_SLOTS) {
+        g_swap_slot_used[slot] = 0u;
+        g_page_swap_slot[idx] = -1;
+        if (g_swapped_pages > 0u) g_swapped_pages--;
+    }
+}
+
+static int ensure_swap_file(void) {
+    if (g_swap_fp) return 1;
+    if (g_swap_open_failed) return 0;
+    g_swap_fp = fopen(IGI2_SWAP_PATH, "wb+");
+    if (!g_swap_fp) {
+        g_swap_open_failed = 1;
+        igi2_logf("MEM", "SWAP_OPEN_FAIL: cannot create %s", IGI2_SWAP_PATH);
+        return 0;
+    }
+    igi2_logf("MEM", "SWAP_INIT: opened %s (max=%u MB)", IGI2_SWAP_PATH, (unsigned)IGI2_MAX_SWAP_SLOTS);
+    return 1;
+}
+
+static int alloc_swap_slot(void) {
+    for (uint32_t s = 0u; s < IGI2_MAX_SWAP_SLOTS; s++) {
+        if (!g_swap_slot_used[s]) return (int)s;
+    }
+    return -1;
+}
+
 /* Fast 4x unrolled non-zero qword counter with early exit (4x faster on PowerPC PPU) */
 static uint32_t count_nonzero_qwords_capped(const uint8_t *p, uint32_t max_qw) {
     const uint64_t *q = (const uint64_t *)(const void *)p;
@@ -149,6 +202,82 @@ static uint32_t count_nonzero_qwords_capped(const uint8_t *p, uint32_t max_qw) {
         }
     }
     return nz;
+}
+
+/* Evict the coldest non-stack, non-PE, non-pinned 1 MB page to PS3 HDD swap */
+static int swap_out_lru_page(uint32_t keep_page) {
+    uint32_t best_idx = 0u;
+    uint32_t best_tick = 0xFFFFFFFFu;
+
+    for (uint32_t idx = 1u; idx < IGI2_VM_PAGES; idx++) {
+        if (idx == keep_page) continue;
+        if (idx >= 0x04u && idx <= 0x06u) continue; /* PE .text/.rdata/.data */
+        if (is_stack_page(idx)) continue;           /* active guest stack */
+        if (g_page_pinned[idx] > 0u) continue;      /* active audio sample buffer */
+        if (!g_guest_pages[idx]) continue;
+
+        if (best_idx == 0u || g_page_last_tick[idx] < best_tick) {
+            best_idx  = idx;
+            best_tick = g_page_last_tick[idx];
+        }
+    }
+    if (best_idx == 0u) return 0;
+
+    uint8_t *p = g_guest_pages[best_idx];
+
+    /* If the coldest page is actually all-zero, drop it for free without touching HDD */
+    if (count_nonzero_qwords_capped(p, 1u) == 0u) {
+        discard_sparse_page(best_idx);
+        discard_swap_page(best_idx);
+        free_1mb_page(best_idx);
+        return 1;
+    }
+
+    if (!ensure_swap_file()) return 0;
+    int slot = alloc_swap_slot();
+    if (slot < 0) return 0;
+
+    long off = (long)slot * (long)GUEST_PAGE_SIZE;
+    if (fseek(g_swap_fp, off, SEEK_SET) != 0) return 0;
+    if (fwrite(p, 1u, GUEST_PAGE_SIZE, g_swap_fp) != GUEST_PAGE_SIZE) return 0;
+
+    discard_sparse_page(best_idx);
+    discard_swap_page(best_idx);
+    g_swap_slot_used[slot]    = 1u;
+    g_page_swap_slot[best_idx] = (int16_t)slot;
+    g_swapped_pages++;
+    g_swap_outs_total++;
+
+    free_1mb_page(best_idx);
+
+    if (g_swap_outs_total <= 4u || (g_swap_outs_total & 15u) == 0u) {
+        igi2_logf("MEM", "SWAP_OUT #%u: page=0x%03X slot=%d | live=%u MB swapped=%u MB",
+                  (unsigned)g_swap_outs_total, (unsigned)best_idx, slot,
+                  (unsigned)g_committed_pages, (unsigned)g_swapped_pages);
+    }
+    return 1;
+}
+
+/* Restore a swapped-out 1 MB page from PS3 HDD into freshly allocated buffer p */
+static int restore_swap_into(uint32_t idx, uint8_t *p) {
+    int16_t slot = g_page_swap_slot[idx];
+    if (slot < 0 || !g_swap_fp) return 0;
+
+    long off = (long)slot * (long)GUEST_PAGE_SIZE;
+    if (fseek(g_swap_fp, off, SEEK_SET) != 0) return 0;
+    if (fread(p, 1u, GUEST_PAGE_SIZE, g_swap_fp) != GUEST_PAGE_SIZE) return 0;
+
+    g_swap_slot_used[slot] = 0u;
+    g_page_swap_slot[idx]  = -1;
+    if (g_swapped_pages > 0u) g_swapped_pages--;
+    g_swap_ins_total++;
+
+    if (g_swap_ins_total <= 4u || (g_swap_ins_total & 15u) == 0u) {
+        igi2_logf("MEM", "SWAP_IN  #%u: page=0x%03X slot=%d | live=%u MB swapped=%u MB",
+                  (unsigned)g_swap_ins_total, (unsigned)idx, (int)slot,
+                  (unsigned)g_committed_pages, (unsigned)g_swapped_pages);
+    }
+    return 1;
 }
 
 /* Compress a sparse committed 1 MB page into host heap and return 1 on success */
@@ -176,6 +305,7 @@ static int compress_1mb_page(uint32_t idx, uint32_t nz_count, uint32_t max_qw) {
     }
 
     discard_sparse_page(idx);
+    discard_swap_page(idx);
     g_sparse[idx].entries = arr;
     g_sparse[idx].count   = out;
     g_compressed_pages++;
@@ -230,6 +360,7 @@ static uint32_t guest_mem_reclaim_pages(uint32_t keep_page, int emergency) {
         if (idx == keep_page) continue;
         if (idx >= 0x04u && idx <= 0x06u) continue; /* PE .text/.rdata/.data */
         if (is_stack_page(idx)) continue;           /* active guest stack */
+        if (g_page_pinned[idx] > 0u) continue;      /* active audio sample buffer */
         uint8_t *p = g_guest_pages[idx];
         if (!p) continue;
 
@@ -248,8 +379,6 @@ static uint32_t guest_mem_reclaim_pages(uint32_t keep_page, int emergency) {
             free_1mb_page(idx);
             freed_zero++;
         } else if (nz <= max_qw) {
-            /* Compress .bss freely; only compress heap pages on emergency OOM
-             * (keeps audio sample buffers in heap safe for ps3_audio_thread). */
             if (is_bss || emergency) {
                 if (compress_1mb_page(idx, nz, max_qw)) {
                     if (is_bss) comp_bss++;
@@ -273,13 +402,14 @@ static uint32_t guest_mem_reclaim_pages(uint32_t keep_page, int emergency) {
         if (freed_tot > 0u) g_reclaim_log_ok++;
         else g_reclaim_log_zero++;
         igi2_logf("MEM",
-                  "RECLAIM(%s): freed=%u MB (zero=%u comp_bss=%u comp_heap=%u) | live=%u MB | comp=%u pg (%u KB) | dense(bss=%u heap=%u)",
+                  "RECLAIM(%s): freed=%u MB (zero=%u comp_bss=%u comp_heap=%u) | live=%u MB | comp=%u pg (%u KB) | swap=%u MB | dense(bss=%u heap=%u)",
                   emergency ? "EMERG" : "PROACT",
                   (unsigned)freed_tot, (unsigned)freed_zero,
                   (unsigned)comp_bss, (unsigned)comp_heap,
                   (unsigned)g_committed_pages,
                   (unsigned)g_compressed_pages,
                   (unsigned)((g_compressed_bytes + 1023u) / 1024u),
+                  (unsigned)g_swapped_pages,
                   (unsigned)live_bss, (unsigned)live_heap);
     }
     return freed_tot;
@@ -300,8 +430,9 @@ void guest_mem_release_range(uint32_t start_va, uint32_t end_va) {
 
     uint32_t released = 0u;
     for (uint32_t idx = p_first; idx < p_end && idx < IGI2_VM_PAGES; idx++) {
-        if (idx == 0u || is_stack_page(idx)) continue;
+        if (idx == 0u || is_stack_page(idx) || g_page_pinned[idx] > 0u) continue;
         discard_sparse_page(idx);
+        discard_swap_page(idx);
         if (g_guest_pages[idx]) {
             free_1mb_page(idx);
             released++;
@@ -309,15 +440,62 @@ void guest_mem_release_range(uint32_t start_va, uint32_t end_va) {
         }
     }
     if (released >= 2u) {
-        igi2_logf("MEM", "HEAP_UNMAP: freed=%u MB (0x%08X..0x%08X) live=%u MB",
+        igi2_logf("MEM", "HEAP_UNMAP: freed=%u MB (0x%08X..0x%08X) live=%u MB swap=%u MB",
                   (unsigned)released, (unsigned)(p_first << GUEST_PAGE_SHIFT),
-                  (unsigned)(p_end << GUEST_PAGE_SHIFT), (unsigned)g_committed_pages);
+                  (unsigned)(p_end << GUEST_PAGE_SHIFT),
+                  (unsigned)g_committed_pages, (unsigned)g_swapped_pages);
     }
 }
 
 uint8_t *guest_page_fault(uint32_t page_idx);
 
-/* Fast page-aware zero fill (skips unallocated zero pages in O(1), memset on mapped pages) */
+/* Pin guest pages in RAM (main thread only) so ps3_audio_thread never touches swapped/compressed pages */
+void guest_mem_pin_range(uint32_t va, uint32_t len) {
+    if (!va || !len) return;
+    uint32_t p_first = (va >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
+    uint32_t end_va  = va + len - 1u;
+    if (end_va < va) end_va = 0x1FFFFFFFu;
+    uint32_t p_last  = (end_va >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
+    if (p_last < p_first) return;
+    for (uint32_t idx = p_first; idx <= p_last && idx < IGI2_VM_PAGES; idx++) {
+        if (!g_guest_pages[idx]) {
+            guest_page_fault(idx);
+        }
+        if (g_page_pinned[idx] < 65535u) g_page_pinned[idx]++;
+    }
+}
+
+void guest_mem_unpin_range(uint32_t va, uint32_t len) {
+    if (!va || !len) return;
+    uint32_t p_first = (va >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
+    uint32_t end_va  = va + len - 1u;
+    if (end_va < va) end_va = 0x1FFFFFFFu;
+    uint32_t p_last  = (end_va >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
+    if (p_last < p_first) return;
+    for (uint32_t idx = p_first; idx <= p_last && idx < IGI2_VM_PAGES; idx++) {
+        if (g_page_pinned[idx] > 0u) g_page_pinned[idx]--;
+    }
+}
+
+/* Lock-free, fault-free reads for ps3_audio_thread (reads pinned RAM pages directly) */
+uint8_t guest_mem_audio_rd8(uint32_t addr) {
+    uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
+    uint8_t *p = g_guest_pages[idx];
+    return p ? p[addr & GUEST_PAGE_MASK] : 0u;
+}
+
+uint16_t guest_mem_audio_rd16(uint32_t addr) {
+    uint32_t off = addr & GUEST_PAGE_MASK;
+    if (off <= GUEST_PAGE_SIZE - 2u) {
+        uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
+        uint8_t *p = g_guest_pages[idx];
+        if (!p) return 0u;
+        return (uint16_t)p[off] | ((uint16_t)p[off + 1u] << 8);
+    }
+    return (uint16_t)guest_mem_audio_rd8(addr) | ((uint16_t)guest_mem_audio_rd8(addr + 1u) << 8);
+}
+
+/* Fast page-aware zero fill (skips unallocated zero pages in O(1), handles sparse & swapped pages) */
 void guest_mem_zero(uint32_t va, uint32_t len) {
     while (len > 0u) {
         uint32_t idx = (va >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
@@ -328,9 +506,10 @@ void guest_mem_zero(uint32_t va, uint32_t len) {
         uint8_t *p = g_guest_pages[idx];
         if (p) {
             memset(p + off, 0, chunk);
-        } else if (g_sparse[idx].count > 0u) {
+        } else if (g_sparse[idx].count > 0u || g_page_swap_slot[idx] >= 0) {
             if (off == 0u && chunk == GUEST_PAGE_SIZE) {
                 discard_sparse_page(idx);
+                discard_swap_page(idx);
             } else {
                 p = guest_page_fault(idx);
                 if (p) memset(p + off, 0, chunk);
@@ -356,66 +535,79 @@ static uint8_t *get_guard_page(void) {
 
 uint8_t *guest_page_fault(uint32_t page_idx) {
     page_idx &= IGI2_VM_PAGE_MASK;
-    if (g_guest_pages[page_idx]) return g_guest_pages[page_idx];
+    if (g_guest_pages[page_idx]) {
+        g_fault_tick++;
+        g_page_last_tick[page_idx] = g_fault_tick;
+        return g_guest_pages[page_idx];
+    }
 
     g_fault_tick++;
     g_page_last_tick[page_idx] = g_fault_tick;
 
-    /* Proactive zero + sparse-page reclaim only near LV2 ceiling (avoids loading thrash) */
+    /* 1. Proactive zero + sparse-page reclaim before touching HDD swap */
     if (g_committed_pages >= g_reclaim_next_mb) {
         uint32_t freed = guest_mem_reclaim_pages(page_idx, 0);
         if (freed > 0u) {
-            g_reclaim_next_mb = g_committed_pages + 28u;
-            if (g_reclaim_next_mb < IGI2_RECLAIM_TRIG_MB) {
-                g_reclaim_next_mb = IGI2_RECLAIM_TRIG_MB;
-            }
-            if (g_reclaim_next_mb > 156u) {
-                g_reclaim_next_mb = 156u;
-            }
+            g_reclaim_next_mb = g_committed_pages + 24u;
+            if (g_reclaim_next_mb < IGI2_RECLAIM_TRIG_MB) g_reclaim_next_mb = IGI2_RECLAIM_TRIG_MB;
+            if (g_reclaim_next_mb > IGI2_SWAP_SOFT_MB)    g_reclaim_next_mb = IGI2_SWAP_SOFT_MB;
         } else {
-            g_reclaim_next_mb = g_committed_pages + 10u;
+            g_reclaim_next_mb = g_committed_pages + 12u;
+            if (g_reclaim_next_mb > IGI2_SWAP_SOFT_MB)    g_reclaim_next_mb = IGI2_SWAP_SOFT_MB;
+        }
+    }
+
+    /* 2. Soft physical ceiling (156 MB): emergency sparse reclaim once per 32 swaps, then fast LRU HDD swap-out */
+    if (g_committed_pages >= IGI2_SWAP_SOFT_MB) {
+        if ((g_swap_outs_total & 31u) == 0u) {
+            guest_mem_reclaim_pages(page_idx, 1);
+        }
+        while (g_committed_pages >= IGI2_SWAP_SOFT_MB) {
+            if (!swap_out_lru_page(page_idx)) break;
         }
     }
 
     if (g_committed_pages >= IGI2_PHYS_CAP_MB) {
-        guest_mem_reclaim_pages(page_idx, 1);
-    }
-    if (g_committed_pages >= IGI2_PHYS_CAP_MB) {
         if (g_oom_logged < 8u) {
             g_oom_logged++;
-            igi2_logf("MEM", "OOM: reached %u MB cap (page=0x%03X heap=0x%08X top=0x%08X)",
+            igi2_logf("MEM", "OOM: reached %u MB cap (page=0x%03X swap=%u MB heap=0x%08X..0x%08X)",
                       (unsigned)IGI2_PHYS_CAP_MB, (unsigned)page_idx,
-                      (unsigned)g_heap_cursor, (unsigned)g_heap_top);
+                      (unsigned)g_swapped_pages, (unsigned)g_heap_cursor, (unsigned)g_heap_top);
         }
         return get_guard_page();
     }
 
+    /* 3. Allocate 1 MB LV2 page; if LV2 refuses, run emergency reclaim + LRU HDD swap-out */
     uint8_t is_lv2 = 0u;
     uint8_t *p = alloc_1mb_zero_page(&is_lv2);
     if (!p) {
-        /* Last-chance emergency reclaim on actual LV2 OOM */
-        if (guest_mem_reclaim_pages(page_idx, 1) > 0u) {
-            p = alloc_1mb_zero_page(&is_lv2);
-        }
+        guest_mem_reclaim_pages(page_idx, 1);
+        p = alloc_1mb_zero_page(&is_lv2);
+    }
+    for (int tries = 0; !p && tries < 4; tries++) {
+        if (!swap_out_lru_page(page_idx)) break;
+        p = alloc_1mb_zero_page(&is_lv2);
     }
     if (!p) {
         if (g_oom_logged < 8u) {
             g_oom_logged++;
-            igi2_logf("MEM", "alloc_1mb FAILED for page 0x%03X (committed=%u MB)",
-                      (unsigned)page_idx, (unsigned)g_committed_pages);
+            igi2_logf("MEM", "alloc_1mb FAILED for page 0x%03X (committed=%u MB swap=%u MB)",
+                      (unsigned)page_idx, (unsigned)g_committed_pages, (unsigned)g_swapped_pages);
         }
         return get_guard_page();
     }
 
-    /* Transparently restore compressed sparse data if this page was previously compressed */
-    if (g_sparse[page_idx].count > 0u) {
+    /* 4. Transparently restore swapped-out or sparse-compressed contents */
+    if (g_page_swap_slot[page_idx] >= 0) {
+        restore_swap_into(page_idx, p);
+    } else if (g_sparse[page_idx].count > 0u) {
         restore_sparse_into(page_idx, p);
     }
 
     g_guest_pages[page_idx] = p;
     g_page_is_lv2[page_idx] = is_lv2;
     g_committed_pages++;
-    if ((g_committed_pages & 15u) == 0u) {
+    if ((g_committed_pages & 15u) == 0u && g_swap_outs_total == 0u) {
         igi2_logf("MEM", "committed=%u MB / %u MB (last_page=0x%03X comp=%u heap=0x%08X..0x%08X)",
                   (unsigned)g_committed_pages, (unsigned)IGI2_PHYS_CAP_MB,
                   (unsigned)page_idx, (unsigned)g_compressed_pages,
@@ -425,10 +617,22 @@ uint8_t *guest_page_fault(uint32_t page_idx) {
 }
 
 int guest_mem_init(void) {
+    if (g_swap_fp) {
+        fclose(g_swap_fp);
+        g_swap_fp = NULL;
+    }
     memset(g_guest_pages, 0, sizeof(g_guest_pages));
     memset(g_page_is_lv2, 0, sizeof(g_page_is_lv2));
     memset(g_sparse, 0, sizeof(g_sparse));
     memset(g_page_last_tick, 0, sizeof(g_page_last_tick));
+    memset(g_page_pinned, 0, sizeof(g_page_pinned));
+    memset(g_swap_slot_used, 0, sizeof(g_swap_slot_used));
+    for (uint32_t i = 0u; i < IGI2_VM_PAGES; i++) g_page_swap_slot[i] = -1;
+
+    g_swap_open_failed = 0;
+    g_swapped_pages = 0u;
+    g_swap_outs_total = 0u;
+    g_swap_ins_total = 0u;
     g_fault_tick = 0u;
     g_committed_pages = 0u;
     g_compressed_pages = 0u;
@@ -443,15 +647,16 @@ int guest_mem_init(void) {
     g_heap_released_total = 0u;
     /* Pre-allocate page 0 as safe zeroed guard page */
     guest_page_fault(0u);
-    guest_mem_log_stats("init-LV2-1M-512M-DualZone374M");
+    guest_mem_log_stats("init-LV2-1M-512M-HDDSwap156M");
     return 0;
 }
 
 void guest_mem_log_stats(const char *tag) {
-    igi2_logf("MEM", "%s: committed=%u MB / %u MB max (comp=%u pg %u KB, low=0x%08X heap=0x%08X..0x%08X)",
+    igi2_logf("MEM", "%s: committed=%u MB / %u MB soft (comp=%u pg %u KB, swap=%u MB, low=0x%08X heap=0x%08X..0x%08X)",
               tag ? tag : "?", (unsigned)g_committed_pages,
-              (unsigned)IGI2_PHYS_CAP_MB, (unsigned)g_compressed_pages,
+              (unsigned)IGI2_SWAP_SOFT_MB, (unsigned)g_compressed_pages,
               (unsigned)((g_compressed_bytes + 1023u) / 1024u),
+              (unsigned)g_swapped_pages,
               (unsigned)g_low_cursor, (unsigned)g_heap_cursor, (unsigned)g_heap_top);
 }
 
@@ -459,6 +664,10 @@ uint8_t igi2_rd8(uint32_t addr) {
     uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
     uint8_t *p = g_guest_pages[idx];
     if (p) return p[addr & GUEST_PAGE_MASK];
+    if (g_page_swap_slot[idx] >= 0) {
+        p = guest_page_fault(idx);
+        return p ? p[addr & GUEST_PAGE_MASK] : 0u;
+    }
     if (g_sparse[idx].count > 0u) return sparse_read_byte(idx, addr & GUEST_PAGE_MASK);
     return 0u;
 }
@@ -468,6 +677,7 @@ uint16_t igi2_rd16(uint32_t addr) {
     if (off <= GUEST_PAGE_SIZE - 2u) {
         uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
         uint8_t *p = g_guest_pages[idx];
+        if (!p && g_page_swap_slot[idx] >= 0) p = guest_page_fault(idx);
         if (p) {
             return (uint16_t)p[off] | ((uint16_t)p[off + 1u] << 8);
         }
@@ -481,6 +691,7 @@ uint32_t igi2_rd32(uint32_t addr) {
     if (off <= GUEST_PAGE_SIZE - 4u) {
         uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
         uint8_t *p = g_guest_pages[idx];
+        if (!p && g_page_swap_slot[idx] >= 0) p = guest_page_fault(idx);
         if (p) {
             return (uint32_t)p[off] |
                    ((uint32_t)p[off + 1u] << 8) |
@@ -505,7 +716,7 @@ void igi2_wr8(uint32_t addr, uint8_t val) {
     uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
     uint8_t *p = g_guest_pages[idx];
     if (!p) {
-        if (val == 0u && g_sparse[idx].count == 0u) return;
+        if (val == 0u && g_sparse[idx].count == 0u && g_page_swap_slot[idx] < 0) return;
         p = guest_page_fault(idx);
         if (!p) return;
     }
@@ -518,7 +729,7 @@ void igi2_wr16(uint32_t addr, uint16_t val) {
         uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
         uint8_t *p = g_guest_pages[idx];
         if (!p) {
-            if (val == 0u && g_sparse[idx].count == 0u) return;
+            if (val == 0u && g_sparse[idx].count == 0u && g_page_swap_slot[idx] < 0) return;
             p = guest_page_fault(idx);
             if (!p) return;
         }
@@ -536,7 +747,7 @@ void igi2_wr32(uint32_t addr, uint32_t val) {
         uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
         uint8_t *p = g_guest_pages[idx];
         if (!p) {
-            if (val == 0u && g_sparse[idx].count == 0u) return;
+            if (val == 0u && g_sparse[idx].count == 0u && g_page_swap_slot[idx] < 0) return;
             p = guest_page_fault(idx);
             if (!p) return;
         }
