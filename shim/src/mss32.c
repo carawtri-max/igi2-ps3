@@ -5,10 +5,10 @@
 #include <math.h>
 
 extern uint32_t guest_virt_alloc(uint32_t size);
+extern void igi2_logf(const char *tag, const char *fmt, ...);
 
 static void mss_log(const char *msg) {
-    FILE *fp = fopen("/dev_hdd0/game/IGI200000/USRDIR/igi2_boot.log", "a");
-    if (fp) { fprintf(fp, "[MSS] %s\n", msg); fclose(fp); }
+    igi2_logf("MSS", "%s", msg ? msg : "");
 }
 
 /* Miles Sound System (mss32.dll) status & format constants */
@@ -54,15 +54,22 @@ typedef struct {
     uint32_t rate;
     uint16_t channels;
     uint16_t bits;
+    uint16_t audio_fmt;
     int32_t  loop_count;
     float    vol_l, vol_r;
-    uint32_t bytes_read;
+    double   pos_frames;
+    /* Small PCM cache for smooth 48kHz resampling from FILE* */
+    uint8_t  buf[4096];
+    uint32_t buf_file_off;
+    uint32_t buf_valid;
 } MssStream;
 
 static int       g_mss_started = 0;
 static MssVoice  g_v2d[MSS_MAX_2D];
 static MssVoice  g_v3d[MSS_MAX_3D];
 static MssStream g_streams[MSS_MAX_STREAMS];
+static uint32_t  g_diag_plays = 0u;
+static uint32_t  g_diag_streams = 0u;
 
 /* Handle encoding: 0x1000+i = 2D, 0x2000+i = 3D, 0x3000+i = Stream */
 static MssVoice *get_2d(uint32_t h) {
@@ -113,6 +120,115 @@ static float u32_to_f32(uint32_t u) {
     float f;
     memcpy(&f, &u, sizeof(f));
     return f;
+}
+
+/* Parse an in-memory RIFF/WAVE file image in guest RAM; returns 1 if PCM WAV found */
+static int parse_guest_wav(uint32_t base, uint32_t len,
+                           uint32_t *out_data_va, uint32_t *out_data_len,
+                           uint32_t *out_rate, uint32_t *out_fmt) {
+    if (!base || len < 44u) return 0;
+    if (RD8(base) != 'R' || RD8(base + 1u) != 'I' ||
+        RD8(base + 2u) != 'F' || RD8(base + 3u) != 'F') return 0;
+    if (RD8(base + 8u) != 'W' || RD8(base + 9u) != 'A' ||
+        RD8(base + 10u) != 'V' || RD8(base + 11u) != 'E') return 0;
+
+    uint32_t pos = 12u;
+    uint16_t audio_fmt = 1u, channels = 1u, bits = 16u;
+    uint32_t rate = 22050u;
+    uint32_t data_va = 0u, data_len = 0u;
+
+    while (pos + 8u <= len) {
+        uint32_t tag = RD32(base + pos);
+        uint32_t csz = RD32(base + pos + 4u);
+        uint32_t cva = base + pos + 8u;
+        if (pos + 8u + csz > len) csz = len - (pos + 8u);
+
+        if (tag == 0x20746D66u && csz >= 16u) { /* "fmt " */
+            audio_fmt = RD16(cva + 0u);
+            channels  = RD16(cva + 2u);
+            rate      = RD32(cva + 4u);
+            bits      = RD16(cva + 14u);
+        } else if (tag == 0x61746164u) { /* "data" */
+            data_va  = cva;
+            data_len = csz;
+            break;
+        }
+        pos += 8u + ((csz + 1u) & ~1u);
+    }
+
+    if (audio_fmt == 1u && data_va != 0u && data_len > 0u) {
+        *out_data_va  = data_va;
+        *out_data_len = data_len;
+        *out_rate     = rate ? rate : 22050u;
+        *out_fmt      = (channels >= 2u)
+                            ? ((bits == 16u) ? MSS_DIG_STEREO_16 : MSS_DIG_STEREO_8)
+                            : ((bits == 16u) ? MSS_DIG_MONO_16 : MSS_DIG_MONO_8);
+        return 1;
+    }
+    return 0;
+}
+
+static uint16_t rd_le16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t rd_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Parse RIFF/WAVE header from an open FILE* for _AIL_open_stream@12 */
+static void parse_stream_wav(MssStream *s) {
+    uint8_t hdr[12];
+    if (!s->fp) return;
+    fseek(s->fp, 0, SEEK_SET);
+    if (fread(hdr, 1, 12, s->fp) != 12) return;
+    if (memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0) return;
+
+    uint32_t pos = 12u;
+    uint8_t chdr[8];
+    while (fread(chdr, 1, 8, s->fp) == 8) {
+        uint32_t csz = rd_le32(chdr + 4);
+        if (memcmp(chdr, "fmt ", 4) == 0 && csz >= 16u) {
+            uint8_t fbuf[16];
+            if (fread(fbuf, 1, 16, s->fp) == 16) {
+                s->audio_fmt = rd_le16(fbuf + 0);
+                s->channels  = rd_le16(fbuf + 2);
+                s->rate      = rd_le32(fbuf + 4);
+                s->bits      = rd_le16(fbuf + 14);
+            }
+            pos += 8u + ((csz + 1u) & ~1u);
+            fseek(s->fp, (long)pos, SEEK_SET);
+        } else if (memcmp(chdr, "data", 4) == 0) {
+            s->data_offset = pos + 8u;
+            s->data_size   = csz;
+            break;
+        } else {
+            pos += 8u + ((csz + 1u) & ~1u);
+            fseek(s->fp, (long)pos, SEEK_SET);
+        }
+    }
+}
+
+static int stream_read_sample(MssStream *s, uint32_t byte_off, uint32_t stride, float *sl, float *sr) {
+    if (byte_off + stride > s->data_size) return 0;
+    uint32_t abs_off = s->data_offset + byte_off;
+    if (abs_off < s->buf_file_off || (abs_off + stride) > (s->buf_file_off + s->buf_valid)) {
+        fseek(s->fp, (long)abs_off, SEEK_SET);
+        size_t got = fread(s->buf, 1, sizeof(s->buf), s->fp);
+        s->buf_file_off = abs_off;
+        s->buf_valid    = (uint32_t)got;
+        if (s->buf_valid < stride) return 0;
+    }
+    const uint8_t *p = s->buf + (abs_off - s->buf_file_off);
+    if (s->bits == 16u) {
+        *sl = (float)(int16_t)rd_le16(p) * (1.0f / 32768.0f);
+        *sr = (s->channels >= 2u) ? (float)(int16_t)rd_le16(p + 2u) * (1.0f / 32768.0f) : *sl;
+    } else {
+        *sl = ((float)p[0] - 128.0f) * (1.0f / 128.0f);
+        *sr = (s->channels >= 2u) ? ((float)p[1] - 128.0f) * (1.0f / 128.0f) : *sl;
+    }
+    return 1;
 }
 
 /* ---- 48 kHz Stereo Float Software Mixer (called directly by PS3 cellAudio thread) ---- */
@@ -172,6 +288,42 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
                 out_lr[f * 2u + 1] += sr * gr;
                 v->pos_frames += step;
             }
+        }
+    }
+
+    /* Mix active PCM WAV streams (music / ambience / briefings) */
+    for (int i = 0; i < MSS_MAX_STREAMS; i++) {
+        MssStream *s = &g_streams[i];
+        if (!s->used || s->status != MSS_SMP_PLAYING || !s->fp ||
+            s->audio_fmt != 1u || s->data_size == 0u || s->channels == 0u) {
+            continue;
+        }
+        uint32_t bps = (s->bits == 16u) ? 2u : 1u;
+        uint32_t stride = (uint32_t)s->channels * bps;
+        uint32_t total_frames = s->data_size / stride;
+        if (total_frames == 0u) { s->status = MSS_SMP_DONE; continue; }
+
+        double step = (double)(s->rate ? s->rate : 22050u) / (double)MSS_MIX_RATE;
+        for (uint32_t f = 0; f < frames; f++) {
+            uint32_t idx = (uint32_t)s->pos_frames;
+            if (idx >= total_frames) {
+                if (s->loop_count == 0 || s->loop_count > 1) {
+                    if (s->loop_count > 1) s->loop_count--;
+                    s->pos_frames = 0.0;
+                    idx = 0u;
+                } else {
+                    s->status = MSS_SMP_DONE;
+                    break;
+                }
+            }
+            float sl = 0.0f, sr = 0.0f;
+            if (!stream_read_sample(s, idx * stride, stride, &sl, &sr)) {
+                s->status = MSS_SMP_DONE;
+                break;
+            }
+            out_lr[f * 2u]     += sl * s->vol_l;
+            out_lr[f * 2u + 1] += sr * s->vol_r;
+            s->pos_frames += step;
         }
     }
 
@@ -255,7 +407,15 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         }
     } else if (!strcmp(name, "_AIL_resume_sample@4")) {
         MssVoice *v = get_2d(a[0]);
-        if (v) v->status = MSS_SMP_PLAYING;
+        if (v) {
+            v->status = MSS_SMP_PLAYING;
+            if (g_diag_plays < 8u) {
+                g_diag_plays++;
+                igi2_logf("MSS", "PLAY_2D h=0x%X va=0x%08X len=%u rate=%u fmt=%u",
+                          (unsigned)a[0], (unsigned)v->guest_addr, (unsigned)v->byte_len,
+                          (unsigned)v->rate, (unsigned)v->fmt);
+            }
+        }
     } else if (!strcmp(name, "_AIL_stop_sample@4")) {
         MssVoice *v = get_2d(a[0]);
         if (v) v->status = MSS_SMP_STOPPED;
@@ -264,7 +424,20 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         r = v ? v->status : MSS_SMP_DONE;
     } else if (!strcmp(name, "_AIL_set_named_sample_file@20")) {
         MssVoice *v = get_2d(a[0]);
-        if (v) { v->guest_addr = a[2]; v->byte_len = a[3]; v->pos_frames = 0.0; r = 1; }
+        if (v) {
+            uint32_t dva = 0u, dlen = 0u, drate = 22050u, dfmt = MSS_DIG_MONO_16;
+            if (parse_guest_wav(a[2], a[3], &dva, &dlen, &drate, &dfmt)) {
+                v->guest_addr = dva;
+                v->byte_len   = dlen;
+                v->rate       = drate;
+                v->fmt        = dfmt;
+            } else {
+                v->guest_addr = a[2];
+                v->byte_len   = a[3];
+            }
+            v->pos_frames = 0.0;
+            r = 1;
+        }
     } else if (!strcmp(name, "_AIL_enumerate_3D_providers@12")) {
         static uint32_t s_prov_name0 = 0;
         static uint32_t s_prov_name1 = 0;
@@ -366,7 +539,15 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         r = v ? (uint32_t)v->pos_frames : 0u;
     } else if (!strcmp(name, "_AIL_resume_3D_sample@4")) {
         MssVoice *v = get_3d(a[0]);
-        if (v) v->status = MSS_SMP_PLAYING;
+        if (v) {
+            v->status = MSS_SMP_PLAYING;
+            if (g_diag_plays < 8u) {
+                g_diag_plays++;
+                igi2_logf("MSS", "PLAY_3D h=0x%X va=0x%08X len=%u rate=%u fmt=%u",
+                          (unsigned)a[0], (unsigned)v->guest_addr, (unsigned)v->byte_len,
+                          (unsigned)v->rate, (unsigned)v->fmt);
+            }
+        }
     } else if (!strcmp(name, "_AIL_stop_3D_sample@4") || !strcmp(name, "_AIL_end_3D_sample@4")) {
         MssVoice *v = get_3d(a[0]);
         if (v) v->status = MSS_SMP_DONE;
@@ -383,7 +564,17 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
                 g_streams[i].used = 1;
                 g_streams[i].status = MSS_SMP_STOPPED;
                 g_streams[i].vol_l = g_streams[i].vol_r = 1.0f;
+                g_streams[i].loop_count = 1;
                 g_streams[i].fp = fopen(ppath, "rb");
+                if (g_streams[i].fp) parse_stream_wav(&g_streams[i]);
+                if (g_diag_streams < 6u) {
+                    g_diag_streams++;
+                    igi2_logf("MSS", "STREAM_OPEN '%s' ok=%d fmt=%u rate=%u ch=%u bits=%u bytes=%u",
+                              wpath, g_streams[i].fp ? 1 : 0,
+                              (unsigned)g_streams[i].audio_fmt, (unsigned)g_streams[i].rate,
+                              (unsigned)g_streams[i].channels, (unsigned)g_streams[i].bits,
+                              (unsigned)g_streams[i].data_size);
+                }
                 r = 0x3000u + (uint32_t)i;
                 break;
             }
