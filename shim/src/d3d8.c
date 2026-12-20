@@ -16,6 +16,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#include <sys/time.h>
 
 /* ---- External guest allocator (runtime/src/guest_mem.c & win32_stubs.c free-list) ---- */
 extern uint8_t *g_guest_pages[];
@@ -279,6 +280,8 @@ typedef struct {
 static D3D8VSDecl g_vs_decls[D3D8_MAX_VS];
 static float      g_vs_const[96][4];
 static uint32_t   g_vs_out_log_mask = 0u;
+uint64_t          g_d3d8_unp_us = 0;
+static inline uint64_t d3d8_now_us(void) { struct timeval tv; gettimeofday(&tv, NULL); return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec; }
 static int32_t    g_cur_vs_idx = -1;
 static int32_t  g_stream_vb[4] = {-1, -1, -1, -1};
 static uint32_t g_stream_stride[4] = {0, 0, 0, 0};
@@ -1144,10 +1147,15 @@ static int d3d8_unpack_verts_decl(const D3D8VSDecl *d, uint32_t vbase, uint32_t 
     float sx = (g_st.backbuf_w > 0) ? (1280.0f / (float)g_st.backbuf_w) : 1.0f;
     float sy = (g_st.backbuf_h > 0) ? (720.0f  / (float)g_st.backbuf_h) : 1.0f;
     if (d->code_len > 1u && (d->code[0] & 0xFFFF0000u) == 0xFFFE0000u) {
+        uint8_t act_regs[16];
+        uint32_t n_act = 0u;
+        for (uint32_t ri = 0u; ri < 16u; ri++) {
+            if (d->regs[ri].used) act_regs[n_act++] = (uint8_t)ri;
+        }
         for (uint32_t i = 0u; i < count; i++) {
             float vreg[16][4];
-            for (uint32_t ri = 0u; ri < 16u; ri++) {
-                if (!d->regs[ri].used) continue;
+            for (uint32_t ai = 0u; ai < n_act; ai++) {
+                uint32_t ri = act_regs[ai];
                 uint32_t st = d->regs[ri].stream;
                 if (st >= 4u || !sbase[st]) {
                     vreg[ri][0] = 0.0f; vreg[ri][1] = 0.0f; vreg[ri][2] = 0.0f; vreg[ri][3] = 1.0f;
@@ -2059,9 +2067,11 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             if (vbid >= 0 && nv > 0 && g_backend.on_draw) {
                 uint32_t stride = g_stream_stride[0];
                 uint32_t fvf = g_cur_fvf ? g_cur_fvf : g_vbs[vbid].fvf;
+                uint64_t ut0 = d3d8_now_us();
                 int unp_ok = (g_cur_is_vs && g_cur_vs_idx >= 0 && g_cur_vs_idx < (int32_t)D3D8_MAX_VS && g_vs_decls[g_cur_vs_idx].valid && (g_vs_decls[g_cur_vs_idx].num_streams > 1u || g_vs_decls[g_cur_vs_idx].code_len > 1u))
                     ? d3d8_unpack_verts_decl(&g_vs_decls[g_cur_vs_idx], a2, nv)
                     : d3d8_unpack_verts(g_vbs[vbid].guest_data + a2 * stride, stride, fvf, nv);
+                g_d3d8_unp_us += (d3d8_now_us() - ut0);
                 if (unp_ok) {
                     static int s_dp_logged = 0;
                     if (!s_dp_logged) {
@@ -2090,9 +2100,11 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 uint32_t stride = g_stream_stride[0];
                 uint32_t fvf = g_cur_fvf ? g_cur_fvf : g_vbs[vbid].fvf;
                 uint32_t vbase = g_base_vidx + a2;
+                uint64_t ut0 = d3d8_now_us();
                 int unp_ok = (g_cur_is_vs && g_cur_vs_idx >= 0 && g_cur_vs_idx < (int32_t)D3D8_MAX_VS && g_vs_decls[g_cur_vs_idx].valid && (g_vs_decls[g_cur_vs_idx].num_streams > 1u || g_vs_decls[g_cur_vs_idx].code_len > 1u))
                     ? d3d8_unpack_verts_decl(&g_vs_decls[g_cur_vs_idx], vbase, a3)
                     : d3d8_unpack_verts(g_vbs[vbid].guest_data + vbase * stride, stride, fvf, a3);
+                g_d3d8_unp_us += (d3d8_now_us() - ut0);
                 if (unp_ok) {
                     if (ni > g_idx_cap) {
                         uint16_t *nb = (uint16_t *)realloc(g_idx_scratch, (size_t)ni * sizeof(uint16_t));
