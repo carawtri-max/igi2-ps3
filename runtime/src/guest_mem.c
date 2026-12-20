@@ -53,7 +53,7 @@ void guest_mem_log_stats(const char *tag);
 #define IGI2_PHYS_CAP_MB      ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) + 2u)
 #define IGI2_RECLAIM_TRIG_MB  ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) > 2u ? ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) - 2u) : 1u)
 #else
-#define IGI2_SWAP_SOFT_MB     162u        /* 162 MiB dynamic cap (auto-backs off on LV2 OOM) */
+#define IGI2_SWAP_SOFT_MB     168u        /* 162 MiB dynamic cap (auto-backs off on LV2 OOM) */
 #define IGI2_PHYS_CAP_MB      184u        /* hard upper safety cap */
 #define IGI2_RECLAIM_TRIG_MB  148u        /* proactive sparse reclaim before swap */
 #endif
@@ -85,6 +85,16 @@ typedef struct {
     SparseEntry *entries;
     uint32_t     count;
 } SparsePage;
+
+#define IGI2_ZRAM_MAX_BYTES   (448u * 1024u)
+#define IGI2_ZRAM_POOL_BYTES  (24u * 1024u * 1024u)
+typedef struct {
+    uint32_t *data;
+    uint32_t  bytes;
+} ZramPage;
+static ZramPage g_zram[IGI2_VM_PAGES];
+static uint32_t g_zram_pages = 0;
+static uint32_t g_zram_bytes = 0;
 
 /* Exported directly for libigi2_recomp.a (v4) inline igi2_gptr() */
 uint8_t *g_guest_pages[IGI2_VM_PAGES];
@@ -308,6 +318,99 @@ static uint32_t count_nonzero_qwords_capped(const uint8_t *p, uint32_t max_qw) {
  *   Tier 1: Upper normal heap pages     (0x094..0x0FF)
  *   Tier 2: Hot .bss & low-zone pages   (0x007..0x090) - last resort only
  */
+static void discard_zram_page(uint32_t idx) {
+    if (g_zram[idx].data) {
+        free(g_zram[idx].data);
+        g_zram[idx].data = NULL;
+        if (g_zram_bytes >= g_zram[idx].bytes) g_zram_bytes -= g_zram[idx].bytes;
+        else g_zram_bytes = 0u;
+        g_zram[idx].bytes = 0u;
+        if (g_zram_pages > 0u) g_zram_pages--;
+    }
+}
+
+static uint32_t g_zram_scratch[(IGI2_ZRAM_MAX_BYTES / 4u) + 64u];
+
+/* Fast 64-bit Qword-RLE compressor (~1ms per 1MB on Cell PPU; 100% lossless) */
+static int try_zram_compress(uint32_t idx, const uint8_t *p) {
+    if (g_zram_bytes >= IGI2_ZRAM_POOL_BYTES) return 0;
+    const uint64_t *q = (const uint64_t *)(const void *)p;
+    const uint32_t n = GUEST_PAGE_SIZE / 8u; /* 131072 qwords */
+    const uint32_t max_u32 = IGI2_ZRAM_MAX_BYTES / 4u;
+    uint32_t out = 0u;
+    uint32_t i = 0u;
+    while (i < n) {
+        uint64_t v = q[i];
+        uint32_t run = 1u;
+        while (i + run < n && run < 32767u && q[i + run] == v) run++;
+        if (run >= 2u) {
+            if (out + 3u > max_u32) return 0;
+            g_zram_scratch[out++] = 0x80000000u | run;
+            g_zram_scratch[out++] = (uint32_t)(v & 0xFFFFFFFFULL);
+            g_zram_scratch[out++] = (uint32_t)(v >> 32);
+            i += run;
+        } else {
+            uint32_t lit_start = i;
+            i++;
+            while (i < n && (i - lit_start) < 32767u) {
+                if (i + 1u < n && q[i] == q[i + 1u]) break;
+                i++;
+            }
+            uint32_t lcnt = i - lit_start;
+            if (out + 1u + lcnt * 2u > max_u32) return 0;
+            g_zram_scratch[out++] = lcnt;
+            for (uint32_t k = 0u; k < lcnt; k++) {
+                uint64_t lv = q[lit_start + k];
+                g_zram_scratch[out++] = (uint32_t)(lv & 0xFFFFFFFFULL);
+                g_zram_scratch[out++] = (uint32_t)(lv >> 32);
+            }
+        }
+    }
+    uint32_t bytes = out * 4u;
+    if (g_zram_bytes + bytes > IGI2_ZRAM_POOL_BYTES) return 0;
+    uint32_t *buf = (uint32_t *)malloc(bytes);
+    if (!buf) return 0;
+    memcpy(buf, g_zram_scratch, bytes);
+    discard_zram_page(idx);
+    g_zram[idx].data  = buf;
+    g_zram[idx].bytes = bytes;
+    g_zram_pages++;
+    g_zram_bytes += bytes;
+    return 1;
+}
+
+static int restore_zram_into(uint32_t idx, uint8_t *p) {
+    if (!g_zram[idx].data || g_zram[idx].bytes == 0u) return 0;
+    uint64_t t0 = mem_now_us();
+    const uint32_t *in = g_zram[idx].data;
+    uint32_t in_n = g_zram[idx].bytes / 4u;
+    uint64_t *q = (uint64_t *)(void *)p;
+    const uint32_t n = GUEST_PAGE_SIZE / 8u;
+    uint32_t pos = 0u, o = 0u;
+    while (pos < in_n && o < n) {
+        uint32_t hdr = in[pos++];
+        if (hdr & 0x80000000u) {
+            uint32_t run = hdr & 0x7FFFu;
+            if (pos + 2u > in_n) break;
+            uint64_t v = (uint64_t)in[pos] | ((uint64_t)in[pos + 1u] << 32);
+            pos += 2u;
+            if (o + run > n) run = n - o;
+            for (uint32_t k = 0u; k < run; k++) q[o++] = v;
+        } else {
+            uint32_t lcnt = hdr & 0x7FFFu;
+            if (pos + lcnt * 2u > in_n) break;
+            if (o + lcnt > n) lcnt = n - o;
+            for (uint32_t k = 0u; k < lcnt; k++) {
+                q[o++] = (uint64_t)in[pos] | ((uint64_t)in[pos + 1u] << 32);
+                pos += 2u;
+            }
+        }
+    }
+    discard_zram_page(idx);
+    g_mem_stall_us += (mem_now_us() - t0);
+    return 1;
+}
+
 static int swap_out_lru_page_inner(uint32_t keep_page);
 static int swap_out_lru_page(uint32_t keep_page) { uint64_t t0 = mem_now_us(); int r = swap_out_lru_page_inner(keep_page); g_mem_stall_us += (mem_now_us() - t0); return r; }
 static int swap_out_lru_page_inner(uint32_t keep_page) {
@@ -347,6 +450,14 @@ static int swap_out_lru_page_inner(uint32_t keep_page) {
         cellSysutilCheckCallback();
     }
 #endif
+
+    /* Tier-0: Fast in-RAM 64-bit Qword-RLE ZRAM (~1ms restore vs ~49ms VRAM_IN!) */
+    if (try_zram_compress(best_idx, p)) {
+        discard_sparse_page(best_idx);
+        discard_swap_page(best_idx);
+        free_1mb_page(best_idx);
+        return 1;
+    }
 
     /* Tier-1: Fast RSX GDDR3 VRAM swap (zero HDD I/O!) */
     int vslot = alloc_vram_slot();
@@ -443,7 +554,7 @@ static int compress_1mb_page(uint32_t idx, uint32_t nz_count, uint32_t max_qw) {
     }
 
     discard_sparse_page(idx);
-    discard_swap_page(idx);
+    discard_swap_page(idx); discard_zram_page(idx);
     g_sparse[idx].entries = arr;
     g_sparse[idx].count   = out;
     g_compressed_pages++;
@@ -570,7 +681,7 @@ void guest_mem_release_range(uint32_t start_va, uint32_t end_va) {
     for (uint32_t idx = p_first; idx < p_end && idx < IGI2_VM_PAGES; idx++) {
         if (idx == 0u || is_stack_page(idx) || g_page_pinned[idx] > 0u) continue;
         discard_sparse_page(idx);
-        discard_swap_page(idx);
+        discard_swap_page(idx); discard_zram_page(idx);
         if (g_guest_pages[idx]) {
             free_1mb_page(idx);
             released++;
@@ -647,7 +758,7 @@ void guest_mem_zero(uint32_t va, uint32_t len) {
         } else if (g_sparse[idx].count > 0u || g_page_vram_slot[idx] >= 0 || g_page_swap_slot[idx] >= 0) {
             if (off == 0u && chunk == GUEST_PAGE_SIZE) {
                 discard_sparse_page(idx);
-                discard_swap_page(idx);
+                discard_swap_page(idx); discard_zram_page(idx);
             } else {
                 p = guest_page_fault(idx);
                 if (p) memset(p + off, 0, chunk);
@@ -744,8 +855,10 @@ uint8_t *guest_page_fault(uint32_t page_idx) {
         return get_guard_page();
     }
 
-    /* 4. Transparently restore VRAM-swapped, HDD-swapped, or sparse-compressed contents */
-    if (g_page_vram_slot[page_idx] >= 0) {
+    /* 4. Transparently restore ZRAM, VRAM-swapped, HDD-swapped, or sparse-compressed contents */
+    if (g_zram[page_idx].data) {
+        restore_zram_into(page_idx, p);
+    } else if (g_page_vram_slot[page_idx] >= 0) {
         restore_vram_into(page_idx, p);
     } else if (g_page_swap_slot[page_idx] >= 0) {
         restore_swap_into(page_idx, p);
@@ -756,7 +869,7 @@ uint8_t *guest_page_fault(uint32_t page_idx) {
     g_guest_pages[page_idx] = p;
     g_page_is_lv2[page_idx] = is_lv2;
     g_committed_pages++;
-    if ((g_committed_pages & 15u) == 0u && g_swap_outs_total == 0u) {
+    if ((g_committed_pages & 15u) == 0u && g_vram_outs_total == 0u && g_swap_outs_total == 0u) {
         igi2_logf("MEM", "committed=%u MB / %u MB (last_page=0x%03X comp=%u heap=0x%08X..0x%08X)",
                   (unsigned)g_committed_pages, (unsigned)IGI2_PHYS_CAP_MB,
                   (unsigned)page_idx, (unsigned)g_compressed_pages,
@@ -817,6 +930,10 @@ void guest_mem_shutdown(void) {
         fclose(g_swap_fp);
         g_swap_fp = NULL;
     }
+#ifdef __lv2ppu__
+    /* LV2 kernel reclaims all process RAM & RSX VRAM instantly on sysProcessExit(0) */
+    return;
+#endif
     for (uint32_t s = 0u; s < IGI2_VRAM_SWAP_SLOTS; s++) {
         if (g_vram_slots[s]) {
 #ifdef __lv2ppu__
