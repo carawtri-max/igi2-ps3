@@ -36,6 +36,7 @@ extern uint32_t d3d8_Direct3DCreate8(uint32_t sdk_ver);
 extern uint32_t dinput8_DirectInput8Create(uint32_t hinst, uint32_t ver, uint32_t riid, uint32_t ppv, uint32_t unk);
 extern uint64_t ps3_get_qpf(void);
 extern uint64_t ps3_get_qpc(void);
+extern void ps3_clean_exit(int code);
 extern uint32_t ps3_get_ticks_ms(void);
 extern void     ps3_poll_input(void);
 
@@ -985,6 +986,7 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         if (strcmp(name, "IsDebuggerPresent") == 0)   { *out_eax = 0u; *io_esp += 4u; return 1; }
         if (strcmp(name, "ExitProcess") == 0 || strcmp(name, "TerminateProcess") == 0) {
             boot_log("EXIT:", name);
+            ps3_clean_exit((int)a1);
             *out_eax = 0u;
             *io_esp += (strcmp(name, "ExitProcess") == 0) ? 8u : 12u;
             return 1;
