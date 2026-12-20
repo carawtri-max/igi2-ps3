@@ -642,7 +642,7 @@ static uint32_t win32_create_file(uint32_t lpFileName, uint32_t dwAccess, uint32
     }
     FILE *fp = fopen(ps3_path, mode);
     if (fp && !want_write) {
-        setvbuf(fp, NULL, _IOFBF, 65536u);
+        setvbuf(fp, NULL, _IOFBF, 262144u);
     }
     fs_log("CreateFileA", wname, ps3_path, fp != NULL);
     if (!fp) {
@@ -1562,7 +1562,7 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         if (strcmp(name, "GetMessageA") == 0)         { ps3_poll_input(); *out_eax = 0u; *io_esp += 20u; return 1; }
         if (strcmp(name, "TranslateMessage") == 0 || strcmp(name, "DispatchMessageA") == 0) { *out_eax = 0u; *io_esp += 8u; return 1; }
         if (strcmp(name, "DefWindowProcA") == 0)      { *out_eax = 0u; *io_esp += 20u; return 1; }
-        if (strcmp(name, "PostQuitMessage") == 0)     { *io_esp += 8u; return 1; }
+        if (strcmp(name, "PostQuitMessage") == 0)     { if (g_d3d8_started) ps3_clean_exit((int)a1); *io_esp += 8u; return 1; }
         if (strcmp(name, "ShowCursor") == 0)          { *out_eax = 0u; *io_esp += 8u; return 1; }
         if (strcmp(name, "SetCursor") == 0)           { *out_eax = 0u; *io_esp += 8u; return 1; }
         if (strcmp(name, "SetCursorPos") == 0)        { *out_eax = 1u; *io_esp += 12u; return 1; }
