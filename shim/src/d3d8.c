@@ -697,8 +697,23 @@ static uint32_t d3d8_fvf_stride(uint32_t fvf) {
     return s;
 }
 
+static inline uint16_t fast_le16(const uint8_t *p) {
+    uint16_t v;
+    memcpy(&v, p, 2u);
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return __builtin_bswap16(v);
+#else
+    return v;
+#endif
+}
 static inline uint32_t fast_le32(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    uint32_t v;
+    memcpy(&v, p, 4u);
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return __builtin_bswap32(v);
+#else
+    return v;
+#endif
 }
 static inline float fast_f32(const uint8_t *p) {
     return u32_to_f32(fast_le32(p));
@@ -2127,10 +2142,17 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                                 g_idx_scratch[i] = (uint16_t)(rel < a3 ? rel : 0u);
                             }
                         } else {
-                            for (uint32_t i = 0; i < ni; i++, ip += 2u) {
-                                uint32_t raw = (uint32_t)ip[0] | ((uint32_t)ip[1] << 8);
-                                uint32_t rel = (raw >= a2) ? (raw - a2) : 0u;
-                                g_idx_scratch[i] = (uint16_t)(rel < a3 ? rel : 0u);
+                            if (a2 == 0u) {
+                                for (uint32_t i = 0; i < ni; i++, ip += 2u) {
+                                    uint32_t raw = (uint32_t)fast_le16(ip);
+                                    g_idx_scratch[i] = (uint16_t)(raw < a3 ? raw : 0u);
+                                }
+                            } else {
+                                for (uint32_t i = 0; i < ni; i++, ip += 2u) {
+                                    uint32_t raw = (uint32_t)fast_le16(ip);
+                                    uint32_t rel = (raw >= a2) ? (raw - a2) : 0u;
+                                    g_idx_scratch[i] = (uint16_t)(rel < a3 ? rel : 0u);
+                                }
                             }
                         }
                     } else {
