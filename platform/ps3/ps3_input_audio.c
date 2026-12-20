@@ -32,11 +32,13 @@ static volatile int g_ps3_exiting = 0;
 
 void ps3_audio_shutdown(void);
 
+void ps3_clean_exit(int code);
 static void ps3_sysutil_exit_cb(u64 status, u64 param, void *usrdata) {
     (void)param;
     (void)usrdata;
     if (status == SYSUTIL_EXIT_GAME) {
         g_ps3_exit_requested = 1;
+        ps3_clean_exit(0);
     }
 }
 
