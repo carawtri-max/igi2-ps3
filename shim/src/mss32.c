@@ -201,8 +201,38 @@ static int suffix_is_mp3(const char *s) {
             s[n - 1u] == '3');
 }
 
+/* Validate an MPEG-1/2/2.5 Layer III frame header and return its exact frame size in bytes (0 if invalid) */
+static uint32_t mp3_header_frame_bytes(uint8_t b0, uint8_t b1, uint8_t b2) {
+    if (b0 != 0xFFu || (b1 & 0xE0u) != 0xE0u) return 0u;
+    uint32_t ver   = (b1 >> 3) & 3u; /* 0=2.5, 1=reserved, 2=2, 3=1 */
+    uint32_t layer = (b1 >> 1) & 3u; /* 1=Layer III */
+    if (ver == 1u || layer != 1u) return 0u;
+    uint32_t br_i  = (b2 >> 4) & 0xFu;
+    uint32_t sr_i  = (b2 >> 2) & 3u;
+    uint32_t pad   = (b2 >> 1) & 1u;
+    if (br_i == 0u || br_i == 15u || sr_i == 3u) return 0u;
+
+    static const uint16_t br_v1[16] = {
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0
+    };
+    static const uint16_t br_v2[16] = {
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0
+    };
+    static const uint16_t sr_v1[3]  = { 44100, 48000, 32000 };
+    static const uint16_t sr_v2[3]  = { 22050, 24000, 16000 };
+    static const uint16_t sr_v25[3] = { 11025, 12000, 8000  };
+
+    uint32_t kbps = (ver == 3u) ? (uint32_t)br_v1[br_i] : (uint32_t)br_v2[br_i];
+    uint32_t hz   = (ver == 3u) ? (uint32_t)sr_v1[sr_i]
+                  : (ver == 2u) ? (uint32_t)sr_v2[sr_i]
+                                : (uint32_t)sr_v25[sr_i];
+    uint32_t coeff = (ver == 3u) ? 144000u : 72000u;
+    return (coeff * kbps) / hz + pad;
+}
+
 /* Scan past leading zero padding (up to 16 KB, e.g. menu_music.mp3 has 1044 zero bytes)
- * and locate either an ID3v2 tag or a valid MPEG-1/2 Layer III frame sync. */
+ * and locate either an ID3v2 tag or 2 consecutive valid MPEG Layer III frames
+ * (prevents false-positive MP3 detection on raw 16-bit PCM buffers!). */
 static uint32_t find_mp3_start_guest(uint32_t base, uint32_t len, int *out_found) {
     if (out_found) *out_found = 0;
     if (!base || len < 4u) return 0u;
@@ -223,18 +253,21 @@ static uint32_t find_mp3_start_guest(uint32_t base, uint32_t len, int *out_found
         return (skip < len) ? skip : nz;
     }
 
-    /* Scan up to 64 bytes from first non-zero byte for MPEG-1/2 Layer III frame sync */
+    /* Scan up to 64 bytes from first non-zero byte for 2 consecutive valid MPEG Layer III frames */
     uint32_t scan_end = nz + 64u;
-    if (scan_end + 3u > len) scan_end = len - 3u;
+    if (scan_end + 4u > len) scan_end = len - 4u;
     for (uint32_t i = nz; i <= scan_end; i++) {
-        if (RD8(base + i) == 0xFFu) {
-            uint8_t b1 = RD8(base + i + 1u);
-            uint8_t b2 = RD8(base + i + 2u);
-            if ((b1 & 0xE0u) == 0xE0u &&
-                (b1 & 0x18u) != 0x08u &&
-                (b1 & 0x06u) == 0x02u &&
-                (b2 & 0xF0u) != 0xF0u &&
-                (b2 & 0x0Cu) != 0x0Cu) {
+        uint8_t b0 = RD8(base + i);
+        if (b0 != 0xFFu) continue;
+        uint8_t b1 = RD8(base + i + 1u);
+        uint8_t b2 = RD8(base + i + 2u);
+        uint32_t fsz = mp3_header_frame_bytes(b0, b1, b2);
+        if (fsz < 24u || fsz > 2880u) continue;
+        if (i + fsz + 3u <= len) {
+            uint8_t n0 = RD8(base + i + fsz);
+            uint8_t n1 = RD8(base + i + fsz + 1u);
+            uint8_t n2 = RD8(base + i + fsz + 2u);
+            if ((n1 & 0xFEu) == (b1 & 0xFEu) && mp3_header_frame_bytes(n0, n1, n2) >= 24u) {
                 if (out_found) *out_found = 1;
                 return i;
             }
@@ -349,11 +382,19 @@ static int mp3_decode_next_frame(MssMp3State *st, FILE *fp, uint32_t file_base, 
             st->pcm_ch     = (info.channels >= 2) ? 2u : 1u;
             st->pcm_hz     = (info.hz > 0) ? (uint32_t)info.hz : 44100u;
             st->pcm_pos    = 0.0;
-            if (g_diag_mp3_dec < 6u) {
+            if (g_diag_mp3_dec < 10u) {
                 g_diag_mp3_dec++;
-                igi2_logf("MSS", "MP3_DEC_OK #%u hz=%u ch=%u samples=%d fbytes=%d",
-                          (unsigned)g_diag_mp3_dec, (unsigned)st->pcm_hz,
-                          (unsigned)st->pcm_ch, samples, info.frame_bytes);
+                int peak = 0;
+                uint32_t ntot = (uint32_t)samples * st->pcm_ch;
+                for (uint32_t k = 0u; k < ntot; k++) {
+                    int s = (int)st->pcm[k];
+                    if (s < 0) s = -s;
+                    if (s > peak) peak = s;
+                }
+                igi2_logf("MSS", "MP3_DEC_OK #%u va=0x%08X hz=%u ch=%u samples=%d fbytes=%d peak=%d",
+                          (unsigned)g_diag_mp3_dec, (unsigned)guest_va,
+                          (unsigned)st->pcm_hz, (unsigned)st->pcm_ch,
+                          samples, info.frame_bytes, peak);
             }
             return 1;
         }
@@ -1187,6 +1228,33 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         MssVoice *v = get_2d(a[0]);
         if (v) set_vol_pan_raw(v, a[1], a[2]);
         mss_unlock();
+    } else if (!strcmp(name, "_AIL_set_sample_volume@8")) {
+        mss_lock();
+        MssVoice *v = get_2d(a[0]);
+        if (v) {
+            float g = decode_mss_01(a[1]);
+            v->vol_l = g;
+            v->vol_r = g;
+        }
+        mss_unlock();
+    } else if (!strcmp(name, "_AIL_set_sample_volume_levels@12")) {
+        mss_lock();
+        MssVoice *v = get_2d(a[0]);
+        if (v) {
+            v->vol_l = decode_mss_01(a[1]);
+            v->vol_r = decode_mss_01(a[2]);
+        }
+        mss_unlock();
+    } else if (!strcmp(name, "_AIL_set_sample_pan@8")) {
+        mss_lock();
+        MssVoice *v = get_2d(a[0]);
+        if (v) {
+            float g = (v->vol_l > v->vol_r) ? v->vol_l : v->vol_r;
+            float p = (a[1] <= 127u) ? ((float)a[1] / 127.0f) : decode_mss_01(a[1]);
+            v->vol_l = g * (1.0f - (p > 0.5f ? (p - 0.5f) * 2.0f : 0.0f));
+            v->vol_r = g * (1.0f - (p < 0.5f ? (0.5f - p) * 2.0f : 0.0f));
+        }
+        mss_unlock();
     } else if (!strcmp(name, "_AIL_set_sample_loop_count@8")) {
         mss_lock();
         MssVoice *v = get_2d(a[0]);
@@ -1553,10 +1621,31 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
             s->vol_l = s->vol_r = g;
         }
         mss_unlock();
+    } else if (!strcmp(name, "_AIL_set_stream_volume@8")) {
+        mss_lock();
+        MssStream *s = get_stream(a[0]);
+        if (s) {
+            float g = decode_mss_01(a[1]);
+            s->vol_l = s->vol_r = g;
+        }
+        mss_unlock();
+    } else if (!strcmp(name, "_AIL_set_stream_volume_levels@12")) {
+        mss_lock();
+        MssStream *s = get_stream(a[0]);
+        if (s) {
+            s->vol_l = decode_mss_01(a[1]);
+            s->vol_r = decode_mss_01(a[2]);
+        }
+        mss_unlock();
     } else if (!strcmp(name, "_AIL_stream_status@4")) {
         MssStream *s = get_stream(a[0]);
         r = s ? s->status : MSS_SMP_DONE;
     } else {
+        static uint32_t s_unhandled_log = 0u;
+        if (s_unhandled_log < 16u) {
+            s_unhandled_log++;
+            igi2_logf("MSS", "UNHANDLED %s", name);
+        }
         return 0;
     }
 
