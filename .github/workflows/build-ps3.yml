@@ -19,7 +19,7 @@ jobs:
         id: recomp-cache
         with:
           path: recomp_cache
-          key: igi2-recomp-v4-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v5-${{ hashFiles('igi2.exe') }}
 
       - name: Build libigi2_recomp.a (v4 512MB sparse LE override)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
@@ -139,17 +139,19 @@ jobs:
               if (__builtin_expect(!b, 0)) b = guest_page_fault(pg);
               return b + (a & GUEST_PAGE_MASK);
           }
+          typedef uint16_t __attribute__((may_alias)) igi2_u16_a;
+          typedef uint32_t __attribute__((may_alias)) igi2_u32_a;
           static inline uint16_t igi2_ld16(const uint8_t *p) {
-              uint16_t v; __asm__ volatile ("lhbrx %0, 0, %1" : "=r"(v) : "r"(p) : "memory"); return v;
+              uint16_t v; __asm__ ("lhbrx %0, 0, %1" : "=r"(v) : "r"(p), "m"(*(const igi2_u16_a *)p)); return v;
           }
           static inline uint32_t igi2_ld32(const uint8_t *p) {
-              uint32_t v; __asm__ volatile ("lwbrx %0, 0, %1" : "=r"(v) : "r"(p) : "memory"); return v;
+              uint32_t v; __asm__ ("lwbrx %0, 0, %1" : "=r"(v) : "r"(p), "m"(*(const igi2_u32_a *)p)); return v;
           }
           static inline void igi2_st16(uint8_t *p, uint16_t v) {
-              __asm__ volatile ("sthbrx %0, 0, %1" : : "r"(v), "r"(p) : "memory");
+              __asm__ ("sthbrx %1, 0, %2" : "=m"(*(igi2_u16_a *)p) : "r"(v), "r"(p));
           }
           static inline void igi2_st32(uint8_t *p, uint32_t v) {
-              __asm__ volatile ("stwbrx %0, 0, %1" : : "r"(v), "r"(p) : "memory");
+              __asm__ ("stwbrx %1, 0, %2" : "=m"(*(igi2_u32_a *)p) : "r"(v), "r"(p));
           }
 
           static inline uint8_t  igi2_rd8 (uint32_t a) { return *igi2_gptr(a); }
@@ -193,6 +195,22 @@ jobs:
 
           static inline RtStr igi2_rep_movs(uint8_t *m, uint32_t df, uint32_t cx, uint32_t si, uint32_t di, uint32_t sz) {
               (void)m;
+              if (__builtin_expect(!df && cx > 0u, 1)) {
+                  uint32_t rem = cx * sz;
+                  while (rem > 0u) {
+                      uint32_t soff = si & GUEST_PAGE_MASK;
+                      uint32_t doff = di & GUEST_PAGE_MASK;
+                      uint32_t c = rem;
+                      if (c > GUEST_PAGE_SIZE - soff) c = GUEST_PAGE_SIZE - soff;
+                      if (c > GUEST_PAGE_SIZE - doff) c = GUEST_PAGE_SIZE - doff;
+                      uint8_t *sp = igi2_gptr(si);
+                      uint8_t *dp = igi2_gptr(di);
+                      memmove(dp, sp, c);
+                      si += c; di += c; rem -= c;
+                  }
+                  RtStr r = { 0u, si, di };
+                  return r;
+              }
               int32_t step = df ? -(int32_t)sz : (int32_t)sz;
               while (cx) {
                   if (sz == 1u)      igi2_wr8 (di, igi2_rd8 (si));
@@ -208,6 +226,19 @@ jobs:
 
           static inline RtStr igi2_rep_stos(uint8_t *m, uint32_t df, uint32_t cx, uint32_t di, uint32_t ax, uint32_t sz) {
               (void)m;
+              if (__builtin_expect(!df && cx > 0u && (sz == 1u || ax == 0u), 1)) {
+                  uint32_t rem = cx * sz;
+                  int bv = (int)(ax & 0xFFu);
+                  while (rem > 0u) {
+                      uint32_t doff = di & GUEST_PAGE_MASK;
+                      uint32_t c = rem;
+                      if (c > GUEST_PAGE_SIZE - doff) c = GUEST_PAGE_SIZE - doff;
+                      memset(igi2_gptr(di), bv, c);
+                      di += c; rem -= c;
+                  }
+                  RtStr r = { 0u, 0u, di };
+                  return r;
+              }
               int32_t step = df ? -(int32_t)sz : (int32_t)sz;
               while (cx) {
                   if (sz == 1u)      igi2_wr8 (di, (uint8_t)ax);
@@ -294,7 +325,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: recomp_cache
-          key: igi2-recomp-v4-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v5-${{ hashFiles('igi2.exe') }}
 
       - name: Verify recomp_cache
         run: |
