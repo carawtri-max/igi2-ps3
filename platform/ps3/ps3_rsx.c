@@ -228,6 +228,10 @@ static uint32_t g_diag_win_frames = 0;
 static uint32_t g_diag_max_frame_ms = 0;
 static uint32_t g_diag_draws = 0;
 static uint64_t g_diag_draw_us = 0;
+extern uint64_t g_d3d8_unp_us;
+extern uint64_t g_mem_stall_us;
+extern uint32_t g_mem_vram_in_win;
+extern uint32_t g_mem_hdd_in_win;
 static inline uint64_t rsx_now_us(void) { struct timeval tv; gettimeofday(&tv, NULL); return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec; }
 static uint32_t g_diag_tris = 0;
 static uint32_t g_diag_tex_uploads = 0;
@@ -627,12 +631,8 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
         rt->vram_ptr = NULL;
     }
 
-    rt->vram_ptr = rsxMemalign(128u, byte_size);
-    if (!rt->vram_ptr) return;
-    memcpy(rt->vram_ptr, pixels, byte_size);
-    rsx_mem_barrier();
-    rsxAddressToOffset(rt->vram_ptr, &rt->vram_offset);
-
+    int is_dxt = (d3dfmt == D3DFMT_DXT1 || d3dfmt == D3DFMT_DXT3 || d3dfmt == D3DFMT_DXT5);
+    int use_16 = (!is_dxt && w > 0u && h > 0u && (w * h) >= 4096u && byte_size >= w * h * 4u);
     u8 gcm_fmt = (u8)(0x85u | 0x20u);
     u32 pitch  = w * 4u;
     if (d3dfmt == D3DFMT_DXT1) {
@@ -644,7 +644,28 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
     } else if (d3dfmt == D3DFMT_DXT5) {
         gcm_fmt = (u8)(0x88u | 0x20u);
         pitch = ((w + 3u) >> 2) * 16u;
+    } else if (use_16) {
+        gcm_fmt = (u8)(0x83u | 0x20u); /* GCM_TEXTURE_A4R4G4B4 linear: 50% VRAM! */
+        pitch = w * 2u;
     }
+
+    uint32_t alloc_sz = use_16 ? (w * h * 2u) : byte_size;
+    rt->vram_ptr = rsxMemalign(128u, alloc_sz);
+    if (!rt->vram_ptr) return;
+    if (use_16) {
+        const uint32_t *sp = (const uint32_t *)pixels;
+        uint16_t *dp = (uint16_t *)rt->vram_ptr;
+        uint32_t np = w * h;
+        for (uint32_t i = 0u; i < np; i++) {
+            uint32_t c = sp[i];
+            dp[i] = (uint16_t)(((c >> 16) & 0xF000u) | ((c >> 12) & 0x0F00u) |
+                               ((c >>  8) & 0x00F0u) | ((c >>  4) & 0x000Fu));
+        }
+    } else {
+        memcpy(rt->vram_ptr, pixels, byte_size);
+    }
+    rsx_mem_barrier();
+    rsxAddressToOffset(rt->vram_ptr, &rt->vram_offset);
 
     memset(&rt->gcm_tex, 0, sizeof(rt->gcm_tex));
     rt->gcm_tex.format    = gcm_fmt;
@@ -1103,11 +1124,16 @@ static void rsx_on_present(void) {
         uint32_t avg_ms  = win_ms / (g_diag_win_frames ? g_diag_win_frames : 1u);
         uint32_t dpf     = g_diag_draws / (g_diag_win_frames ? g_diag_win_frames : 1u);
         uint32_t tpf     = g_diag_tris  / (g_diag_win_frames ? g_diag_win_frames : 1u);
-        uint32_t draw_ms = (uint32_t)((g_diag_draw_us / 1000ULL) / (g_diag_win_frames ? g_diag_win_frames : 1u));
+        uint32_t fdiv    = g_diag_win_frames ? g_diag_win_frames : 1u;
+        uint32_t draw_ms = (uint32_t)((g_diag_draw_us / 1000ULL) / fdiv);
+        uint32_t unp_ms  = (uint32_t)((g_d3d8_unp_us  / 1000ULL) / fdiv);
+        uint32_t mem_ms  = (uint32_t)((g_mem_stall_us / 1000ULL) / fdiv);
         igi2_logf("PERF",
-                  "fps=%u.%u avg=%ums max=%ums draw=%ums draws/f=%u tris/f=%u tex=%u | GLITCH dark_tri=%u nan=%u zero_mvp=%u bad_tex=%u neg_w=%u zfix=%u blank_f=%u draw_swing=%u z_fight=%u",
+                  "fps=%u.%u avg=%ums max=%ums draw=%ums unp=%ums mem=%ums(v=%u,h=%u) draws/f=%u tris/f=%u tex=%u | GLITCH dark_tri=%u nan=%u zero_mvp=%u bad_tex=%u neg_w=%u zfix=%u blank_f=%u draw_swing=%u z_fight=%u",
                   (unsigned)(fps_x10 / 10u), (unsigned)(fps_x10 % 10u),
                   (unsigned)avg_ms, (unsigned)g_diag_max_frame_ms, (unsigned)draw_ms,
+                  (unsigned)unp_ms, (unsigned)mem_ms,
+                  (unsigned)g_mem_vram_in_win, (unsigned)g_mem_hdd_in_win,
                   (unsigned)dpf, (unsigned)tpf, (unsigned)g_diag_tex_uploads,
                   (unsigned)g_err_dark_tri, (unsigned)g_err_nan_vert,
                   (unsigned)g_err_zero_mvp, (unsigned)g_err_bad_tex,
@@ -1119,6 +1145,10 @@ static void rsx_on_present(void) {
         g_diag_max_frame_ms = 0;
         g_diag_draws = 0;
         g_diag_draw_us = 0;
+        g_d3d8_unp_us = 0;
+        g_mem_stall_us = 0;
+        g_mem_vram_in_win = 0;
+        g_mem_hdd_in_win = 0;
         g_diag_tris = 0;
         g_err_dark_tri = 0;
         g_err_nan_vert = 0;
