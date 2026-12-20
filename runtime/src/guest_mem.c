@@ -207,20 +207,28 @@ static void discard_swap_page(uint32_t idx) {
     }
 }
 
+typedef uint64_t igi2_v2u64 __attribute__((vector_size(16)));
+
+/* 128-bit vector-unrolled 1 MB copy (emits AltiVec 16B loads/stores on Cell PPU,
+ * halving uncached RSX VRAM read bus transactions vs 64-bit scalar loads). */
 static void copy_1mb_fast(uint8_t *dst, const uint8_t *src) {
-    uint64_t *d = (uint64_t *)(void *)dst;
-    const uint64_t *s = (const uint64_t *)(const void *)src;
-    const uint32_t n = GUEST_PAGE_SIZE / 8u;
-    for (uint32_t i = 0u; i < n; i += 4u) {
-        uint64_t a = s[i];
-        uint64_t b = s[i + 1u];
-        uint64_t c = s[i + 2u];
-        uint64_t e = s[i + 3u];
-        d[i]      = a;
-        d[i + 1u] = b;
-        d[i + 2u] = c;
-        d[i + 3u] = e;
+    if ((((uintptr_t)dst | (uintptr_t)src) & 15u) == 0u) {
+        igi2_v2u64 *d = (igi2_v2u64 *)(void *)dst;
+        const igi2_v2u64 *s = (const igi2_v2u64 *)(const void *)src;
+        const uint32_t n = GUEST_PAGE_SIZE / 16u;
+        for (uint32_t i = 0u; i < n; i += 4u) {
+            igi2_v2u64 a = s[i];
+            igi2_v2u64 b = s[i + 1u];
+            igi2_v2u64 c = s[i + 2u];
+            igi2_v2u64 e = s[i + 3u];
+            d[i]      = a;
+            d[i + 1u] = b;
+            d[i + 2u] = c;
+            d[i + 3u] = e;
+        }
+        return;
     }
+    memcpy(dst, src, GUEST_PAGE_SIZE);
 }
 
 static int alloc_vram_slot(void) {
@@ -425,7 +433,8 @@ static int swap_out_lru_page_inner(uint32_t keep_page) {
         if (g_page_pinned[idx] > 0u) continue;      /* active audio sample buffer */
         if (!g_guest_pages[idx]) continue;
 
-        uint32_t tier = (idx >= 0x094u) ? 0u : 1u; /* true LRU across ALL heap pages 0x094..0x1FF */
+        uint32_t top_page = g_heap_top >> GUEST_PAGE_SHIFT;
+        uint32_t tier = (idx >= top_page) ? 0u : ((idx >= 0x094u) ? 1u : 2u);
         if (best_idx == 0u || tier < best_tier ||
             (tier == best_tier && g_page_last_tick[idx] < best_tick)) {
             best_idx  = idx;
@@ -755,7 +764,7 @@ void guest_mem_zero(uint32_t va, uint32_t len) {
         uint8_t *p = g_guest_pages[idx];
         if (p) {
             memset(p + off, 0, chunk);
-        } else if (g_sparse[idx].count > 0u || g_page_vram_slot[idx] >= 0 || g_page_swap_slot[idx] >= 0) {
+        } else if (g_sparse[idx].count > 0u || g_zram[idx].data != NULL || g_page_vram_slot[idx] >= 0 || g_page_swap_slot[idx] >= 0) {
             if (off == 0u && chunk == GUEST_PAGE_SIZE) {
                 discard_sparse_page(idx);
                 discard_swap_page(idx); discard_zram_page(idx);
@@ -813,7 +822,7 @@ uint8_t *guest_page_fault(uint32_t page_idx) {
             g_last_emerg_tick = g_fault_tick;
             guest_mem_reclaim_pages(page_idx, 0);
         }
-        uint32_t target_mb = (g_soft_cap_mb > 4u) ? (g_soft_cap_mb - 4u) : g_soft_cap_mb;
+        uint32_t target_mb = (g_soft_cap_mb > 1u) ? (g_soft_cap_mb - 1u) : g_soft_cap_mb;
         if (g_committed_pages >= g_soft_cap_mb) {
             while (g_committed_pages > target_mb) {
                 if (!swap_out_lru_page(page_idx)) break;
@@ -886,6 +895,9 @@ int guest_mem_init(void) {
     memset(g_guest_pages, 0, sizeof(g_guest_pages));
     memset(g_page_is_lv2, 0, sizeof(g_page_is_lv2));
     memset(g_sparse, 0, sizeof(g_sparse));
+    memset(g_zram, 0, sizeof(g_zram));
+    g_zram_pages = 0u;
+    g_zram_bytes = 0u;
     memset(g_page_last_tick, 0, sizeof(g_page_last_tick));
     memset(g_page_pinned, 0, sizeof(g_page_pinned));
     memset(g_vram_slots, 0, sizeof(g_vram_slots));
@@ -921,7 +933,7 @@ int guest_mem_init(void) {
     g_heap_released_total = 0u;
     /* Pre-allocate page 0 as safe zeroed guard page */
     guest_page_fault(0u);
-    guest_mem_log_stats("init-LV2-1M-512M-VramSwap136M-Cap162M");
+    guest_mem_log_stats("init-LV2-1M-512M-VramSwap160M-3TierVec-Cap162M");
     return 0;
 }
 
@@ -968,7 +980,7 @@ uint8_t igi2_rd8(uint32_t addr) {
     uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
     uint8_t *p = g_guest_pages[idx];
     if (p) return p[addr & GUEST_PAGE_MASK];
-    if (g_page_vram_slot[idx] >= 0 || g_page_swap_slot[idx] >= 0) {
+    if (g_zram[idx].data != NULL || g_page_vram_slot[idx] >= 0 || g_page_swap_slot[idx] >= 0) {
         p = guest_page_fault(idx);
         return p ? p[addr & GUEST_PAGE_MASK] : 0u;
     }
@@ -981,7 +993,7 @@ uint16_t igi2_rd16(uint32_t addr) {
     if (off <= GUEST_PAGE_SIZE - 2u) {
         uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
         uint8_t *p = g_guest_pages[idx];
-        if (!p && (g_page_vram_slot[idx] >= 0 || g_page_swap_slot[idx] >= 0)) p = guest_page_fault(idx);
+        if (!p && (g_zram[idx].data != NULL || g_page_vram_slot[idx] >= 0 || g_page_swap_slot[idx] >= 0)) p = guest_page_fault(idx);
         if (p) {
             return (uint16_t)p[off] | ((uint16_t)p[off + 1u] << 8);
         }
@@ -995,7 +1007,7 @@ uint32_t igi2_rd32(uint32_t addr) {
     if (off <= GUEST_PAGE_SIZE - 4u) {
         uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
         uint8_t *p = g_guest_pages[idx];
-        if (!p && (g_page_vram_slot[idx] >= 0 || g_page_swap_slot[idx] >= 0)) p = guest_page_fault(idx);
+        if (!p && (g_zram[idx].data != NULL || g_page_vram_slot[idx] >= 0 || g_page_swap_slot[idx] >= 0)) p = guest_page_fault(idx);
         if (p) {
             return (uint32_t)p[off] |
                    ((uint32_t)p[off + 1u] << 8) |
@@ -1020,7 +1032,7 @@ void igi2_wr8(uint32_t addr, uint8_t val) {
     uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
     uint8_t *p = g_guest_pages[idx];
     if (!p) {
-        if (val == 0u && g_sparse[idx].count == 0u && g_page_vram_slot[idx] < 0 && g_page_swap_slot[idx] < 0) return;
+        if (val == 0u && g_sparse[idx].count == 0u && g_zram[idx].data == NULL && g_page_vram_slot[idx] < 0 && g_page_swap_slot[idx] < 0) return;
         p = guest_page_fault(idx);
         if (!p) return;
     }
@@ -1033,7 +1045,7 @@ void igi2_wr16(uint32_t addr, uint16_t val) {
         uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
         uint8_t *p = g_guest_pages[idx];
         if (!p) {
-            if (val == 0u && g_sparse[idx].count == 0u && g_page_vram_slot[idx] < 0 && g_page_swap_slot[idx] < 0) return;
+            if (val == 0u && g_sparse[idx].count == 0u && g_zram[idx].data == NULL && g_page_vram_slot[idx] < 0 && g_page_swap_slot[idx] < 0) return;
             p = guest_page_fault(idx);
             if (!p) return;
         }
@@ -1051,7 +1063,7 @@ void igi2_wr32(uint32_t addr, uint32_t val) {
         uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
         uint8_t *p = g_guest_pages[idx];
         if (!p) {
-            if (val == 0u && g_sparse[idx].count == 0u && g_page_vram_slot[idx] < 0 && g_page_swap_slot[idx] < 0) return;
+            if (val == 0u && g_sparse[idx].count == 0u && g_zram[idx].data == NULL && g_page_vram_slot[idx] < 0 && g_page_swap_slot[idx] < 0) return;
             p = guest_page_fault(idx);
             if (!p) return;
         }
