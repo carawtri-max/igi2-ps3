@@ -941,8 +941,8 @@ static void d3d8_fill_caps(uint32_t pCaps) {
     WR32(pCaps + 136u, 0x000000FFu);  /* StencilCaps */
     WR32(pCaps + 140u, 0x00080008u);  /* FVFCaps */
     WR32(pCaps + 144u, 0x00FFFFFFu);  /* TextureOpCaps: all */
-    WR32(pCaps + 148u, 1u);           /* MaxTextureBlendStages (1-stage RSX shader) */
-    WR32(pCaps + 152u, 1u);           /* MaxSimultaneousTextures (forces single-stage path) */
+    WR32(pCaps + 148u, 8u);           /* MaxTextureBlendStages (IGI 2 requires >= 2) */
+    WR32(pCaps + 152u, 8u);           /* MaxSimultaneousTextures (IGI 2 requires >= 2) */
     WR32(pCaps + 156u, 0x0000007Fu);  /* VertexProcessingCaps */
     WR32(pCaps + 160u, 8u);           /* MaxActiveLights */
     WR32(pCaps + 164u, 6u);           /* MaxUserClipPlanes */
