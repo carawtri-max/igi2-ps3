@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
 
 /* ---- External guest allocator (runtime/src/guest_mem.c & win32_stubs.c free-list) ---- */
 extern uint8_t *g_guest_pages[];
@@ -254,19 +255,30 @@ static int      g_mvp_dirty    = 1;
 static uint32_t g_cur_fvf      = 0;
 #define D3D8_MAX_VS 64u
 typedef struct {
-    uint8_t  valid;
-    uint8_t  num_streams;
-    uint8_t  has_pos,  pos_stream,  pos_dtype;  uint16_t pos_off;
-    uint8_t  has_norm, norm_stream, norm_dtype; uint16_t norm_off;
-    uint8_t  has_diff, diff_stream, diff_dtype; uint16_t diff_off;
-    uint8_t  has_uv0,  uv0_stream,  uv0_dtype;  uint16_t uv0_off;
-    uint8_t  has_uv1,  uv1_stream,  uv1_dtype;  uint16_t uv1_off;
-    uint32_t fvf;
-    uint32_t pfunc;
-    uint32_t raw_toks[12];
-    uint8_t  raw_ntok;
+    uint8_t  used;
+    uint8_t  stream;
+    uint8_t  dtype;
+    uint16_t off;
+} D3D8VSReg;
+typedef struct {
+    uint8_t   valid;
+    uint8_t   num_streams;
+    uint8_t   has_pos,  pos_stream,  pos_dtype;  uint16_t pos_off;
+    uint8_t   has_norm, norm_stream, norm_dtype; uint16_t norm_off;
+    uint8_t   has_diff, diff_stream, diff_dtype; uint16_t diff_off;
+    uint8_t   has_uv0,  uv0_stream,  uv0_dtype;  uint16_t uv0_off;
+    uint8_t   has_uv1,  uv1_stream,  uv1_dtype;  uint16_t uv1_off;
+    uint32_t  fvf;
+    uint32_t  pfunc;
+    uint32_t  raw_toks[12];
+    uint8_t   raw_ntok;
+    D3D8VSReg regs[16];
+    uint32_t  code[256];
+    uint16_t  code_len;
 } D3D8VSDecl;
 static D3D8VSDecl g_vs_decls[D3D8_MAX_VS];
+static float      g_vs_const[96][4];
+static uint32_t   g_vs_out_log_mask = 0u;
 static int32_t    g_cur_vs_idx = -1;
 static int32_t  g_stream_vb[4] = {-1, -1, -1, -1};
 static uint32_t g_stream_stride[4] = {0, 0, 0, 0};
@@ -835,6 +847,283 @@ static inline uint32_t vsd_dtype_bytes(uint32_t dtype) {
     }
 }
 
+static inline void vs11_read_src(uint32_t tok, const float r[12][4], const float v[16][4], int a0, float out[4]) {
+    uint32_t type = (tok >> 28) & 0x7u;
+    uint32_t reg  = tok & 0x7FFu;
+    const float *src = NULL;
+    static const float zero4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (type == 0u) {
+        src = (reg < 12u) ? r[reg] : zero4;
+    } else if (type == 1u) {
+        src = (reg < 16u) ? v[reg] : zero4;
+    } else if (type == 2u) {
+        int idx = (int)reg + ((tok & (1u << 13)) ? a0 : 0);
+        src = (idx >= 0 && idx < 96) ? g_vs_const[idx] : zero4;
+    } else {
+        src = zero4;
+    }
+    uint32_t sw = (tok >> 16) & 0xFFu;
+    out[0] = src[sw & 3u];
+    out[1] = src[(sw >> 2) & 3u];
+    out[2] = src[(sw >> 4) & 3u];
+    out[3] = src[(sw >> 6) & 3u];
+    uint32_t mod = (tok >> 24) & 0xFu;
+    if (mod == 1u) {
+        out[0] = -out[0]; out[1] = -out[1]; out[2] = -out[2]; out[3] = -out[3];
+    }
+}
+
+static inline void vs11_write_dst(uint32_t tok, const float val[4],
+                                  float r[12][4], int *a0,
+                                  float oPos[4], float oD0[4], int *wrote_od0,
+                                  float oT0[4], float oT1[4]) {
+    uint32_t type  = (tok >> 28) & 0x7u;
+    uint32_t reg   = tok & 0x7FFu;
+    uint32_t wmask = (tok >> 16) & 0xFu;
+    if (type == 3u) { /* a0.x */
+        if (wmask & 1u) *a0 = (int)floorf(val[0] + 0.5f);
+        return;
+    }
+    float *dst = NULL;
+    if (type == 0u) {
+        if (reg < 12u) dst = r[reg];
+    } else if (type == 4u) {
+        if (reg == 0u) dst = oPos;
+    } else if (type == 5u) {
+        if (reg == 0u) { dst = oD0; *wrote_od0 = 1; }
+    } else if (type == 6u) {
+        if (reg == 0u) dst = oT0;
+        else if (reg == 1u) dst = oT1;
+    }
+    if (!dst) return;
+    if (wmask & 1u) dst[0] = val[0];
+    if (wmask & 2u) dst[1] = val[1];
+    if (wmask & 4u) dst[2] = val[2];
+    if (wmask & 8u) dst[3] = val[3];
+}
+
+static inline uint8_t f32_to_u8_clamped(float f) {
+    if (f <= 0.0f) return 0u;
+    if (f >= 1.0f) return 255u;
+    return (uint8_t)(f * 255.0f + 0.5f);
+}
+
+static void vs11_exec_vertex(const D3D8VSDecl *d, const float vreg[16][4], D3D8Vert *outv) {
+    float r[12][4];
+    memset(r, 0, sizeof(r));
+    int a0 = 0;
+    float oPos[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float oD0[4]  = {1.0f, 1.0f, 1.0f, 1.0f};
+    float oT0[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+    float oT1[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+    int wrote_od0 = 0;
+
+    uint32_t pc = 1u;
+    uint32_t len = (uint32_t)d->code_len;
+    while (pc < len) {
+        uint32_t tok = d->code[pc++];
+        uint32_t op  = tok & 0xFFFFu;
+        if (op == 0xFFFFu) break; /* D3DVS_END */
+        if (op == 0xFFFEu) { /* COMMENT */
+            uint32_t csz = (tok >> 16) & 0x7FFFu;
+            pc += csz;
+            continue;
+        }
+        if (op == 0u) continue; /* NOP */
+        if (pc >= len) break;
+        uint32_t dst = d->code[pc++];
+        float s0[4], s1[4], s2[4], res[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        switch (op) {
+            case 1u: /* MOV */
+                if (pc >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                res[0] = s0[0]; res[1] = s0[1]; res[2] = s0[2]; res[3] = s0[3];
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 2u: /* ADD */
+                if (pc + 1u >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                vs11_read_src(d->code[pc++], r, vreg, a0, s1);
+                for (int k = 0; k < 4; k++) res[k] = s0[k] + s1[k];
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 3u: /* SUB */
+                if (pc + 1u >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                vs11_read_src(d->code[pc++], r, vreg, a0, s1);
+                for (int k = 0; k < 4; k++) res[k] = s0[k] - s1[k];
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 4u: /* MAD */
+                if (pc + 2u >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                vs11_read_src(d->code[pc++], r, vreg, a0, s1);
+                vs11_read_src(d->code[pc++], r, vreg, a0, s2);
+                for (int k = 0; k < 4; k++) res[k] = s0[k] * s1[k] + s2[k];
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 5u: /* MUL */
+                if (pc + 1u >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                vs11_read_src(d->code[pc++], r, vreg, a0, s1);
+                for (int k = 0; k < 4; k++) res[k] = s0[k] * s1[k];
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 6u: { /* RCP */
+                if (pc >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                float q = (fabsf(s0[0]) > 1e-12f) ? (1.0f / s0[0]) : 1e12f;
+                res[0] = res[1] = res[2] = res[3] = q;
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            }
+            case 7u: { /* RSQ */
+                if (pc >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                float a = fabsf(s0[0]);
+                float q = (a > 1e-12f) ? (1.0f / sqrtf(a)) : 1e12f;
+                res[0] = res[1] = res[2] = res[3] = q;
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            }
+            case 8u: { /* DP3 */
+                if (pc + 1u >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                vs11_read_src(d->code[pc++], r, vreg, a0, s1);
+                float dp = s0[0]*s1[0] + s0[1]*s1[1] + s0[2]*s1[2];
+                res[0] = res[1] = res[2] = res[3] = dp;
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            }
+            case 9u: { /* DP4 */
+                if (pc + 1u >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                vs11_read_src(d->code[pc++], r, vreg, a0, s1);
+                float dp = s0[0]*s1[0] + s0[1]*s1[1] + s0[2]*s1[2] + s0[3]*s1[3];
+                res[0] = res[1] = res[2] = res[3] = dp;
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            }
+            case 10u: /* MIN */
+                if (pc + 1u >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                vs11_read_src(d->code[pc++], r, vreg, a0, s1);
+                for (int k = 0; k < 4; k++) res[k] = (s0[k] < s1[k]) ? s0[k] : s1[k];
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 11u: /* MAX */
+                if (pc + 1u >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                vs11_read_src(d->code[pc++], r, vreg, a0, s1);
+                for (int k = 0; k < 4; k++) res[k] = (s0[k] > s1[k]) ? s0[k] : s1[k];
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 12u: /* SLT */
+                if (pc + 1u >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                vs11_read_src(d->code[pc++], r, vreg, a0, s1);
+                for (int k = 0; k < 4; k++) res[k] = (s0[k] < s1[k]) ? 1.0f : 0.0f;
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 13u: /* SGE */
+                if (pc + 1u >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                vs11_read_src(d->code[pc++], r, vreg, a0, s1);
+                for (int k = 0; k < 4; k++) res[k] = (s0[k] >= s1[k]) ? 1.0f : 0.0f;
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 14u: case 32u: { /* EXP / EXPP */
+                if (pc >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                float fl = floorf(s0[0]);
+                res[0] = powf(2.0f, fl);
+                res[1] = s0[0] - fl;
+                res[2] = powf(2.0f, s0[0]);
+                res[3] = 1.0f;
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            }
+            case 15u: case 33u: { /* LOG / LOGP */
+                if (pc >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                float a = fabsf(s0[0]);
+                float lg = (a > 1e-12f) ? (logf(a) * 1.44269504f) : -128.0f;
+                res[0] = floorf(lg); res[1] = a / powf(2.0f, res[0]); res[2] = lg; res[3] = 1.0f;
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            }
+            case 16u: { /* LIT */
+                if (pc >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                float p = s0[3]; if (p < -127.99f) p = -127.99f; if (p > 127.99f) p = 127.99f;
+                res[0] = 1.0f;
+                res[1] = (s0[0] > 0.0f) ? s0[0] : 0.0f;
+                res[2] = (s0[0] > 0.0f && s0[1] > 0.0f) ? powf(s0[1], p) : 0.0f;
+                res[3] = 1.0f;
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            }
+            case 17u: /* DST */
+                if (pc + 1u >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                vs11_read_src(d->code[pc++], r, vreg, a0, s1);
+                res[0] = 1.0f; res[1] = s0[1] * s1[1]; res[2] = s0[2]; res[3] = s1[3];
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 18u: /* LRP */
+                if (pc + 2u >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                vs11_read_src(d->code[pc++], r, vreg, a0, s1);
+                vs11_read_src(d->code[pc++], r, vreg, a0, s2);
+                for (int k = 0; k < 4; k++) res[k] = s0[k] * (s1[k] - s2[k]) + s2[k];
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 19u: /* FRC */
+                if (pc >= len) break;
+                vs11_read_src(d->code[pc++], r, vreg, a0, s0);
+                for (int k = 0; k < 4; k++) res[k] = s0[k] - floorf(s0[k]);
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 20u: case 21u: case 22u: case 23u: case 24u: { /* M4x4, M4x3, M3x4, M3x3, M3x2 */
+                if (pc + 1u >= len) break;
+                uint32_t st0 = d->code[pc++];
+                uint32_t st1 = d->code[pc++];
+                vs11_read_src(st0, r, vreg, a0, s0);
+                int rows = (op == 20u || op == 22u) ? 4 : ((op == 24u) ? 2 : 3);
+                int cols = (op == 20u || op == 21u) ? 4 : 3;
+                for (int k = 0; k < rows; k++) {
+                    vs11_read_src(st1 + (uint32_t)k, r, vreg, a0, s1);
+                    float dp = s0[0]*s1[0] + s0[1]*s1[1] + s0[2]*s1[2] + (cols == 4 ? s0[3]*s1[3] : 0.0f);
+                    res[k] = dp;
+                }
+                vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            }
+            default:
+                /* Unknown opcode: stop safely */
+                pc = len;
+                break;
+        }
+    }
+
+    outv->px = oPos[0]; outv->py = oPos[1]; outv->pz = oPos[2]; outv->rhw = oPos[3];
+    outv->is_rhw = 2u;
+    outv->u0 = oT0[0]; outv->v0 = oT0[1];
+    outv->u1 = oT1[0]; outv->v1 = oT1[1];
+    outv->tex_count = 2u;
+    if (wrote_od0) {
+        uint32_t ca = f32_to_u8_clamped(oD0[3]);
+        uint32_t cr = f32_to_u8_clamped(oD0[0]);
+        uint32_t cg = f32_to_u8_clamped(oD0[1]);
+        uint32_t cb = f32_to_u8_clamped(oD0[2]);
+        outv->diffuse = (ca << 24) | (cr << 16) | (cg << 8) | cb;
+        outv->has_diffuse = 1u;
+    } else {
+        outv->diffuse = 0xFFFFFFFFu;
+        outv->has_diffuse = 0u;
+    }
+}
+
 static int d3d8_unpack_verts_decl(const D3D8VSDecl *d, uint32_t vbase, uint32_t count) {
     if (!d || !d->valid || count == 0u) return 0;
     if (count > g_vert_cap) {
@@ -854,6 +1143,60 @@ static int d3d8_unpack_verts_decl(const D3D8VSDecl *d, uint32_t vbase, uint32_t 
     }
     float sx = (g_st.backbuf_w > 0) ? (1280.0f / (float)g_st.backbuf_w) : 1.0f;
     float sy = (g_st.backbuf_h > 0) ? (720.0f  / (float)g_st.backbuf_h) : 1.0f;
+    if (d->code_len > 1u && (d->code[0] & 0xFFFF0000u) == 0xFFFE0000u) {
+        for (uint32_t i = 0u; i < count; i++) {
+            float vreg[16][4];
+            for (uint32_t ri = 0u; ri < 16u; ri++) {
+                if (!d->regs[ri].used) continue;
+                uint32_t st = d->regs[ri].stream;
+                if (st >= 4u || !sbase[st]) {
+                    vreg[ri][0] = 0.0f; vreg[ri][1] = 0.0f; vreg[ri][2] = 0.0f; vreg[ri][3] = 1.0f;
+                    continue;
+                }
+                uint32_t p = sbase[st] + i * sstr[st] + d->regs[ri].off;
+                uint8_t dt = d->regs[ri].dtype;
+                if (dt == 0u) {
+                    vreg[ri][0] = rd_f32(p); vreg[ri][1] = 0.0f; vreg[ri][2] = 0.0f; vreg[ri][3] = 1.0f;
+                } else if (dt == 1u) {
+                    vreg[ri][0] = rd_f32(p); vreg[ri][1] = rd_f32(p + 4u); vreg[ri][2] = 0.0f; vreg[ri][3] = 1.0f;
+                } else if (dt == 2u) {
+                    vreg[ri][0] = rd_f32(p); vreg[ri][1] = rd_f32(p + 4u); vreg[ri][2] = rd_f32(p + 8u); vreg[ri][3] = 1.0f;
+                } else if (dt == 3u) {
+                    vreg[ri][0] = rd_f32(p); vreg[ri][1] = rd_f32(p + 4u); vreg[ri][2] = rd_f32(p + 8u); vreg[ri][3] = rd_f32(p + 12u);
+                } else if (dt == 4u) {
+                    uint32_t c = RD32(p);
+                    vreg[ri][0] = (float)((c >> 16) & 0xFFu) * (1.0f / 255.0f);
+                    vreg[ri][1] = (float)((c >>  8) & 0xFFu) * (1.0f / 255.0f);
+                    vreg[ri][2] = (float)(c & 0xFFu)         * (1.0f / 255.0f);
+                    vreg[ri][3] = (float)((c >> 24) & 0xFFu) * (1.0f / 255.0f);
+                } else if (dt == 6u) {
+                    vreg[ri][0] = (float)(int16_t)RD16(p); vreg[ri][1] = (float)(int16_t)RD16(p + 2u);
+                    vreg[ri][2] = 0.0f; vreg[ri][3] = 1.0f;
+                } else if (dt == 7u) {
+                    vreg[ri][0] = (float)(int16_t)RD16(p); vreg[ri][1] = (float)(int16_t)RD16(p + 2u);
+                    vreg[ri][2] = (float)(int16_t)RD16(p + 4u); vreg[ri][3] = (float)(int16_t)RD16(p + 6u);
+                } else {
+                    uint32_t c = RD32(p);
+                    vreg[ri][0] = (float)(c & 0xFFu); vreg[ri][1] = (float)((c >> 8) & 0xFFu);
+                    vreg[ri][2] = (float)((c >> 16) & 0xFFu); vreg[ri][3] = (float)((c >> 24) & 0xFFu);
+                }
+            }
+            D3D8Vert *v = &g_vert_scratch[i];
+            memset(v, 0, sizeof(*v));
+            vs11_exec_vertex(d, vreg, v);
+        }
+        if (g_cur_vs_idx >= 0 && g_cur_vs_idx < 32 && !(g_vs_out_log_mask & (1u << g_cur_vs_idx))) {
+            g_vs_out_log_mask |= (1u << g_cur_vs_idx);
+            const D3D8Vert *v0 = &g_vert_scratch[0];
+            igi2_logf("VS_OUT", "id=%d len=%u ver=%08X oPos=(%.2f,%.2f,%.2f,%.2f) oT0=(%.3f,%.3f) oT1=(%.3f,%.3f) diff=%08X t0=%d t1=%d",
+                      (int)g_cur_vs_idx, (unsigned)d->code_len, (unsigned)d->code[0],
+                      (double)v0->px, (double)v0->py, (double)v0->pz, (double)v0->rhw,
+                      (double)v0->u0, (double)v0->v0, (double)v0->u1, (double)v0->v1,
+                      (unsigned)v0->diffuse, (int)g_st.bound_tex[0], (int)g_st.bound_tex[1]);
+        }
+        return 1;
+    }
+
     uint8_t tc = (uint8_t)(d->has_uv1 ? 2u : (d->has_uv0 ? 1u : 0u));
 
     for (uint32_t i = 0u; i < count; i++) {
@@ -1716,7 +2059,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             if (vbid >= 0 && nv > 0 && g_backend.on_draw) {
                 uint32_t stride = g_stream_stride[0];
                 uint32_t fvf = g_cur_fvf ? g_cur_fvf : g_vbs[vbid].fvf;
-                int unp_ok = (g_cur_is_vs && g_cur_vs_idx >= 0 && g_cur_vs_idx < (int32_t)D3D8_MAX_VS && g_vs_decls[g_cur_vs_idx].valid && g_vs_decls[g_cur_vs_idx].num_streams > 1u)
+                int unp_ok = (g_cur_is_vs && g_cur_vs_idx >= 0 && g_cur_vs_idx < (int32_t)D3D8_MAX_VS && g_vs_decls[g_cur_vs_idx].valid && (g_vs_decls[g_cur_vs_idx].num_streams > 1u || g_vs_decls[g_cur_vs_idx].code_len > 1u))
                     ? d3d8_unpack_verts_decl(&g_vs_decls[g_cur_vs_idx], a2, nv)
                     : d3d8_unpack_verts(g_vbs[vbid].guest_data + a2 * stride, stride, fvf, nv);
                 if (unp_ok) {
@@ -1747,7 +2090,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 uint32_t stride = g_stream_stride[0];
                 uint32_t fvf = g_cur_fvf ? g_cur_fvf : g_vbs[vbid].fvf;
                 uint32_t vbase = g_base_vidx + a2;
-                int unp_ok = (g_cur_is_vs && g_cur_vs_idx >= 0 && g_cur_vs_idx < (int32_t)D3D8_MAX_VS && g_vs_decls[g_cur_vs_idx].valid && g_vs_decls[g_cur_vs_idx].num_streams > 1u)
+                int unp_ok = (g_cur_is_vs && g_cur_vs_idx >= 0 && g_cur_vs_idx < (int32_t)D3D8_MAX_VS && g_vs_decls[g_cur_vs_idx].valid && (g_vs_decls[g_cur_vs_idx].num_streams > 1u || g_vs_decls[g_cur_vs_idx].code_len > 1u))
                     ? d3d8_unpack_verts_decl(&g_vs_decls[g_cur_vs_idx], vbase, a3)
                     : d3d8_unpack_verts(g_vbs[vbid].guest_data + vbase * stride, stride, fvf, a3);
                 if (unp_ok) {
@@ -1866,6 +2209,12 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                             uint32_t reg   = tok & 0x1Fu;
                             uint32_t dtype = (tok >> 16) & 0xFu;
                             uint32_t off   = (cur_st < 4u) ? st_off[cur_st] : 0u;
+                            if (reg < 16u) {
+                                decl.regs[reg].used = 1u;
+                                decl.regs[reg].stream = (uint8_t)cur_st;
+                                decl.regs[reg].dtype = (uint8_t)dtype;
+                                decl.regs[reg].off = (uint16_t)off;
+                            }
                             if (reg == 0u) {
                                 pos_fvf = (dtype == 3u) ? D3DFVF_XYZRHW : D3DFVF_XYZ;
                                 decl.has_pos = 1u; decl.pos_stream = (uint8_t)cur_st;
@@ -1927,6 +2276,15 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 decl.num_streams = (uint8_t)(max_st + 1u);
                 decl.fvf = parsed_fvf;
             }
+            if (a2 != 0u) {
+                uint16_t clen = 0u;
+                for (uint32_t ci = 0u; ci < 256u; ci++) {
+                    uint32_t w = RD32(a2 + ci * 4u);
+                    decl.code[clen++] = w;
+                    if (w == 0x0000FFFFu) break;
+                }
+                decl.code_len = clen;
+            }
             if (!parsed_fvf) parsed_fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | 0x0100u;
             uint32_t handle = g_next_vs;
             uint32_t vidx = (handle - 0x00010001u) >> 1;
@@ -1956,8 +2314,38 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             return D3D_OK;
         case 77: *out_pop = 8u;  if (a1) WR32(a1, g_cur_fvf); return D3D_OK;
         case 78: *out_pop = 8u;  return D3D_OK;
-        case 79: *out_pop = 16u; return D3D_OK;
-        case 80: *out_pop = 16u; return D3D_OK;
+        case 79: { /* SetVertexShaderConstant(Register, pConstantData, ConstantCount) */
+            *out_pop = 16u;
+            if (a2 && a3 > 0u) {
+                for (uint32_t ci = 0u; ci < a3; ci++) {
+                    uint32_t reg = a1 + ci;
+                    if (reg < 96u) {
+                        uint32_t base = a2 + ci * 16u;
+                        g_vs_const[reg][0] = rd_f32(base + 0u);
+                        g_vs_const[reg][1] = rd_f32(base + 4u);
+                        g_vs_const[reg][2] = rd_f32(base + 8u);
+                        g_vs_const[reg][3] = rd_f32(base + 12u);
+                    }
+                }
+            }
+            return D3D_OK;
+        }
+        case 80: { /* GetVertexShaderConstant(Register, pConstantData, ConstantCount) */
+            *out_pop = 16u;
+            if (a2 && a3 > 0u) {
+                for (uint32_t ci = 0u; ci < a3; ci++) {
+                    uint32_t reg = a1 + ci;
+                    if (reg < 96u) {
+                        uint32_t base = a2 + ci * 16u;
+                        uint32_t u0, u1, u2, u3;
+                        memcpy(&u0, &g_vs_const[reg][0], 4); memcpy(&u1, &g_vs_const[reg][1], 4);
+                        memcpy(&u2, &g_vs_const[reg][2], 4); memcpy(&u3, &g_vs_const[reg][3], 4);
+                        WR32(base + 0u, u0); WR32(base + 4u, u1); WR32(base + 8u, u2); WR32(base + 12u, u3);
+                    }
+                }
+            }
+            return D3D_OK;
+        }
         case 81: *out_pop = 16u; return D3D_OK;
         case 82: *out_pop = 16u; return D3D_OK;
         case 83: /* SetStreamSource(stream, pVB, stride) */
