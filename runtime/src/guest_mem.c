@@ -65,7 +65,7 @@ void guest_mem_log_stats(const char *tag);
 #ifdef IGI2_TEST_VRAM_SLOTS
 #define IGI2_VRAM_SWAP_SLOTS  ((uint32_t)(IGI2_TEST_VRAM_SLOTS))
 #else
-#define IGI2_VRAM_SWAP_SLOTS  116u        /* Tier-1: 116 MB RSX GDDR3 VRAM swap (cuts HDD swap ~90%!) */
+#define IGI2_VRAM_SWAP_SLOTS  136u        /* Tier-1: 136 MB RSX GDDR3 VRAM swap (eliminates HDD swap!) */
 #endif
 #define IGI2_MAX_SWAP_SLOTS   384u        /* Tier-2: up to 384 MB compact swap file on PS3 HDD */
 
@@ -796,7 +796,7 @@ int guest_mem_init(void) {
     g_heap_released_total = 0u;
     /* Pre-allocate page 0 as safe zeroed guard page */
     guest_page_fault(0u);
-    guest_mem_log_stats("init-LV2-1M-512M-VramSwap116M-Cap162M");
+    guest_mem_log_stats("init-LV2-1M-512M-VramSwap136M-Cap162M");
     return 0;
 }
 
