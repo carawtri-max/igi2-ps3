@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 #include <stdio.h>
 #include <math.h>
 #include <unistd.h>
@@ -226,6 +227,8 @@ static uint32_t g_diag_last_frame_ms = 0;
 static uint32_t g_diag_win_frames = 0;
 static uint32_t g_diag_max_frame_ms = 0;
 static uint32_t g_diag_draws = 0;
+static uint64_t g_diag_draw_us = 0;
+static inline uint64_t rsx_now_us(void) { struct timeval tv; gettimeofday(&tv, NULL); return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec; }
 static uint32_t g_diag_tris = 0;
 static uint32_t g_diag_tex_uploads = 0;
 static uint32_t g_err_dark_tri = 0;
@@ -466,12 +469,18 @@ static void rsx_init_shaders_and_ring(void) {
 /* ---- Vertex Pack (2D RHW & 3D MVP -> Clip-Space RsxGpuVert) ---- */
 static inline void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src,
                                const D3D8StateSnapshot *st, int color_mode) {
-    if (src->is_rhw) {
+    if (src->is_rhw == 1u) {
         /* d3d8_unpack_verts already scaled XYZRHW px/py into 1280x720 RSX screen space */
         dst->x = (src->px / (float)RSX_WIDTH)  * 2.0f - 1.0f;
         dst->y = 1.0f - (src->py / (float)RSX_HEIGHT) * 2.0f;
         dst->z = src->pz * 2.0f - 1.0f;
         dst->w = 1.0f;
+    } else if (src->is_rhw == 2u) {
+        /* Pre-transformed clip-space vertex from D3D8 vs.1.1 shader: (cx, cy, cz, cw) */
+        dst->x = src->px;
+        dst->y = src->py;
+        dst->z = src->pz * 2.0f - src->rhw;
+        dst->w = src->rhw;
     } else {
         const float *m = st->mat_mvp;
         float x = src->px, y = src->py, z = src->pz;
@@ -503,7 +512,7 @@ static inline void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src,
         dst->r = (float)((d >> 16) & 0xFFu) * (1.0f / 255.0f);
         dst->g = (float)((d >>  8) & 0xFFu) * (1.0f / 255.0f);
         dst->b = (float)(d & 0xFFu)         * (1.0f / 255.0f);
-    } else if (!src->is_rhw && st->rs[D3DRS_LIGHTING] != 0u) {
+    } else if (src->is_rhw != 1u && st->rs[D3DRS_LIGHTING] != 0u) {
         /* Lit 3D mesh without vertex diffuse: apply D3DRS_AMBIENT with safe 0.32 floor
          * so night-mission buildings don't glow blinding white and never turn pitch-black */
         uint32_t amb = st->rs[D3DRS_AMBIENT];
@@ -693,6 +702,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                         const uint16_t *indices, uint32_t num_indices,
                         const D3D8StateSnapshot *st) {
     if (!g_rsx_ready || !verts || num_verts == 0u || !st) return;
+    uint64_t draw_t0 = rsx_now_us();
     /* Skip mirrored planar water reflection pass (uses ClipPlane + CW culling without stencil mask) */
     if (!verts[0].is_rhw && st->rs[152u] != 0u && st->rs[D3DRS_CULLMODE] == 2u) return;
 
@@ -710,7 +720,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     u32 aref  = at_en ? (st->rs[D3DRS_ALPHAREF] & 0xFFu) : 0u;
 
     uint32_t cull = st->rs[D3DRS_CULLMODE];
-    u32 cull_en   = (verts[0].is_rhw || cull == 1u) ? GCM_FALSE : GCM_TRUE;
+    u32 cull_en   = (verts[0].is_rhw == 1u || cull == 1u) ? GCM_FALSE : GCM_TRUE;
     u32 cull_face = (cull == 2u) ? 0x0404u : 0x0405u;
 
     if (!g_st_cache_valid || z_en != g_c_zen) { rsxSetDepthTestEnable(g_ctx, z_en); g_c_zen = z_en; }
@@ -747,7 +757,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         else if (prim_type == 5u || prim_type == 6u) g_diag_tris += (cnt >= 2u ? cnt - 2u : 0u);
     }
 
-    if (verts[0].is_rhw) {
+    if (verts[0].is_rhw == 1u) {
         for (uint32_t i = 0; i < num_verts; i++) {
             if (verts[i].rhw <= 0.0f) { g_negw_clips++; return; }
         }
@@ -926,7 +936,8 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     /* Per-frame 3D vs 2D/RHW counters + 1-line [DIAG_3D] sample on first 3D frame & every 60 frames */
     uint32_t tri_add = (prim_type == 4u) ? (draw_verts / 3u) : ((draw_verts >= 2u) ? (draw_verts - 2u) : 0u);
     g_f_tris += tri_add;
-    if (verts[0].is_rhw) {
+    g_diag_draw_us += (rsx_now_us() - draw_t0);
+    if (verts[0].is_rhw == 1u) {
         g_f_draws_2d++;
     } else {
         g_f_draws_3d++;
@@ -1092,10 +1103,11 @@ static void rsx_on_present(void) {
         uint32_t avg_ms  = win_ms / (g_diag_win_frames ? g_diag_win_frames : 1u);
         uint32_t dpf     = g_diag_draws / (g_diag_win_frames ? g_diag_win_frames : 1u);
         uint32_t tpf     = g_diag_tris  / (g_diag_win_frames ? g_diag_win_frames : 1u);
+        uint32_t draw_ms = (uint32_t)((g_diag_draw_us / 1000ULL) / (g_diag_win_frames ? g_diag_win_frames : 1u));
         igi2_logf("PERF",
-                  "fps=%u.%u avg=%ums max=%ums draws/f=%u tris/f=%u tex=%u | GLITCH dark_tri=%u nan=%u zero_mvp=%u bad_tex=%u neg_w=%u zfix=%u blank_f=%u draw_swing=%u z_fight=%u",
+                  "fps=%u.%u avg=%ums max=%ums draw=%ums draws/f=%u tris/f=%u tex=%u | GLITCH dark_tri=%u nan=%u zero_mvp=%u bad_tex=%u neg_w=%u zfix=%u blank_f=%u draw_swing=%u z_fight=%u",
                   (unsigned)(fps_x10 / 10u), (unsigned)(fps_x10 % 10u),
-                  (unsigned)avg_ms, (unsigned)g_diag_max_frame_ms,
+                  (unsigned)avg_ms, (unsigned)g_diag_max_frame_ms, (unsigned)draw_ms,
                   (unsigned)dpf, (unsigned)tpf, (unsigned)g_diag_tex_uploads,
                   (unsigned)g_err_dark_tri, (unsigned)g_err_nan_vert,
                   (unsigned)g_err_zero_mvp, (unsigned)g_err_bad_tex,
@@ -1106,6 +1118,7 @@ static void rsx_on_present(void) {
         g_diag_win_frames = 0;
         g_diag_max_frame_ms = 0;
         g_diag_draws = 0;
+        g_diag_draw_us = 0;
         g_diag_tris = 0;
         g_err_dark_tri = 0;
         g_err_nan_vert = 0;
