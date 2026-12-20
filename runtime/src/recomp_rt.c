@@ -24,7 +24,7 @@ static int log_tag_urgent(const char *tag) {
            (tag[0] == 'M' && (tag[1] == 'S' || tag[1] == 'E')) || /* MSGBOX / MEM / MSS */
            (tag[0] == 'N' && tag[1] == 'O') || /* NORETURN */
            (tag[0] == 'B' && tag[1] == 'O') || /* BOOT */
-           (tag[0] == 'P' && tag[1] == 'E');   /* PERF */
+           (tag[0] == 'P' && (tag[1] == 'E' || tag[1] == 'R')); /* PERF / PROF */
 }
 
 void igi2_logf(const char *tag, const char *fmt, ...) {
@@ -148,6 +148,208 @@ extern int      dinput8_com_dispatch(uint32_t thunk_va, uint32_t *io_esp, uint32
 extern int      mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax);
 extern uint64_t ps3_get_qpc(void);
 
+#define RT_PAGE_SHIFT 20u
+#define RT_PAGE_SIZE  (1u << RT_PAGE_SHIFT)
+#define RT_PAGE_MASK  (RT_PAGE_SIZE - 1u)
+#define RT_NUM_PAGES  512u
+extern uint8_t *g_guest_pages[RT_NUM_PAGES];
+extern uint8_t *guest_page_fault(uint32_t page_idx);
+
+/* ---- Zero-Overhead Single-Frame CPU Hotspot Profiler ([PROF]) ---- */
+#define PROF_TAB_SIZE 1024u
+#define PROF_TAB_MASK (PROF_TAB_SIZE - 1u)
+#define PROF_STK_MAX  64
+
+typedef struct ProfEntry {
+    uint32_t    key;
+    uint32_t    calls;
+    uint64_t    self_tb;
+    uint64_t    incl_tb;
+    const char *label;
+} ProfEntry;
+
+typedef struct ProfFrame {
+    int32_t  slot;
+    uint64_t start_tb;
+    uint64_t child_tb;
+} ProfFrame;
+
+static int       g_prof_active = 0;
+static uint32_t  g_prof_reports = 0;
+static uint32_t  g_present_count = 0;
+static uint32_t  g_last_prof_present = 0;
+static uint64_t  g_prev_present_ns = 0;
+static uint64_t  g_prof_frame_start_ns = 0;
+static uint64_t  g_prof_frame_start_tb = 0;
+static ProfEntry g_prof_tab[PROF_TAB_SIZE];
+static ProfFrame g_prof_stk[PROF_STK_MAX];
+static int       g_prof_sp = 0;
+
+static inline uint64_t prof_now_tb(void) {
+#if defined(__lv2ppu__) || defined(__powerpc64__)
+    uint64_t tb;
+    __asm__ volatile("mftb %0" : "=r"(tb));
+    return tb;
+#else
+    return ps3_get_qpc();
+#endif
+}
+
+static int32_t prof_find_slot(uint32_t key, const char *label) {
+    uint32_t h = ((key * 0x9E3779B1u) >> 22) & PROF_TAB_MASK;
+    for (uint32_t step = 0; step < PROF_TAB_SIZE; step++) {
+        uint32_t idx = (h + step) & PROF_TAB_MASK;
+        if (g_prof_tab[idx].key == key) {
+            if (!g_prof_tab[idx].label && label) g_prof_tab[idx].label = label;
+            return (int32_t)idx;
+        }
+        if (g_prof_tab[idx].key == 0u) {
+            g_prof_tab[idx].key = key;
+            g_prof_tab[idx].calls = 0u;
+            g_prof_tab[idx].self_tb = 0u;
+            g_prof_tab[idx].incl_tb = 0u;
+            g_prof_tab[idx].label = label;
+            return (int32_t)idx;
+        }
+    }
+    return -1;
+}
+
+static inline int prof_push(uint32_t key, const char *label) {
+    if (g_prof_sp >= PROF_STK_MAX) return -1;
+    int32_t sl = prof_find_slot(key ? key : 1u, label);
+    int sp = g_prof_sp++;
+    g_prof_stk[sp].slot = sl;
+    g_prof_stk[sp].start_tb = prof_now_tb();
+    g_prof_stk[sp].child_tb = 0u;
+    return sp;
+}
+
+static inline void prof_pop(int sp) {
+    if (sp < 0 || sp >= g_prof_sp) return;
+    uint64_t dt = prof_now_tb() - g_prof_stk[sp].start_tb;
+    uint64_t ch = g_prof_stk[sp].child_tb;
+    uint64_t sf = (dt > ch) ? (dt - ch) : 0u;
+    int32_t sl = g_prof_stk[sp].slot;
+    if (sl >= 0) {
+        g_prof_tab[sl].calls++;
+        g_prof_tab[sl].incl_tb += dt;
+        g_prof_tab[sl].self_tb += sf;
+    }
+    g_prof_sp = sp;
+    if (sp > 0) {
+        g_prof_stk[sp - 1].child_tb += dt;
+    }
+}
+
+static void prof_on_present(void) {
+    uint64_t now_ns = ps3_get_qpc();
+    g_present_count++;
+    uint64_t dt_ms = (g_prev_present_ns != 0u && now_ns > g_prev_present_ns)
+                     ? ((now_ns - g_prev_present_ns) / 1000000ULL) : 0u;
+    g_prev_present_ns = now_ns;
+
+    if (g_prof_active) {
+        uint64_t f_ns = (now_ns > g_prof_frame_start_ns) ? (now_ns - g_prof_frame_start_ns) : 1u;
+        uint64_t f_tb = prof_now_tb() - g_prof_frame_start_tb;
+        if (f_tb == 0u) f_tb = 1u;
+        g_prof_active = 0;
+        g_prof_sp = 0;
+        g_prof_reports++;
+        g_last_prof_present = g_present_count;
+
+        uint64_t tb_d3d = 0u, tb_iat = 0u, tb_fn = 0u, tb_di8 = 0u;
+        uint32_t c_d3d = 0u, c_iat = 0u, c_fn = 0u, c_di8 = 0u;
+        for (uint32_t i = 0; i < PROF_TAB_SIZE; i++) {
+            uint32_t k = g_prof_tab[i].key;
+            if (k == 0u || g_prof_tab[i].calls == 0u) continue;
+            if ((k & 0xFFF00000u) == 0x7F100000u) {
+                tb_d3d += g_prof_tab[i].self_tb; c_d3d += g_prof_tab[i].calls;
+            } else if ((k & 0xFFF00000u) == 0x7F200000u) {
+                tb_di8 += g_prof_tab[i].self_tb; c_di8 += g_prof_tab[i].calls;
+            } else if ((k & 0xFFF00000u) == 0x7F000000u || (k & 0xFFF00000u) == 0x7E000000u) {
+                tb_iat += g_prof_tab[i].self_tb; c_iat += g_prof_tab[i].calls;
+            } else {
+                tb_fn  += g_prof_tab[i].self_tb; c_fn  += g_prof_tab[i].calls;
+            }
+        }
+        uint64_t total_us = f_ns / 1000ULL;
+        uint64_t d3d_us   = (tb_d3d * total_us) / f_tb;
+        uint64_t di8_us   = (tb_di8 * total_us) / f_tb;
+        uint64_t iat_us   = (tb_iat * total_us) / f_tb;
+        uint64_t fn_us    = (tb_fn  * total_us) / f_tb;
+        uint64_t acc_us   = d3d_us + di8_us + iat_us + fn_us;
+        uint64_t dir_us   = (total_us > acc_us) ? (total_us - acc_us) : 0u;
+
+        igi2_logf("PROF",
+                  "#%u f=%u total=%u.%ums | d3d8=%u.%ums(%u) icall=%u.%ums(%u) iat=%u.%ums(%u) di8=%u.%ums(%u) direct=%u.%ums",
+                  (unsigned)g_prof_reports, (unsigned)g_present_count,
+                  (unsigned)(total_us / 1000u), (unsigned)((total_us % 1000u) / 100u),
+                  (unsigned)(d3d_us / 1000u),   (unsigned)((d3d_us % 1000u) / 100u), (unsigned)c_d3d,
+                  (unsigned)(fn_us / 1000u),    (unsigned)((fn_us % 1000u) / 100u),  (unsigned)c_fn,
+                  (unsigned)(iat_us / 1000u),   (unsigned)((iat_us % 1000u) / 100u), (unsigned)c_iat,
+                  (unsigned)(di8_us / 1000u),   (unsigned)((di8_us % 1000u) / 100u), (unsigned)c_di8,
+                  (unsigned)(dir_us / 1000u),   (unsigned)((dir_us % 1000u) / 100u));
+
+        /* Print top 12 hotspots by self time */
+        int used[PROF_TAB_SIZE];
+        memset(used, 0, sizeof(used));
+        for (int rank = 0; rank < 12; rank++) {
+            int best = -1;
+            uint64_t best_tb = 0u;
+            for (uint32_t i = 0; i < PROF_TAB_SIZE; i++) {
+                if (used[i] || g_prof_tab[i].key == 0u || g_prof_tab[i].calls == 0u) continue;
+                if (g_prof_tab[i].self_tb > best_tb) {
+                    best_tb = g_prof_tab[i].self_tb;
+                    best = (int)i;
+                }
+            }
+            if (best < 0 || best_tb == 0u) break;
+            used[best] = 1;
+            uint32_t k = g_prof_tab[best].key;
+            uint64_t s_us = (g_prof_tab[best].self_tb * total_us) / f_tb;
+            uint64_t i_us = (g_prof_tab[best].incl_tb * total_us) / f_tb;
+            if ((k & 0xFFF00000u) == 0x7F100000u) {
+                igi2_logf("PROF", "  #%d D3D8 iface=%u slot=%u calls=%u self=%u.%ums incl=%u.%ums",
+                          rank + 1, (unsigned)((k >> 12) & 0xFu), (unsigned)((k >> 2) & 0xFFu),
+                          (unsigned)g_prof_tab[best].calls,
+                          (unsigned)(s_us / 1000u), (unsigned)((s_us % 1000u) / 100u),
+                          (unsigned)(i_us / 1000u), (unsigned)((i_us % 1000u) / 100u));
+            } else if ((k & 0xFFF00000u) == 0x7F000000u) {
+                uint32_t idx = (k - 0x7F000000u) >> 2;
+                const char *nm = (idx < g_guest_import_count && g_guest_imports[idx].name)
+                                 ? g_guest_imports[idx].name : "?";
+                igi2_logf("PROF", "  #%d IAT %s calls=%u self=%u.%ums incl=%u.%ums",
+                          rank + 1, nm, (unsigned)g_prof_tab[best].calls,
+                          (unsigned)(s_us / 1000u), (unsigned)((s_us % 1000u) / 100u),
+                          (unsigned)(i_us / 1000u), (unsigned)((i_us % 1000u) / 100u));
+            } else if ((k & 0xFFF00000u) == 0x7E000000u) {
+                const char *nm = g_prof_tab[best].label ? g_prof_tab[best].label : "?";
+                igi2_logf("PROF", "  #%d API %s calls=%u self=%u.%ums incl=%u.%ums",
+                          rank + 1, nm, (unsigned)g_prof_tab[best].calls,
+                          (unsigned)(s_us / 1000u), (unsigned)((s_us % 1000u) / 100u),
+                          (unsigned)(i_us / 1000u), (unsigned)((i_us % 1000u) / 100u));
+            } else {
+                igi2_logf("PROF", "  #%d FN 0x%08X calls=%u self=%u.%ums incl=%u.%ums",
+                          rank + 1, (unsigned)k, (unsigned)g_prof_tab[best].calls,
+                          (unsigned)(s_us / 1000u), (unsigned)((s_us % 1000u) / 100u),
+                          (unsigned)(i_us / 1000u), (unsigned)((i_us % 1000u) / 100u));
+            }
+        }
+        return;
+    }
+
+    if (g_prof_reports < 4u && g_present_count > 120u &&
+        dt_ms >= 80u && dt_ms < 1500u &&
+        (g_present_count - g_last_prof_present) >= 40u) {
+        memset(g_prof_tab, 0, sizeof(g_prof_tab));
+        g_prof_sp = 0;
+        g_prof_frame_start_ns = now_ns;
+        g_prof_frame_start_tb = prof_now_tb();
+        g_prof_active = 1;
+    }
+}
+
 /* Flat base pointer symbol expected by recomp.h (unused when sparse macros are active) */
 uint8_t *g_mem = NULL;
 uint32_t g_current_thunk = 0;
@@ -178,6 +380,10 @@ static int route_import_by_name(Ctx *c, const char *dll, const char *name, uint3
     uint32_t esp_in  = c->r[4];
     uint32_t esp_io  = esp_in;
     int handled = 0;
+    int prof_sp = -1;
+    if (__builtin_expect(g_prof_active && tag_va == 0u, 0)) {
+        prof_sp = prof_push(0x7E000000u | (hash_str(name) & 0xFFFFFu), name);
+    }
 
     if (g_api_trace_n >= 168u && g_api_trace_n < 215u) {
         igi2_logf("API_PRE", "#%u %s!%s esp=0x%08X a1=0x%08X a2=0x%08X a3=0x%08X",
@@ -214,6 +420,7 @@ static int route_import_by_name(Ctx *c, const char *dll, const char *name, uint3
     }
     c->r[0] = eax_out;
     c->r[4] = esp_io;
+    if (__builtin_expect(prof_sp >= 0, 0)) prof_pop(prof_sp);
     return 1;
 }
 
@@ -532,6 +739,9 @@ void rt_dispatch(Ctx *c, uint32_t target) {
                           (unsigned)((target >> 2) & 0xFFu), (unsigned)c->r[0],
                           (unsigned)esp_in, (unsigned)c->r[4]);
             }
+            if (__builtin_expect((target & 0xFFF0FFFCu) == 0x7F10203Cu, 0)) {
+                prof_on_present();
+            }
             return;
         }
     }
@@ -780,6 +990,41 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
             return res;
         }
     }
+    if (__builtin_expect(!g_in_44e310 && g_post_bs_trace_n >= 20u, 1)) {
+        if (ic && *ic && (*ic)->addr == target && (*ic)->fast) {
+            if (__builtin_expect(!g_prof_active, 1)) {
+                return (*ic)->fast(c, esp, ecx, eax);
+            }
+            int psp = prof_push(target, NULL);
+            uint64_t r = (*ic)->fast(c, esp, ecx, eax);
+            prof_pop(psp);
+            return r;
+        }
+        if (target < IAT_THUNK_BASE) {
+            const GuestFunc *gf = lookup_guest_func(target);
+            if (gf && gf->fast) {
+                if (ic) *ic = gf;
+                if (__builtin_expect(!g_prof_active, 1)) {
+                    return gf->fast(c, esp, ecx, eax);
+                }
+                int psp = prof_push(target, NULL);
+                uint64_t r = gf->fast(c, esp, ecx, eax);
+                prof_pop(psp);
+                return r;
+            }
+        }
+        c->r[4] = esp;
+        c->r[1] = ecx;
+        c->r[0] = eax;
+        if (__builtin_expect(!g_prof_active, 1)) {
+            rt_dispatch(c, target);
+        } else {
+            int psp = ((target & 0xFFF0FFFCu) == 0x7F10203Cu) ? -1 : prof_push(target, NULL);
+            rt_dispatch(c, target);
+            if (psp >= 0) prof_pop(psp);
+        }
+        return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+    }
     if (ic && *ic && (*ic)->addr == target && (*ic)->fast) {
         uint32_t low_id = (esp < 0x09380000u && g_esp_low_n < 10u) ? log_esp_low(c, target, esp, ecx, eax) : 0u;
         uint32_t ret_va = (g_seen_begin_scene && (g_post_bs_trace_n < 20u || esp < 0x09200000u)) ? igi2_rd32(esp) : 0u;
@@ -902,6 +1147,42 @@ uint64_t rt_icall_fast(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint32_
 /* ---- x86 String Ops (Sparse Guest RAM Safe) ---- */
 RtStr rt_rep_movs_slow(uint8_t *gm, uint32_t df, uint32_t n, uint32_t si, uint32_t di, uint32_t size) {
     (void)gm;
+    if (__builtin_expect(df == 0u && n > 0u, 1)) {
+        uint32_t rem = n * size;
+        while (rem > 0u) {
+            uint32_t spg = (si >> RT_PAGE_SHIFT) & (RT_NUM_PAGES - 1u);
+            uint32_t dpg = (di >> RT_PAGE_SHIFT) & (RT_NUM_PAGES - 1u);
+            uint32_t soff = si & RT_PAGE_MASK;
+            uint32_t doff = di & RT_PAGE_MASK;
+            uint32_t chunk = rem;
+            if (RT_PAGE_SIZE - soff < chunk) chunk = RT_PAGE_SIZE - soff;
+            if (RT_PAGE_SIZE - doff < chunk) chunk = RT_PAGE_SIZE - doff;
+            uint8_t *sp = g_guest_pages[spg];
+            if (__builtin_expect(!sp, 0)) sp = guest_page_fault(spg);
+            uint8_t *dp = g_guest_pages[dpg];
+            if (__builtin_expect(!dp, 0)) {
+                dp = guest_page_fault(dpg);
+                sp = g_guest_pages[spg];
+                if (__builtin_expect(!sp, 0)) {
+                    for (uint32_t k = 0u; k < chunk; k++) {
+                        igi2_wr8(di + k, igi2_rd8(si + k));
+                    }
+                    si += chunk; di += chunk; rem -= chunk;
+                    continue;
+                }
+            }
+            if (spg == dpg) {
+                memmove(dp + doff, sp + soff, chunk);
+            } else {
+                memcpy(dp + doff, sp + soff, chunk);
+            }
+            si += chunk;
+            di += chunk;
+            rem -= chunk;
+        }
+        RtStr res = { 0u, si, di };
+        return res;
+    }
     int32_t step = df ? -(int32_t)size : (int32_t)size;
     while (n > 0u) {
         if (size == 4u) {
@@ -921,6 +1202,23 @@ RtStr rt_rep_movs_slow(uint8_t *gm, uint32_t df, uint32_t n, uint32_t si, uint32
 
 RtStr rt_rep_stos_slow(uint8_t *gm, uint32_t df, uint32_t n, uint32_t di, uint32_t v, uint32_t size) {
     (void)gm;
+    if (__builtin_expect(df == 0u && n > 0u && (size == 1u || v == 0u), 1)) {
+        uint32_t rem = n * size;
+        int fill_b = (size == 1u) ? (int)(v & 0xFFu) : 0;
+        while (rem > 0u) {
+            uint32_t dpg = (di >> RT_PAGE_SHIFT) & (RT_NUM_PAGES - 1u);
+            uint32_t doff = di & RT_PAGE_MASK;
+            uint32_t chunk = rem;
+            if (RT_PAGE_SIZE - doff < chunk) chunk = RT_PAGE_SIZE - doff;
+            uint8_t *dp = g_guest_pages[dpg];
+            if (__builtin_expect(!dp, 0)) dp = guest_page_fault(dpg);
+            memset(dp + doff, fill_b, chunk);
+            di += chunk;
+            rem -= chunk;
+        }
+        RtStr res = { 0u, 0u, di };
+        return res;
+    }
     int32_t step = df ? -(int32_t)size : (int32_t)size;
     while (n > 0u) {
         if (size == 4u) {
