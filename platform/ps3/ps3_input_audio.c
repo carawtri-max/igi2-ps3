@@ -29,6 +29,7 @@ extern void dinput8_update_ds3(float lx, float ly, float rx, float ry, uint32_t 
 /* ---- 0. Clean PS3 XMB Exit Handler (Prevents Black-Screen Hang on Quit) ---- */
 static volatile int g_ps3_exit_requested = 0;
 static volatile int g_ps3_exiting = 0;
+static volatile int g_audio_running = 0;
 
 void ps3_audio_shutdown(void);
 
@@ -45,8 +46,8 @@ static void ps3_sysutil_exit_cb(u64 status, u64 param, void *usrdata) {
 void ps3_clean_exit(int code) {
     if (g_ps3_exiting) return;
     g_ps3_exiting = 1;
-    igi2_logf("EXIT", "Clean PS3 shutdown requested (code=%d)...", code);
-    ps3_audio_shutdown();
+    g_audio_running = 0;
+    igi2_logf("EXIT", "Instant PS3 shutdown requested (code=%d)...", code);
     guest_mem_shutdown();
 #ifdef __lv2ppu__
     sysProcessExit(code);
@@ -75,7 +76,6 @@ uint32_t ps3_get_ticks_ms(void) {
 }
 
 /* ---- 2. Hardware-Synced 48 kHz Stereo Audio Thread (Zero-Buzz Monotonic Ring Writer) ---- */
-static volatile int      g_audio_running = 0;
 static u32               g_audio_port    = 0;
 static audioPortConfig   g_audio_cfg;
 static sys_ppu_thread_t  g_audio_tid     = 0;
