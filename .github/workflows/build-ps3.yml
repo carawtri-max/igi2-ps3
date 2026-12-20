@@ -304,40 +304,61 @@ jobs:
           fi
           ls -lh recomp_cache/libigi2_recomp.a
 
-      - name: Compile RSX Shaders (Verify 32B NV40 TEX+MUL microcode)
+      - name: Compile RSX Shaders (2-Stage Multitexture VP + NV40 TEX0*TEX1*COL0 FP)
         run: |
           set -e
           export PS3DEV=/opt/ps3dk-src/stage/ps3dev
           mkdir -p build
-          "$PS3DEV/bin/cgcomp" -v -a shaders/igi2_vp.vcg build/igi2_vp.vpo
           python3 - << 'EOF'
           import os, struct, subprocess, sys
 
           ps3dev = os.environ["PS3DEV"]
           cgcomp = os.path.join(ps3dev, "bin", "cgcomp")
 
+          # 1) Compile 2-UV Vertex Program (POSITION + COLOR0 + TEXCOORD0 + TEXCOORD1)
+          vp_candidates = [
+              ("vp20_2uv", ["-v", "-a"],
+               "!!VP2.0\n#profile vp40\n#var float4 pos : $vin.POSITION : ATTR0 : 0 : 1\n#var float4 col : $vin.COLOR0 : ATTR3 : 1 : 1\n#var float2 uv0 : $vin.TEXCOORD0 : ATTR8 : 2 : 1\n#var float2 uv1 : $vin.TEXCOORD1 : ATTR9 : 3 : 1\n#var float4 oPos : $vout.HPOS : HPOS : -1 : 1\n#var float4 oCol : $vout.COL0 : COL0 : -1 : 1\n#var float2 oUv0 : $vout.TEX0 : TEX0 : -1 : 1\n#var float2 oUv1 : $vout.TEX1 : TEX1 : -1 : 1\nMOV o[HPOS], v[0];\nMOV o[COL0], v[3];\nMOV o[TEX0], v[8];\nMOV o[TEX1], v[9];\nEND\n"),
+              ("arbvp_2uv", ["-v", "-a"],
+               "!!ARBvp1.0\nMOV result.position, vertex.position;\nMOV result.color, vertex.color;\nMOV result.texcoord[0], vertex.texcoord[0];\nMOV result.texcoord[1], vertex.texcoord[1];\nEND\n"),
+          ]
+          chosen_vp = None
+          for name, flags, src in vp_candidates:
+              tmp_src = f"build/test_{name}.vcg"
+              tmp_out = f"build/test_{name}.vpo"
+              open(tmp_src, "w").write(src)
+              r = subprocess.run([cgcomp] + flags + [tmp_src, tmp_out], capture_output=True, text=True)
+              if r.returncode == 0 and os.path.exists(tmp_out) and os.path.getsize(tmp_out) >= 64:
+                  print(f"[VP_TEST] {name}: OK ({os.path.getsize(tmp_out)}B)")
+                  if chosen_vp is None:
+                      chosen_vp = (name, tmp_out)
+              else:
+                  print(f"[VP_TEST] {name}: rc={r.returncode} err={r.stderr.strip()}")
+          if not chosen_vp:
+              print("ERROR: No 2-UV VP candidate compiled!")
+              sys.exit(1)
+          print(f"[VP_SELECTED] {chosen_vp[0]} -> build/igi2_vp.vpo")
+          open("build/igi2_vp.vpo", "wb").write(open(chosen_vp[1], "rb").read())
+
           def decode_insn(chunk):
               w0, w1, w2, w3 = struct.unpack(">4I", chunk)
-              # NV40 RSX fragment ucode stores 16-bit halfwords swapped
               hw0 = ((w0 & 0xFFFF) << 16) | ((w0 >> 16) & 0xFFFF)
               op = (hw0 >> 24) & 0x3F
               last = hw0 & 1
               return op, last, f"{w0:08X}_{w1:08X}_{w2:08X}_{w3:08X}"
 
-          # Prefer fp20_cgc_fp40 (full #var TEXUNIT0 metadata + 32B 2-insn ucode), then ARBfp1.0 variants
-          candidates = [
-              ("fp20_cgc_fp40", ["-f", "-a"],
-               "!!FP2.0\n#profile fp40\n#var float4 col : $vin.COLOR0 : COL0 : 0 : 1\n#var float2 uv : $vin.TEXCOORD0 : TEX0 : 1 : 1\n#var sampler2D tex : TEXUNIT0 : texunit 0 : 2 : 1\n#var float4 main : $vout.COLOR : COL : -1 : 1\nTEX   R0, f[TEX0].xyxx, TEX0, 2D;\nMULR  o[COLR], R0, f[COL0];\nEND\n"),
-              ("arbfp_nv2", ["-f", "-a"],
-               "!!ARBfp1.0\nOPTION NV_fragment_program2;\nTEMP R0;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nMUL result.color, R0, fragment.color.primary;\nEND\n"),
-              ("arbfp_std", ["-f", "-a"],
-               "!!ARBfp1.0\nTEMP R0;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nMUL result.color, R0, fragment.color.primary;\nEND\n"),
-              ("fp20_cgc_r0", ["-f", "-a"],
-               "!!FP2.0\n#profile fp40\n#var float4 col : $vin.COLOR0 : COL0 : 0 : 1\n#var float2 uv : $vin.TEXCOORD0 : TEX0 : 1 : 1\n#var sampler2D tex : TEXUNIT0 : texunit 0 : 2 : 1\n#var float4 main : $vout.COLOR : COL : -1 : 1\nTEX   R0, f[TEX0], TEX0, 2D;\nMULR  R0, R0, f[COL0];\nEND\n"),
+          # 2) Compile 2-Stage Multitexture Fragment Program (TEX0 * TEX1 * COL0 = 4 insns / 64B)
+          fp_candidates = [
+              ("fp20_2tex", ["-f", "-a"],
+               "!!FP2.0\n#profile fp40\n#var float4 col : $vin.COLOR0 : COL0 : 0 : 1\n#var float2 uv0 : $vin.TEXCOORD0 : TEX0 : 1 : 1\n#var float2 uv1 : $vin.TEXCOORD1 : TEX1 : 2 : 1\n#var sampler2D tex0 : TEXUNIT0 : texunit 0 : 3 : 1\n#var sampler2D tex1 : TEXUNIT1 : texunit 1 : 4 : 1\n#var float4 main : $vout.COLOR : COL : -1 : 1\nTEX   R0, f[TEX0].xyxx, TEX0, 2D;\nTEX   R1, f[TEX1].xyxx, TEX1, 2D;\nMULR  R0, R0, R1;\nMULR  o[COLR], R0, f[COL0];\nEND\n"),
+              ("arbfp_2tex_nv2", ["-f", "-a"],
+               "!!ARBfp1.0\nOPTION NV_fragment_program2;\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL result.color, R0, fragment.color.primary;\nEND\n"),
+              ("arbfp_2tex_std", ["-f", "-a"],
+               "!!ARBfp1.0\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL result.color, R0, fragment.color.primary;\nEND\n"),
           ]
 
-          chosen = None
-          for name, flags, src in candidates:
+          chosen_fp = None
+          for name, flags, src in fp_candidates:
               tmp_src = f"build/test_{name}.fcg"
               tmp_out = f"build/test_{name}.fpo"
               open(tmp_src, "w").write(src)
@@ -346,22 +367,22 @@ jobs:
                   print(f"[FP_TEST] {name}: rc={r.returncode} err={r.stderr.strip()}")
                   continue
               data = open(tmp_out, "rb").read()
-              if len(data) < 80:
-                  print(f"[FP_TEST] {name}: file={len(data)}B (too small for 2-insn ucode)")
+              if len(data) < 96:
+                  print(f"[FP_TEST] {name}: file={len(data)}B (too small for 4-insn 2-tex ucode)")
                   continue
-              op0, last0, hex0 = decode_insn(data[-32:-16])
-              op1, last1, hex1 = decode_insn(data[-16:])
-              is_valid_2insn = (last0 == 0 and last1 == 1 and op0 != 0)
-              print(f"[FP_TEST] {name}: file={len(data)}B valid2={is_valid_2insn} [i0:op=0x{op0:02X},last={last0},{hex0} | i1:op=0x{op1:02X},last={last1},{hex1}]")
-              if is_valid_2insn and chosen is None:
-                  chosen = (name, tmp_out)
+              tail = data[-64:]
+              insns = [decode_insn(tail[i*16 : (i+1)*16]) for i in range(4)]
+              is_valid = (insns[0][1] == 0 and insns[1][1] == 0 and insns[2][1] == 0 and insns[3][1] == 1 and insns[0][0] != 0)
+              print(f"[FP_TEST] {name}: file={len(data)}B valid4={is_valid} ops={[hex(x[0]) for x in insns]}")
+              if is_valid and chosen_fp is None:
+                  chosen_fp = (name, tmp_out)
 
-          if not chosen:
-              print("ERROR: No FP candidate produced a valid 2-instruction (32B) NV40 shader!")
+          if not chosen_fp:
+              print("ERROR: No FP candidate produced a valid 4-instruction (64B) 2-texture NV40 shader!")
               sys.exit(1)
 
-          print(f"[FP_SELECTED] {chosen[0]} -> build/igi2_fp.fpo")
-          open("build/igi2_fp.fpo", "wb").write(open(chosen[1], "rb").read())
+          print(f"[FP_SELECTED] {chosen_fp[0]} -> build/igi2_fp.fpo")
+          open("build/igi2_fp.fpo", "wb").write(open(chosen_fp[1], "rb").read())
 
           def dump_arr(name, path):
               data = open(path, 'rb').read()
