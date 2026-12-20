@@ -12,14 +12,46 @@
 #include <sys/thread.h>
 #include <sys/systime.h>
 #include <sys/event_queue.h>
+#include <sys/process.h>
+#include <sysutil/sysutil.h>
+#include <stdlib.h>
 
 /* ---- External Shim Hooks ---- */
 extern void igi2_logf(const char *tag, const char *fmt, ...);
+extern void guest_mem_shutdown(void);
 extern void mss32_mix_block(float *out_lr, uint32_t frames);
 extern void dinput8_set_key(uint8_t dik_code, int down);
 extern void dinput8_add_mouse_delta(int32_t dx, int32_t dy, int32_t dz);
 extern void dinput8_set_mouse_button(int btn_idx, int down);
 extern void dinput8_update_ds3(float lx, float ly, float rx, float ry, uint32_t buttons);
+
+
+/* ---- 0. Clean PS3 XMB Exit Handler (Prevents Black-Screen Hang on Quit) ---- */
+static volatile int g_ps3_exit_requested = 0;
+static volatile int g_ps3_exiting = 0;
+
+void ps3_audio_shutdown(void);
+
+static void ps3_sysutil_exit_cb(u64 status, u64 param, void *usrdata) {
+    (void)param;
+    (void)usrdata;
+    if (status == SYSUTIL_EXIT_GAME) {
+        g_ps3_exit_requested = 1;
+    }
+}
+
+void ps3_clean_exit(int code) {
+    if (g_ps3_exiting) return;
+    g_ps3_exiting = 1;
+    igi2_logf("EXIT", "Clean PS3 shutdown requested (code=%d)...", code);
+    ps3_audio_shutdown();
+    guest_mem_shutdown();
+#ifdef __lv2ppu__
+    sysProcessExit(code);
+#else
+    exit(code);
+#endif
+}
 
 /* ---- 1. Exact Real-Time Hardware Clock (Prevents Jones Slow-Mo!) ---- */
 static uint64_t g_start_ns = 0;
@@ -217,6 +249,8 @@ void ps3_audio_shutdown(void) {
 /* ---- 3. Hybrid USB Keyboard + USB Mouse + DualShock 3 Input ---- */
 static int     g_input_inited = 0;
 static uint8_t g_prev_hid[256];
+static uint8_t g_kb_cfg_done[4];
+static uint32_t g_kb_log_cnt = 0u;
 
 /* USB HID Usage ID -> DirectInput DIK_* scancode map */
 static const uint8_t g_hid_to_dik[128] = {
@@ -232,21 +266,35 @@ static const uint8_t g_hid_to_dik[128] = {
     [0x26] = 0x0A, /* 9 */ [0x27] = 0x0B, /* 0 */
     [0x28] = 0x1C, /* ENTER */ [0x29] = 0x01, /* ESC */ [0x2A] = 0x0E, /* BACKSPACE */
     [0x2B] = 0x0F, /* TAB */   [0x2C] = 0x39, /* SPACE */
+    [0x2D] = 0x0C, /* - */     [0x2E] = 0x0D, /* = */
+    [0x2F] = 0x1A, /* [ */     [0x30] = 0x1B, /* ] */   [0x31] = 0x2B, /* backslash */
+    [0x33] = 0x27, /* ; */     [0x34] = 0x28, /* ' */   [0x35] = 0x29, /* grave ~ */
+    [0x36] = 0x33, /* , */     [0x37] = 0x34, /* . */   [0x38] = 0x35, /* / */
+    [0x39] = 0x3A, /* CAPS */
+    [0x3A] = 0x3B, /* F1 */  [0x3B] = 0x3C, /* F2 */  [0x3C] = 0x3D, /* F3 */  [0x3D] = 0x3E, /* F4 */
+    [0x3E] = 0x3F, /* F5 */  [0x3F] = 0x40, /* F6 */  [0x40] = 0x41, /* F7 */  [0x41] = 0x42, /* F8 */
+    [0x42] = 0x43, /* F9 */  [0x43] = 0x44, /* F10 */ [0x44] = 0x57, /* F11 */ [0x45] = 0x58, /* F12 */
+    [0x49] = 0xD2, /* INS */ [0x4A] = 0xC7, /* HOME */ [0x4B] = 0xC9, /* PGUP */
+    [0x4C] = 0xD3, /* DEL */ [0x4D] = 0xCF, /* END */  [0x4E] = 0xD1, /* PGDN */
     [0x4F] = 0xCD, /* RIGHT */ [0x50] = 0xCB, /* LEFT */
     [0x51] = 0xD0, /* DOWN */  [0x52] = 0xC8  /* UP */
 };
 
 void ps3_input_init(void) {
+    sysUtilRegisterCallback(1, ps3_sysutil_exit_cb, NULL);
     if (g_input_inited) return;
     memset(g_prev_hid, 0, sizeof(g_prev_hid));
+    memset(g_kb_cfg_done, 0, sizeof(g_kb_cfg_done));
     ioPadInit(7);
-    ioKbInit(1);
-    ioMouseInit(1);
+    ioKbInit(4);
+    ioMouseInit(4);
     g_start_ns = ps3_get_qpc();
     g_input_inited = 1;
 }
 
 void ps3_poll_input(void) {
+    sysUtilCheckCallback();
+    if (g_ps3_exit_requested) ps3_clean_exit(0);
     if (!g_input_inited) ps3_input_init();
 
     /* DualShock 3 */
@@ -279,51 +327,74 @@ void ps3_poll_input(void) {
         }
     }
 
-    /* USB Keyboard */
+    /* USB Keyboard (scan ports 0..3; configure RAW + PACKET once on connect, keep held keys on nb==0) */
     KbInfo kinfo;
-    if (ioKbGetInfo(&kinfo) == 0 && kinfo.status[0]) {
-        ioKbSetCodeType(0, KB_CODETYPE_RAW);
-        KbData kd;
-        if (ioKbRead(0, &kd) == 0 && kd.nb_keycode >= 0) {
-            uint8_t cur_hid[256];
-            memset(cur_hid, 0, sizeof(cur_hid));
-            for (s32 i = 0; i < kd.nb_keycode && i < 64; i++) {
-                u16 kc = kd.keycode[i] & 0xFFu;
-                if (kc < 128u && g_hid_to_dik[kc]) cur_hid[g_hid_to_dik[kc]] = 1;
+    if (ioKbGetInfo(&kinfo) == 0) {
+        for (u32 kp = 0u; kp < 4u; kp++) {
+            if (!kinfo.status[kp]) {
+                g_kb_cfg_done[kp] = 0u;
+                continue;
             }
-            uint32_t mkey_bits = 0;
-            memcpy(&mkey_bits, &kd.mkey, sizeof(mkey_bits) < sizeof(kd.mkey) ? sizeof(mkey_bits) : sizeof(kd.mkey));
-            cur_hid[0x1D] = (mkey_bits & 0x01u) ? 1 : 0; /* L_CTRL */
-            cur_hid[0x2A] = (mkey_bits & 0x02u) ? 1 : 0; /* L_SHIFT */
-            cur_hid[0x38] = (mkey_bits & 0x04u) ? 1 : 0; /* L_ALT */
-            cur_hid[0x9D] = (mkey_bits & 0x10u) ? 1 : 0; /* R_CTRL */
-            cur_hid[0x36] = (mkey_bits & 0x20u) ? 1 : 0; /* R_SHIFT */
-            cur_hid[0xB8] = (mkey_bits & 0x40u) ? 1 : 0; /* R_ALT */
-            for (int d = 1; d < 256; d++) {
-                if (cur_hid[d] != g_prev_hid[d]) {
-                    dinput8_set_key((uint8_t)d, cur_hid[d]);
-                    g_prev_hid[d] = cur_hid[d];
+            if (!g_kb_cfg_done[kp]) {
+                ioKbSetCodeType(kp, KB_CODETYPE_RAW);
+                ioKbSetReadMode(kp, KB_RMODE_PACKET);
+                g_kb_cfg_done[kp] = 1u;
+                igi2_logf("KB", "USB Keyboard connected on port %u (RAW+PACKET)", (unsigned)kp);
+            }
+            KbData kd;
+            if (ioKbRead(kp, &kd) == 0 && kd.nb_keycode > 0) {
+                uint8_t cur_hid[256];
+                memset(cur_hid, 0, sizeof(cur_hid));
+                for (s32 i = 0; i < kd.nb_keycode && i < 64; i++) {
+                    u16 kc = kd.keycode[i] & 0xFFu;
+                    if (kc > 0u && kc < 128u && g_hid_to_dik[kc]) {
+                        cur_hid[g_hid_to_dik[kc]] = 1u;
+                    }
+                }
+                uint32_t mkey_bits = 0u;
+                memcpy(&mkey_bits, &kd.mkey, sizeof(mkey_bits) < sizeof(kd.mkey) ? sizeof(mkey_bits) : sizeof(kd.mkey));
+                uint32_t mk = mkey_bits | (mkey_bits >> 24);
+                cur_hid[0x1D] = (mk & 0x01u) ? 1u : 0u; /* L_CTRL */
+                cur_hid[0x2A] = (mk & 0x02u) ? 1u : 0u; /* L_SHIFT */
+                cur_hid[0x38] = (mk & 0x04u) ? 1u : 0u; /* L_ALT */
+                cur_hid[0x9D] = (mk & 0x10u) ? 1u : 0u; /* R_CTRL */
+                cur_hid[0x36] = (mk & 0x20u) ? 1u : 0u; /* R_SHIFT */
+                cur_hid[0xB8] = (mk & 0x40u) ? 1u : 0u; /* R_ALT */
+                if (g_kb_log_cnt < 5u) {
+                    g_kb_log_cnt++;
+                    igi2_logf("KB", "port=%u nb=%d k0=0x%02X mkey=0x%08X",
+                              (unsigned)kp, (int)kd.nb_keycode,
+                              (unsigned)(kd.keycode[0] & 0xFFu), (unsigned)mkey_bits);
+                }
+                for (int d = 1; d < 256; d++) {
+                    if (cur_hid[d] != g_prev_hid[d]) {
+                        dinput8_set_key((uint8_t)d, cur_hid[d]);
+                        g_prev_hid[d] = cur_hid[d];
+                    }
                 }
             }
         }
     }
 
-    /* USB Mouse */
+    /* USB Mouse (scan ports 0..3) */
     mouseInfo minfo;
-    if (ioMouseGetInfo(&minfo) == 0 && minfo.status[0]) {
-        mouseDataList ml;
-        if (ioMouseGetDataList(0, &ml) == 0 && ml.count > 0) {
-            int32_t dx = 0, dy = 0, dz = 0;
-            for (u32 i = 0; i < ml.count && i < 8u; i++) {
-                dx += (int32_t)ml.list[i].x_axis;
-                dy += (int32_t)ml.list[i].y_axis;
-                dz += (int32_t)ml.list[i].wheel;
-                u8 b = ml.list[i].buttons;
-                dinput8_set_mouse_button(0, (b & 1u) != 0u);
-                dinput8_set_mouse_button(1, (b & 2u) != 0u);
-                dinput8_set_mouse_button(2, (b & 4u) != 0u);
+    if (ioMouseGetInfo(&minfo) == 0) {
+        for (u32 mp = 0u; mp < 4u; mp++) {
+            if (!minfo.status[mp]) continue;
+            mouseDataList ml;
+            if (ioMouseGetDataList(mp, &ml) == 0 && ml.count > 0) {
+                int32_t dx = 0, dy = 0, dz = 0;
+                for (u32 i = 0; i < ml.count && i < 8u; i++) {
+                    dx += (int32_t)ml.list[i].x_axis;
+                    dy += (int32_t)ml.list[i].y_axis;
+                    dz += (int32_t)ml.list[i].wheel;
+                    u8 b = ml.list[i].buttons;
+                    dinput8_set_mouse_button(0, (b & 1u) != 0u);
+                    dinput8_set_mouse_button(1, (b & 2u) != 0u);
+                    dinput8_set_mouse_button(2, (b & 4u) != 0u);
+                }
+                if (dx || dy || dz) dinput8_add_mouse_delta(dx, dy, dz);
             }
-            if (dx || dy || dz) dinput8_add_mouse_delta(dx, dy, dz);
         }
     }
 }
