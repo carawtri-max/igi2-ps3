@@ -263,6 +263,8 @@ typedef struct {
     uint8_t  has_uv1,  uv1_stream,  uv1_dtype;  uint16_t uv1_off;
     uint32_t fvf;
     uint32_t pfunc;
+    uint32_t raw_toks[12];
+    uint8_t  raw_ntok;
 } D3D8VSDecl;
 static D3D8VSDecl g_vs_decls[D3D8_MAX_VS];
 static int32_t    g_cur_vs_idx = -1;
@@ -864,7 +866,7 @@ static int d3d8_unpack_verts_decl(const D3D8VSDecl *d, uint32_t vbase, uint32_t 
 
         if (d->has_pos && d->pos_stream < 4u && sbase[d->pos_stream]) {
             uint32_t p = sbase[d->pos_stream] + i * sstr[d->pos_stream] + d->pos_off;
-            if (d->pos_dtype == 3u) {
+            if (d->pos_dtype == 3u && d->pfunc == 0u) {
                 v->px = rd_f32(p + 0u) * sx;
                 v->py = rd_f32(p + 4u) * sy;
                 v->pz = rd_f32(p + 8u);
@@ -1212,15 +1214,24 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                           (unsigned)g_st_dp, (unsigned)g_st_dip, (unsigned)g_st_dpup, (unsigned)g_st_dipup,
                           (unsigned)g_st_vs, (unsigned)g_st_vb1,
                           (unsigned)g_st_clip, (unsigned)g_st_stenc, (unsigned)g_st_offrt);
-                for (uint32_t vi = 0u; vi < D3D8_MAX_VS; vi++) {
-                    if (g_vs_decls[vi].valid && g_vs_decls[vi].num_streams > 1u) {
-                        D3D8VSDecl *dd = &g_vs_decls[vi];
-                        igi2_logf("VS_MULTI", "id=%u st=%u fn=0x%X pos=%u:%u(%u) diff=%u:%u uv0=%u:%u(%u) uv1=%u:%u(%u)",
-                                  (unsigned)vi, (unsigned)dd->num_streams, (unsigned)dd->pfunc,
-                                  (unsigned)dd->pos_stream, (unsigned)dd->pos_off, (unsigned)dd->pos_dtype,
-                                  (unsigned)dd->diff_stream, (unsigned)dd->diff_off,
-                                  (unsigned)dd->uv0_stream, (unsigned)dd->uv0_off, (unsigned)dd->uv0_dtype,
-                                  (unsigned)dd->uv1_stream, (unsigned)dd->uv1_off, (unsigned)dd->uv1_dtype);
+                {
+                    uint32_t printed = 0u;
+                    for (uint32_t vi = 0u; vi < D3D8_MAX_VS && printed < 2u; vi++) {
+                        if (g_vs_decls[vi].valid && g_vs_decls[vi].num_streams > 1u &&
+                            (vi == 0u || vi == 10u || printed == 0u)) {
+                            D3D8VSDecl *dd = &g_vs_decls[vi];
+                            printed++;
+                            igi2_logf("VS_MULTI", "id=%u st=%u fn=0x%X pos=%u:%u(%u) diff=%u:%u uv0=%u:%u(%u) uv1=%u:%u(%u) t=[%08X %08X %08X %08X %08X %08X %08X %08X]",
+                                      (unsigned)vi, (unsigned)dd->num_streams, (unsigned)dd->pfunc,
+                                      (unsigned)dd->pos_stream, (unsigned)dd->pos_off, (unsigned)dd->pos_dtype,
+                                      (unsigned)dd->diff_stream, (unsigned)dd->diff_off,
+                                      (unsigned)dd->uv0_stream, (unsigned)dd->uv0_off, (unsigned)dd->uv0_dtype,
+                                      (unsigned)dd->uv1_stream, (unsigned)dd->uv1_off, (unsigned)dd->uv1_dtype,
+                                      (unsigned)dd->raw_toks[0], (unsigned)dd->raw_toks[1],
+                                      (unsigned)dd->raw_toks[2], (unsigned)dd->raw_toks[3],
+                                      (unsigned)dd->raw_toks[4], (unsigned)dd->raw_toks[5],
+                                      (unsigned)dd->raw_toks[6], (unsigned)dd->raw_toks[7]);
+                        }
                     }
                 }
             }
@@ -1694,7 +1705,12 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
         case 70: { /* DrawPrimitive(primType, startVertex, primCount) */
             *out_pop = 16u;
             if (g_offscreen_rt) { g_st_offrt++; return D3D_OK; }
-            g_st_dp++; if (g_cur_is_vs) g_st_vs++; if (g_stream_vb[1] >= 0) g_st_vb1++; if (g_st.rs[152u]) g_st_clip++; if (g_st.rs[52u]) g_st_stenc++;
+            g_st_dp++;
+            if (g_st.rs[D3DRS_ALPHABLENDENABLE] && g_st.rs[D3DRS_SRCBLEND] == 1u && g_st.rs[D3DRS_DESTBLEND] == 2u && !g_st.rs[D3DRS_ZWRITEENABLE]) return D3D_OK;
+            if (g_cur_is_vs) g_st_vs++;
+            if (g_stream_vb[1] >= 0) g_st_vb1++;
+            if (g_st.rs[152u]) g_st_clip++;
+            if (g_st.rs[52u]) g_st_stenc++;
             int32_t vbid = g_stream_vb[0];
             uint32_t nv = d3d8_prim_to_verts(a1, a3);
             if (vbid >= 0 && nv > 0 && g_backend.on_draw) {
@@ -1719,7 +1735,12 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
         case 71: { /* DrawIndexedPrimitive(type, minIdx, numVerts, startIdx, primCount) */
             *out_pop = 24u;
             if (g_offscreen_rt) { g_st_offrt++; return D3D_OK; }
-            g_st_dip++; if (g_cur_is_vs) g_st_vs++; if (g_stream_vb[1] >= 0) g_st_vb1++; if (g_st.rs[152u]) g_st_clip++; if (g_st.rs[52u]) g_st_stenc++;
+            g_st_dip++;
+            if (g_st.rs[D3DRS_ALPHABLENDENABLE] && g_st.rs[D3DRS_SRCBLEND] == 1u && g_st.rs[D3DRS_DESTBLEND] == 2u && !g_st.rs[D3DRS_ZWRITEENABLE]) return D3D_OK;
+            if (g_cur_is_vs) g_st_vs++;
+            if (g_stream_vb[1] >= 0) g_st_vb1++;
+            if (g_st.rs[152u]) g_st_clip++;
+            if (g_st.rs[52u]) g_st_stenc++;
             int32_t vbid = g_stream_vb[0];
             uint32_t ni = d3d8_prim_to_verts(a1, a5);
             if (vbid >= 0 && g_cur_ib >= 0 && a3 > 0 && ni > 0 && g_backend.on_draw) {
@@ -1830,6 +1851,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 uint32_t st_off[4] = {0u, 0u, 0u, 0u};
                 for (uint32_t di = 0u; di < 64u; ) {
                     uint32_t tok = RD32(a1 + di * 4u);
+                    if (decl.raw_ntok < 12u) decl.raw_toks[decl.raw_ntok++] = tok;
                     if (tok == 0xFFFFFFFFu) break; /* D3DVSD_END */
                     uint32_t ttype = (tok >> 29) & 0x7u;
                     if (ttype == 1u) { /* D3DVSD_TOKEN_STREAM */
@@ -1871,6 +1893,20 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                             } else if (reg >= 9u && reg <= 14u) {
                                 uint32_t tc = (reg - 7u) + 1u;
                                 if (tc > tex_max) tex_max = tc;
+                            } else if (a2 != 0u) {
+                                /* Custom vs.1.1 input reg (e.g. v1/v2/v4): map FLOAT2/SHORT2 -> UV, D3DCOLOR -> DIFFUSE */
+                                if (dtype == 4u && !decl.has_diff) {
+                                    decl.has_diff = 1u; decl.diff_stream = (uint8_t)cur_st;
+                                    decl.diff_dtype = (uint8_t)dtype; decl.diff_off = (uint16_t)off;
+                                } else if ((dtype == 1u || dtype == 6u) && !decl.has_uv0) {
+                                    decl.has_uv0 = 1u; decl.uv0_stream = (uint8_t)cur_st;
+                                    decl.uv0_dtype = (uint8_t)dtype; decl.uv0_off = (uint16_t)off;
+                                    if (1u > tex_max) tex_max = 1u;
+                                } else if ((dtype == 1u || dtype == 6u) && !decl.has_uv1) {
+                                    decl.has_uv1 = 1u; decl.uv1_stream = (uint8_t)cur_st;
+                                    decl.uv1_dtype = (uint8_t)dtype; decl.uv1_off = (uint16_t)off;
+                                    if (2u > tex_max) tex_max = 2u;
+                                }
                             }
                             if (cur_st < 4u) st_off[cur_st] += vsd_dtype_bytes(dtype);
                         }
