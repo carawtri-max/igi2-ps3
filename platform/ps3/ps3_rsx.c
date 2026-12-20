@@ -115,7 +115,8 @@ typedef struct {
     float x, y, z, w;
     float r, g, b, a;
     float u, v;
-} RsxGpuVert; /* 40 bytes */
+    float u1, v1;
+} RsxGpuVert; /* 48 bytes */
 
 typedef struct {
     int        used;
@@ -164,6 +165,7 @@ static uint32_t            g_xform_cap = 0u;
 static int                 g_st_cache_valid = 0;
 static u32                 g_c_zen, g_c_zwr, g_c_zfn, g_c_blen, g_c_sf, g_c_df, g_c_aten, g_c_afn, g_c_aref, g_c_cull_en, g_c_cull_face;
 static const gcmTexture   *g_c_tex0 = NULL;
+static const gcmTexture   *g_c_tex1 = NULL;
 static uint32_t            g_f_draws_3d = 0u, g_f_draws_2d = 0u, g_f_tris = 0u, g_f_oob_idx = 0u;
 static int                 g_seen_first_3d_frame = 0;
 static int                 g_f_logged_3d_sample = 0;
@@ -383,6 +385,7 @@ static void rsx_bind_render_target(u8 idx) {
     rsxInvalidateVertexCache(g_ctx);
     g_st_cache_valid = 0;
     g_c_tex0 = NULL;
+    g_c_tex1 = NULL;
 }
 
 static void rsx_init_shaders_and_ring(void) {
@@ -501,8 +504,12 @@ static inline void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src,
     } else {
         dst->r = 1.0f; dst->g = 1.0f; dst->b = 1.0f; dst->a = 1.0f;
     }
-    dst->u = src->u0;
-    dst->v = src->v0;
+    uint32_t tci0 = st->tss[0][11] & 0x0Fu;
+    uint32_t tci1 = st->tss[1][11] & 0x0Fu;
+    dst->u  = (tci0 == 1u) ? src->u1 : src->u0;
+    dst->v  = (tci0 == 1u) ? src->v1 : src->v0;
+    dst->u1 = (tci1 == 1u) ? src->u1 : src->u0;
+    dst->v1 = (tci1 == 1u) ? src->v1 : src->v0;
 }
 
 /* ---- Backend Callbacks ---- */
@@ -656,6 +663,7 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
     }
     rsxInvalidateTextureCache(g_ctx, RSX_INVALIDATE_TEX);
     g_c_tex0 = NULL;
+    g_c_tex1 = NULL;
 }
 
 static void rsx_on_tex_destroy(int32_t tex_id) {
@@ -782,14 +790,18 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         color_mode = 2;
     }
 
-    int32_t active_tex = t0;
-    if (active_tex < 0 || active_tex >= D3D8_MAX_TEXTURES || !g_rsx_texs[active_tex].used) {
-        if (t1 >= 0 && t1 < D3D8_MAX_TEXTURES && g_rsx_texs[t1].used) {
-            active_tex = t1;
-        }
-    }
-    int use_tex0 = (tex_wanted && active_tex >= 0 && active_tex < D3D8_MAX_TEXTURES && g_rsx_texs[active_tex].used);
-    const gcmTexture *tex = use_tex0 ? &g_rsx_texs[active_tex].gcm_tex : &g_white_tex.gcm_tex;
+    uint32_t cop1  = st->tss[1][1];
+    uint32_t carg1_1 = st->tss[1][2] & 0x0Fu;
+    uint32_t carg2_1 = st->tss[1][3] & 0x0Fu;
+    int tex1_wanted = 0;
+    if (cop1 == 2u)      tex1_wanted = (carg1_1 == 2u);
+    else if (cop1 == 3u) tex1_wanted = (carg2_1 == 2u);
+    else if (cop1 >= 4u) tex1_wanted = (carg1_1 == 2u || carg2_1 == 2u);
+
+    int use_tex0 = (tex_wanted && t0 >= 0 && t0 < D3D8_MAX_TEXTURES && g_rsx_texs[t0].used);
+    int use_tex1 = (tex1_wanted && t1 >= 0 && t1 < D3D8_MAX_TEXTURES && g_rsx_texs[t1].used);
+    const gcmTexture *tex  = use_tex0 ? &g_rsx_texs[t0].gcm_tex : &g_white_tex.gcm_tex;
+    const gcmTexture *tex1 = use_tex1 ? &g_rsx_texs[t1].gcm_tex : &g_white_tex.gcm_tex;
 
     /* Transform unique vertices ONCE in L1-cached RAM, then stream to VRAM (4-6x faster!) */
     if (indices && num_verts < draw_verts) {
@@ -838,6 +850,20 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         rsxTextureWrapMode(g_ctx, 0u, wrap_st, wrap_st,
                            RSX_TEX_WRAP_CLAMP, 0u, 0u, 0u);
     }
+    if (tex1 != g_c_tex1) {
+        g_c_tex1 = tex1;
+        rsxLoadTexture(g_ctx, 1u, tex1);
+        rsxTextureControl(g_ctx, 1u, GCM_TRUE, 0u, 12u << 8, 0u);
+        rsxTextureFilter(g_ctx, 1u, 0u, RSX_TEX_LINEAR, RSX_TEX_LINEAR, RSX_TEX_CONV_QUINCUNX);
+        u8 wrap1 = RSX_TEX_WRAP_REPEAT;
+        if (tex1->width == 0u || tex1->height == 0u ||
+            (tex1->width & (tex1->width - 1u)) != 0u ||
+            (tex1->height & (tex1->height - 1u)) != 0u) {
+            wrap1 = RSX_TEX_WRAP_CLAMP;
+        }
+        rsxTextureWrapMode(g_ctx, 1u, wrap1, wrap1,
+                           RSX_TEX_WRAP_CLAMP, 0u, 0u, 0u);
+    }
 
     {
         static int s_fdraw_logged = 0;
@@ -873,6 +899,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     rsxBindVertexArrayAttrib(g_ctx, 0u, 0u, base_off + 0u,  stride, 4u, RSX_VTX_F32, GCM_LOCATION_RSX);
     rsxBindVertexArrayAttrib(g_ctx, 3u, 0u, base_off + 16u, stride, 4u, RSX_VTX_F32, GCM_LOCATION_RSX);
     rsxBindVertexArrayAttrib(g_ctx, 8u, 0u, base_off + 32u, stride, 2u, RSX_VTX_F32, GCM_LOCATION_RSX);
+    rsxBindVertexArrayAttrib(g_ctx, 9u, 0u, base_off + 40u, stride, 2u, RSX_VTX_F32, GCM_LOCATION_RSX);
 
     rsx_mem_barrier();
     if (ring_wrapped) rsxInvalidateVertexCache(g_ctx);
@@ -912,20 +939,19 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         }
         {
             static uint32_t s_mat_logged = 0u;
-            if (s_mat_logged < 12u && g_f_draws_3d >= 25u && (g_f_draws_3d % 7u) == 0u) {
+            if (g_frame_count == 1200u && s_mat_logged < 12u && g_f_draws_3d >= 20u && (g_f_draws_3d % 15u) == 0u) {
                 s_mat_logged++;
                 igi2_logf("DIAG_MAT",
-                          "#%u f=%u d3d=%u nv=%u t0=%d t1=%d use=%d cop=%u(%u,%u) aop=%u cm=%d hd=%u lgt=%u amb=0x%08X tf=0x%08X bl=%u(%u,%u) at=%u cull=%u col=(%.2f,%.2f,%.2f,%.2f) uv=(%.2f,%.2f)",
+                          "#%u f=%u d3d=%u nv=%u t0=%d(u=%d) t1=%d(u=%d) cop0=%u(%u,%u) cop1=%u(%u,%u) tci=%u/%u cm=%d hd=%u lgt=%u amb=0x%08X bl=%u(%u,%u) col=(%.2f,%.2f,%.2f,%.2f)",
                           (unsigned)s_mat_logged, (unsigned)g_frame_count, (unsigned)g_f_draws_3d,
-                          (unsigned)draw_verts, (int)t0, (int)t1, use_tex0,
-                          (unsigned)cop0, (unsigned)carg1, (unsigned)carg2, (unsigned)aop0,
+                          (unsigned)draw_verts, (int)t0, use_tex0, (int)t1, use_tex1,
+                          (unsigned)cop0, (unsigned)carg1, (unsigned)carg2,
+                          (unsigned)cop1, (unsigned)carg1_1, (unsigned)carg2_1,
+                          (unsigned)(st->tss[0][11] & 0x0Fu), (unsigned)(st->tss[1][11] & 0x0Fu),
                           color_mode, (unsigned)verts[0].has_diffuse,
                           (unsigned)st->rs[D3DRS_LIGHTING], (unsigned)st->rs[D3DRS_AMBIENT],
-                          (unsigned)st->rs[D3DRS_TEXTUREFACTOR],
                           (unsigned)bl_en, (unsigned)st->rs[D3DRS_SRCBLEND], (unsigned)st->rs[D3DRS_DESTBLEND],
-                          (unsigned)at_en, (unsigned)cull,
-                          (double)out[0].r, (double)out[0].g, (double)out[0].b, (double)out[0].a,
-                          (double)out[0].u, (double)out[0].v);
+                          (double)out[0].r, (double)out[0].g, (double)out[0].b, (double)out[0].a);
             }
         }
     }
