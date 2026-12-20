@@ -336,11 +336,47 @@ static void prof_on_present(void) {
                           (unsigned)(i_us / 1000u), (unsigned)((i_us % 1000u) / 100u));
             }
         }
+        /* Also print top 6 hotspots by inclusive time (call tree roots) */
+        memset(used, 0, sizeof(used));
+        for (int rank = 0; rank < 6; rank++) {
+            int best = -1;
+            uint64_t best_tb = 0u;
+            for (uint32_t i = 0; i < PROF_TAB_SIZE; i++) {
+                if (used[i] || g_prof_tab[i].key == 0u || g_prof_tab[i].calls == 0u) continue;
+                if (g_prof_tab[i].incl_tb > best_tb) {
+                    best_tb = g_prof_tab[i].incl_tb;
+                    best = (int)i;
+                }
+            }
+            if (best < 0 || best_tb == 0u) break;
+            used[best] = 1;
+            uint32_t k = g_prof_tab[best].key;
+            uint64_t s_us = (g_prof_tab[best].self_tb * total_us) / f_tb;
+            uint64_t i_us = (g_prof_tab[best].incl_tb * total_us) / f_tb;
+            if ((k & 0xFFF00000u) == 0x7F100000u) {
+                igi2_logf("PROF_INCL", "  #%d D3D8 iface=%u slot=%u calls=%u incl=%u.%ums self=%u.%ums",
+                          rank + 1, (unsigned)((k >> 12) & 0xFu), (unsigned)((k >> 2) & 0xFFu),
+                          (unsigned)g_prof_tab[best].calls,
+                          (unsigned)(i_us / 1000u), (unsigned)((i_us % 1000u) / 100u),
+                          (unsigned)(s_us / 1000u), (unsigned)((s_us % 1000u) / 100u));
+            } else if ((k & 0xFFF00000u) == 0x7F000000u || (k & 0xFFF00000u) == 0x7E000000u) {
+                const char *nm = g_prof_tab[best].label ? g_prof_tab[best].label : "?";
+                igi2_logf("PROF_INCL", "  #%d API %s calls=%u incl=%u.%ums self=%u.%ums",
+                          rank + 1, nm, (unsigned)g_prof_tab[best].calls,
+                          (unsigned)(i_us / 1000u), (unsigned)((i_us % 1000u) / 100u),
+                          (unsigned)(s_us / 1000u), (unsigned)((s_us % 1000u) / 100u));
+            } else {
+                igi2_logf("PROF_INCL", "  #%d FN 0x%08X calls=%u incl=%u.%ums self=%u.%ums",
+                          rank + 1, (unsigned)k, (unsigned)g_prof_tab[best].calls,
+                          (unsigned)(i_us / 1000u), (unsigned)((i_us % 1000u) / 100u),
+                          (unsigned)(s_us / 1000u), (unsigned)((s_us % 1000u) / 100u));
+            }
+        }
         return;
     }
 
-    if (g_prof_reports < 4u && g_present_count > 120u &&
-        dt_ms >= 80u && dt_ms < 1500u &&
+    if (g_prof_reports < 5u && g_present_count > 120u &&
+        dt_ms >= 70u && dt_ms < 2000u &&
         (g_present_count - g_last_prof_present) >= 40u) {
         memset(g_prof_tab, 0, sizeof(g_prof_tab));
         g_prof_sp = 0;
@@ -920,20 +956,45 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
                              const GuestFunc **ic) {
     /* Ultra-fast gameplay hot path (post-BeginScene): zero boot-debug branches */
     if (__builtin_expect(g_seen_begin_scene, 1)) {
-        if (__builtin_expect(ic && *ic && (*ic)->addr == target && (*ic)->fast, 1)) {
-            return (*ic)->fast(c, esp, ecx, eax);
+        if (__builtin_expect(!g_prof_active, 1)) {
+            if (__builtin_expect(ic && *ic && (*ic)->addr == target && (*ic)->fast, 1)) {
+                return (*ic)->fast(c, esp, ecx, eax);
+            }
+            if (__builtin_expect(target < IAT_THUNK_BASE && target != 0x00659914u, 1)) {
+                const GuestFunc *gf = lookup_guest_func(target);
+                if (__builtin_expect(gf && gf->fast, 1)) {
+                    if (ic) *ic = gf;
+                    return gf->fast(c, esp, ecx, eax);
+                }
+            }
+            c->r[4] = esp;
+            c->r[1] = ecx;
+            c->r[0] = eax;
+            rt_dispatch(c, target);
+            return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
         }
-        if (__builtin_expect(target < IAT_THUNK_BASE && target != 0x00659914u, 1)) {
+        if (ic && *ic && (*ic)->addr == target && (*ic)->fast) {
+            int psp = prof_push(target, NULL);
+            uint64_t r = (*ic)->fast(c, esp, ecx, eax);
+            prof_pop(psp);
+            return r;
+        }
+        if (target < IAT_THUNK_BASE && target != 0x00659914u) {
             const GuestFunc *gf = lookup_guest_func(target);
-            if (__builtin_expect(gf && gf->fast, 1)) {
+            if (gf && gf->fast) {
                 if (ic) *ic = gf;
-                return gf->fast(c, esp, ecx, eax);
+                int psp = prof_push(target, NULL);
+                uint64_t r = gf->fast(c, esp, ecx, eax);
+                prof_pop(psp);
+                return r;
             }
         }
         c->r[4] = esp;
         c->r[1] = ecx;
         c->r[0] = eax;
+        int psp = ((target & 0xFFF0FFFCu) == 0x7F10203Cu) ? -1 : prof_push(target, NULL);
         rt_dispatch(c, target);
+        if (psp >= 0) prof_pop(psp);
         return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
     }
     if (target == 0x006660E7u) {
@@ -989,41 +1050,6 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
             }
             return res;
         }
-    }
-    if (__builtin_expect(!g_in_44e310 && g_post_bs_trace_n >= 20u, 1)) {
-        if (ic && *ic && (*ic)->addr == target && (*ic)->fast) {
-            if (__builtin_expect(!g_prof_active, 1)) {
-                return (*ic)->fast(c, esp, ecx, eax);
-            }
-            int psp = prof_push(target, NULL);
-            uint64_t r = (*ic)->fast(c, esp, ecx, eax);
-            prof_pop(psp);
-            return r;
-        }
-        if (target < IAT_THUNK_BASE) {
-            const GuestFunc *gf = lookup_guest_func(target);
-            if (gf && gf->fast) {
-                if (ic) *ic = gf;
-                if (__builtin_expect(!g_prof_active, 1)) {
-                    return gf->fast(c, esp, ecx, eax);
-                }
-                int psp = prof_push(target, NULL);
-                uint64_t r = gf->fast(c, esp, ecx, eax);
-                prof_pop(psp);
-                return r;
-            }
-        }
-        c->r[4] = esp;
-        c->r[1] = ecx;
-        c->r[0] = eax;
-        if (__builtin_expect(!g_prof_active, 1)) {
-            rt_dispatch(c, target);
-        } else {
-            int psp = ((target & 0xFFF0FFFCu) == 0x7F10203Cu) ? -1 : prof_push(target, NULL);
-            rt_dispatch(c, target);
-            if (psp >= 0) prof_pop(psp);
-        }
-        return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
     }
     if (ic && *ic && (*ic)->addr == target && (*ic)->fast) {
         uint32_t low_id = (esp < 0x09380000u && g_esp_low_n < 10u) ? log_esp_low(c, target, esp, ecx, eax) : 0u;
