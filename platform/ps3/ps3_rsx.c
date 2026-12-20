@@ -693,6 +693,8 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                         const uint16_t *indices, uint32_t num_indices,
                         const D3D8StateSnapshot *st) {
     if (!g_rsx_ready || !verts || num_verts == 0u || !st) return;
+    /* Skip mirrored planar water reflection pass (uses ClipPlane + CW culling without stencil mask) */
+    if (!verts[0].is_rhw && st->rs[152u] != 0u && st->rs[D3DRS_CULLMODE] == 2u) return;
 
     u32 z_en = (st->rs[D3DRS_ZENABLE] != 0u) ? GCM_TRUE : GCM_FALSE;
     u32 z_wr = (st->rs[D3DRS_ZWRITEENABLE] != 0u) ? GCM_TRUE : GCM_FALSE;
@@ -815,13 +817,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
 
     int use_tex0 = (tex_wanted && t0 >= 0 && t0 < D3D8_MAX_TEXTURES && g_rsx_texs[t0].used);
     int use_tex1 = (tex1_wanted && t1 >= 0 && t1 < D3D8_MAX_TEXTURES && g_rsx_texs[t1].used);
-    /* For BLEND*ALPHA (12..16) where Stage 0 center is pure black (0xFF000000) and Stage 1 has real texture, show Stage 1 */
-    if ((cop1 >= 12u && cop1 <= 16u) && use_tex0 && t1 >= 0 && t1 < D3D8_MAX_TEXTURES && g_rsx_texs[t1].used) {
-        if ((g_rsx_texs[t0].sample_argb & 0x00FFFFFFu) == 0u &&
-            (g_rsx_texs[t1].sample_argb & 0x00FFFFFFu) != 0u) {
-            t0 = t1;
-        }
-    }
+    /* Keep Stage 0 base texture intact on BLEND*ALPHA (restores dark textured MP5 gun) */
     const gcmTexture *tex  = use_tex0 ? &g_rsx_texs[t0].gcm_tex : &g_white_tex.gcm_tex;
     const gcmTexture *tex1 = use_tex1 ? &g_rsx_texs[t1].gcm_tex : &g_white_tex.gcm_tex;
 
