@@ -243,6 +243,9 @@ static uint32_t g_d3d_obj     = 0;
 static uint32_t g_device_obj  = 0;
 static uint32_t g_backbuf_surf = 0;
 static int      g_offscreen_rt = 0;
+static uint32_t g_st_dp = 0, g_st_dip = 0, g_st_dpup = 0, g_st_dipup = 0;
+static uint32_t g_st_vs = 0, g_st_vb1 = 0, g_st_clip = 0, g_st_stenc = 0, g_st_offrt = 0;
+static int      g_cur_is_vs = 0;
 static uint32_t g_depth_surf   = 0;
 static int      g_initialized  = 0;
 
@@ -1101,7 +1104,13 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                           (unsigned)s_pres_n, (unsigned)g_st.backbuf_w,
                           (unsigned)g_st.backbuf_h, (int)g_st.bound_tex[0],
                           (unsigned)g_cur_fvf);
+                igi2_logf("D3D8_STAT", "dp=%u dip=%u dpup=%u dipup=%u vs=%u vb1=%u clip=%u stenc=%u offrt=%u",
+                          (unsigned)g_st_dp, (unsigned)g_st_dip, (unsigned)g_st_dpup, (unsigned)g_st_dipup,
+                          (unsigned)g_st_vs, (unsigned)g_st_vb1,
+                          (unsigned)g_st_clip, (unsigned)g_st_stenc, (unsigned)g_st_offrt);
             }
+            g_st_dp = g_st_dip = g_st_dpup = g_st_dipup = 0u;
+            g_st_vs = g_st_vb1 = g_st_clip = g_st_stenc = g_st_offrt = 0u;
             g_offscreen_rt = 0;
             if (g_backend.on_present) g_backend.on_present();
             return D3D_OK;
@@ -1569,7 +1578,8 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
         case 69: *out_pop = 8u;  return D3D_OK;
         case 70: { /* DrawPrimitive(primType, startVertex, primCount) */
             *out_pop = 16u;
-            if (g_offscreen_rt) return D3D_OK;
+            if (g_offscreen_rt) { g_st_offrt++; return D3D_OK; }
+            g_st_dp++; if (g_cur_is_vs) g_st_vs++; if (g_stream_vb[1] >= 0) g_st_vb1++; if (g_st.rs[152u]) g_st_clip++; if (g_st.rs[52u]) g_st_stenc++;
             int32_t vbid = g_stream_vb[0];
             uint32_t nv = d3d8_prim_to_verts(a1, a3);
             if (vbid >= 0 && nv > 0 && g_backend.on_draw) {
@@ -1590,7 +1600,8 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
         }
         case 71: { /* DrawIndexedPrimitive(type, minIdx, numVerts, startIdx, primCount) */
             *out_pop = 24u;
-            if (g_offscreen_rt) return D3D_OK;
+            if (g_offscreen_rt) { g_st_offrt++; return D3D_OK; }
+            g_st_dip++; if (g_cur_is_vs) g_st_vs++; if (g_stream_vb[1] >= 0) g_st_vb1++; if (g_st.rs[152u]) g_st_clip++; if (g_st.rs[52u]) g_st_stenc++;
             int32_t vbid = g_stream_vb[0];
             uint32_t ni = d3d8_prim_to_verts(a1, a5);
             if (vbid >= 0 && g_cur_ib >= 0 && a3 > 0 && ni > 0 && g_backend.on_draw) {
@@ -1649,7 +1660,8 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
         }
         case 72: { /* DrawPrimitiveUP(primType, primCount, pVerts, stride) */
             *out_pop = 20u;
-            if (g_offscreen_rt) return D3D_OK;
+            if (g_offscreen_rt) { g_st_offrt++; return D3D_OK; }
+            g_st_dpup++; if (g_cur_is_vs) g_st_vs++; if (g_st.rs[152u]) g_st_clip++; if (g_st.rs[52u]) g_st_stenc++;
             uint32_t nv = d3d8_prim_to_verts(a1, a2);
             if (a3 && nv > 0 && g_backend.on_draw) {
                 if (d3d8_unpack_verts(a3, a4, g_cur_fvf, nv)) {
@@ -1661,7 +1673,8 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
         }
         case 73: { /* DrawIndexedPrimitiveUP(type, minIdx, numVerts, primCount, pIdx, idxFmt, pVerts, stride) */
             *out_pop = 36u;
-            if (g_offscreen_rt) return D3D_OK;
+            if (g_offscreen_rt) { g_st_offrt++; return D3D_OK; }
+            g_st_dipup++; if (g_cur_is_vs) g_st_vs++; if (g_st.rs[152u]) g_st_clip++; if (g_st.rs[52u]) g_st_stenc++;
             uint32_t ni = d3d8_prim_to_verts(a1, a4);
             if (a5 && a7 && a3 > 0 && ni > 0 && g_backend.on_draw) {
                 if (d3d8_unpack_verts(a7 + a2 * a8, a8, g_cur_fvf, a3)) {
@@ -1740,6 +1753,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
         }
         case 76: /* SetVertexShader(Handle) */
             *out_pop = 8u;
+            g_cur_is_vs = (a1 & 1u) ? 1 : 0;
             if (a1 & 1u) {
                 uint32_t vidx = (a1 >= 0x00010001u) ? ((a1 - 0x00010001u) >> 1) : D3D8_MAX_VS;
                 if (vidx < D3D8_MAX_VS && g_vs_fvf[vidx] != 0u) {
