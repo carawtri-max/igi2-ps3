@@ -248,6 +248,8 @@ static int      g_initialized  = 0;
 static D3D8StateSnapshot g_st;
 static int      g_mvp_dirty    = 1;
 static uint32_t g_cur_fvf      = 0;
+#define D3D8_MAX_VS 64u
+static uint32_t g_vs_fvf[D3D8_MAX_VS];
 static int32_t  g_stream_vb[4] = {-1, -1, -1, -1};
 static uint32_t g_stream_stride[4] = {0, 0, 0, 0};
 static int32_t  g_cur_ib       = -1;
@@ -879,6 +881,7 @@ void d3d8_init(void) {
     memset(g_texs, 0, sizeof(g_texs));
     memset(g_surfs, 0, sizeof(g_surfs));
     memset(g_sblocks, 0, sizeof(g_sblocks));
+    memset(g_vs_fvf, 0, sizeof(g_vs_fvf));
     d3d8_reset_states();
 
     g_vtbl_d3d    = build_vtable(D3D8_IFACE_D3D,    16u);
@@ -938,8 +941,8 @@ static void d3d8_fill_caps(uint32_t pCaps) {
     WR32(pCaps + 136u, 0x000000FFu);  /* StencilCaps */
     WR32(pCaps + 140u, 0x00080008u);  /* FVFCaps */
     WR32(pCaps + 144u, 0x00FFFFFFu);  /* TextureOpCaps: all */
-    WR32(pCaps + 148u, 8u);           /* MaxTextureBlendStages */
-    WR32(pCaps + 152u, 8u);           /* MaxSimultaneousTextures */
+    WR32(pCaps + 148u, 1u);           /* MaxTextureBlendStages (1-stage RSX shader) */
+    WR32(pCaps + 152u, 1u);           /* MaxSimultaneousTextures (forces single-stage path) */
     WR32(pCaps + 156u, 0x0000007Fu);  /* VertexProcessingCaps */
     WR32(pCaps + 160u, 8u);           /* MaxActiveLights */
     WR32(pCaps + 164u, 6u);           /* MaxUserClipPlanes */
@@ -1650,9 +1653,55 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
         case 74: *out_pop = 24u; return D3D_OK;
         case 75: { /* CreateVertexShader(pDecl, pFunc, pHandle, Usage) */
             static uint32_t g_next_vs = 0x00010001u;
+            static uint32_t g_vs_log_n = 0u;
             *out_pop = 20u;
+            uint32_t parsed_fvf = 0u;
+            if (a1) {
+                uint32_t tex_max = 0u;
+                uint32_t pos_fvf = 0u;
+                for (uint32_t di = 0u; di < 64u; ) {
+                    uint32_t tok = RD32(a1 + di * 4u);
+                    if (tok == 0xFFFFFFFFu) break; /* D3DVSD_END */
+                    uint32_t ttype = (tok >> 29) & 0x7u;
+                    if (ttype == 2u) { /* D3DVSD_TOKEN_STREAMDATA */
+                        if (!(tok & 0x10000000u)) { /* D3DVSD_REG (not SKIP) */
+                            uint32_t reg   = tok & 0x1Fu;
+                            uint32_t dtype = (tok >> 16) & 0xFu;
+                            if (reg == 0u)      pos_fvf = (dtype == 3u) ? D3DFVF_XYZRHW : D3DFVF_XYZ;
+                            else if (reg == 3u) parsed_fvf |= D3DFVF_NORMAL;
+                            else if (reg == 4u) parsed_fvf |= D3DFVF_PSIZE;
+                            else if (reg == 5u) parsed_fvf |= D3DFVF_DIFFUSE;
+                            else if (reg == 6u) parsed_fvf |= D3DFVF_SPECULAR;
+                            else if (reg >= 7u && reg <= 14u) {
+                                uint32_t tc = (reg - 7u) + 1u;
+                                if (tc > tex_max) tex_max = tc;
+                            }
+                        }
+                        di += 1u;
+                    } else if (ttype == 4u) { /* D3DVSD_TOKEN_CONSTMEM */
+                        uint32_t cnt = (tok >> 25) & 0xFu;
+                        di += 1u + cnt * 4u;
+                    } else if (ttype == 5u) { /* D3DVSD_TOKEN_EXT */
+                        uint32_t cnt = (tok >> 24) & 0x1Fu;
+                        di += 1u + cnt;
+                    } else {
+                        di += 1u;
+                    }
+                }
+                if (!pos_fvf) pos_fvf = D3DFVF_XYZ;
+                parsed_fvf |= pos_fvf | (tex_max << D3DFVF_TEXCOUNT_SHIFT);
+            }
+            if (!parsed_fvf) parsed_fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | 0x0100u;
+            uint32_t handle = g_next_vs;
+            uint32_t vidx = (handle - 0x00010001u) >> 1;
+            if (vidx < D3D8_MAX_VS) g_vs_fvf[vidx] = parsed_fvf;
+            if (g_vs_log_n < 16u) {
+                g_vs_log_n++;
+                igi2_logf("D3D8", "VS#%u handle=0x%X pDecl=0x%X pFunc=0x%X -> fvf=0x%X",
+                          (unsigned)g_vs_log_n, (unsigned)handle, (unsigned)a1, (unsigned)a2, (unsigned)parsed_fvf);
+            }
             if (a3) {
-                WR32(a3, g_next_vs);
+                WR32(a3, handle);
                 g_next_vs += 2u; /* bit 0 = 1 marks VS handle vs FVF */
             }
             return D3D_OK;
@@ -1660,8 +1709,12 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
         case 76: /* SetVertexShader(Handle) */
             *out_pop = 8u;
             if (a1 & 1u) {
-                /* Shader handle: keep a valid default FVF for fixed-function unpacking */
-                g_cur_fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | 0x0100u;
+                uint32_t vidx = (a1 >= 0x00010001u) ? ((a1 - 0x00010001u) >> 1) : D3D8_MAX_VS;
+                if (vidx < D3D8_MAX_VS && g_vs_fvf[vidx] != 0u) {
+                    g_cur_fvf = g_vs_fvf[vidx];
+                } else {
+                    g_cur_fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | 0x0100u;
+                }
             } else {
                 g_cur_fvf = a1;
             }
