@@ -25,6 +25,7 @@
 #include "recomp.h"
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 #include <stdio.h>
 
 #ifdef __lv2ppu__
@@ -65,7 +66,7 @@ void guest_mem_log_stats(const char *tag);
 #ifdef IGI2_TEST_VRAM_SLOTS
 #define IGI2_VRAM_SWAP_SLOTS  ((uint32_t)(IGI2_TEST_VRAM_SLOTS))
 #else
-#define IGI2_VRAM_SWAP_SLOTS  136u        /* Tier-1: 136 MB RSX GDDR3 VRAM swap (eliminates HDD swap!) */
+#define IGI2_VRAM_SWAP_SLOTS  160u        /* Tier-1: 136 MB RSX GDDR3 VRAM swap (eliminates HDD swap!) */
 #endif
 #define IGI2_MAX_SWAP_SLOTS   384u        /* Tier-2: up to 384 MB compact swap file on PS3 HDD */
 
@@ -109,6 +110,10 @@ static uint32_t   g_swap_outs_total = 0;
 static uint32_t   g_swap_ins_total = 0;
 static uint32_t   g_soft_cap_mb = IGI2_SWAP_SOFT_MB;
 
+uint64_t g_mem_stall_us = 0;
+uint32_t g_mem_vram_in_win = 0;
+uint32_t g_mem_hdd_in_win = 0;
+static inline uint64_t mem_now_us(void) { struct timeval tv; gettimeofday(&tv, NULL); return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec; }
 static uint32_t g_fault_tick = 0;
 static uint32_t g_committed_pages = 0;
 static uint32_t g_compressed_pages = 0;
@@ -238,7 +243,10 @@ static int restore_vram_into(uint32_t idx, uint8_t *p) {
     int16_t vslot = g_page_vram_slot[idx];
     if (vslot < 0 || (uint32_t)vslot >= IGI2_VRAM_SWAP_SLOTS || !g_vram_slots[vslot]) return 0;
 
+    uint64_t t0 = mem_now_us();
     copy_1mb_fast(p, g_vram_slots[vslot]);
+    g_mem_stall_us += (mem_now_us() - t0);
+    g_mem_vram_in_win++;
     g_vram_slot_used[vslot] = 0u;
     g_page_vram_slot[idx]   = -1;
     if (g_vram_swapped_pages > 0u) g_vram_swapped_pages--;
@@ -300,7 +308,9 @@ static uint32_t count_nonzero_qwords_capped(const uint8_t *p, uint32_t max_qw) {
  *   Tier 1: Upper normal heap pages     (0x094..0x0FF)
  *   Tier 2: Hot .bss & low-zone pages   (0x007..0x090) - last resort only
  */
-static int swap_out_lru_page(uint32_t keep_page) {
+static int swap_out_lru_page_inner(uint32_t keep_page);
+static int swap_out_lru_page(uint32_t keep_page) { uint64_t t0 = mem_now_us(); int r = swap_out_lru_page_inner(keep_page); g_mem_stall_us += (mem_now_us() - t0); return r; }
+static int swap_out_lru_page_inner(uint32_t keep_page) {
     uint32_t best_idx  = 0u;
     uint32_t best_tier = 99u;
     uint32_t best_tick = 0xFFFFFFFFu;
@@ -385,7 +395,9 @@ static int swap_out_lru_page(uint32_t keep_page) {
 }
 
 /* Restore a swapped-out 1 MB page from PS3 HDD into freshly allocated buffer p */
-static int restore_swap_into(uint32_t idx, uint8_t *p) {
+static int restore_swap_into_inner(uint32_t idx, uint8_t *p);
+static int restore_swap_into(uint32_t idx, uint8_t *p) { uint64_t t0 = mem_now_us(); int r = restore_swap_into_inner(idx, p); if (r) { g_mem_stall_us += (mem_now_us() - t0); g_mem_hdd_in_win++; } return r; }
+static int restore_swap_into_inner(uint32_t idx, uint8_t *p) {
     int16_t slot = g_page_swap_slot[idx];
     if (slot < 0 || !g_swap_fp) return 0;
 
