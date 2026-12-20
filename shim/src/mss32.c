@@ -129,6 +129,7 @@ static MssVoice  g_v2d[MSS_MAX_2D];
 static MssVoice  g_v3d[MSS_MAX_3D];
 static MssStream g_streams[MSS_MAX_STREAMS];
 static uint32_t  g_diag_plays = 0u;
+static uint32_t  g_diag_mus = 0u;
 static uint32_t  g_diag_streams = 0u;
 static uint32_t  g_diag_unsup = 0u;
 static uint32_t  g_diag_cfg = 0u;
@@ -1224,27 +1225,44 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         if (v && a[1]) v->rate = a[1];
         mss_unlock();
     } else if (!strcmp(name, "_AIL_set_sample_volume_pan@12")) {
+        int log_m = 0; float vl = 0.0f, vr = 0.0f; uint32_t mlen = 0u;
         mss_lock();
         MssVoice *v = get_2d(a[0]);
-        if (v) set_vol_pan_raw(v, a[1], a[2]);
+        if (v) {
+            set_vol_pan_raw(v, a[1], a[2]);
+            if (v->byte_len >= 200000u && g_diag_mus < 24u) {
+                g_diag_mus++; log_m = 1; vl = v->vol_l; vr = v->vol_r; mlen = v->byte_len;
+            }
+        }
         mss_unlock();
+        if (log_m) igi2_logf("MSS_MUS", "VOL_PAN h=0x%X len=%u raw=0x%08X/0x%08X -> %.2f/%.2f", (unsigned)a[0], (unsigned)mlen, (unsigned)a[1], (unsigned)a[2], vl, vr);
     } else if (!strcmp(name, "_AIL_set_sample_volume@8")) {
+        int log_m = 0; float vl = 0.0f; uint32_t mlen = 0u;
         mss_lock();
         MssVoice *v = get_2d(a[0]);
         if (v) {
             float g = decode_mss_01(a[1]);
             v->vol_l = g;
             v->vol_r = g;
+            if (v->byte_len >= 200000u && g_diag_mus < 24u) {
+                g_diag_mus++; log_m = 1; vl = g; mlen = v->byte_len;
+            }
         }
         mss_unlock();
+        if (log_m) igi2_logf("MSS_MUS", "VOL h=0x%X len=%u raw=0x%08X -> %.2f", (unsigned)a[0], (unsigned)mlen, (unsigned)a[1], vl);
     } else if (!strcmp(name, "_AIL_set_sample_volume_levels@12")) {
+        int log_m = 0; float vl = 0.0f, vr = 0.0f; uint32_t mlen = 0u;
         mss_lock();
         MssVoice *v = get_2d(a[0]);
         if (v) {
             v->vol_l = decode_mss_01(a[1]);
             v->vol_r = decode_mss_01(a[2]);
+            if (v->byte_len >= 200000u && g_diag_mus < 24u) {
+                g_diag_mus++; log_m = 1; vl = v->vol_l; vr = v->vol_r; mlen = v->byte_len;
+            }
         }
         mss_unlock();
+        if (log_m) igi2_logf("MSS_MUS", "VOL_LVL h=0x%X len=%u raw=0x%08X/0x%08X -> %.2f/%.2f", (unsigned)a[0], (unsigned)mlen, (unsigned)a[1], (unsigned)a[2], vl, vr);
     } else if (!strcmp(name, "_AIL_set_sample_pan@8")) {
         mss_lock();
         MssVoice *v = get_2d(a[0]);
@@ -1300,8 +1318,8 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
                 if (v->mp3_st) mp3_state_rewind(v->mp3_st);
 #endif
             }
-            if (g_diag_plays < 8u) {
-                g_diag_plays++;
+            if (g_diag_plays < 8u || (pin_len >= 200000u && g_diag_mus < 24u)) {
+                if (g_diag_plays < 8u) g_diag_plays++; else g_diag_mus++;
                 do_log = 1;
                 l_rate = v->rate;
                 l_fmt  = v->fmt;
