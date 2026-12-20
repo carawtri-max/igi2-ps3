@@ -49,6 +49,7 @@ extern void     igi2_logf(const char *tag, const char *fmt, ...);
 #define D3DRS_ALPHAREF         24u
 #define D3DRS_ALPHAFUNC        25u
 #define D3DRS_ALPHABLENDENABLE 27u
+#define D3DRS_TEXTUREFACTOR    60u
 #define D3DRS_LIGHTING         137u
 #define D3DRS_AMBIENT          139u
 
@@ -447,7 +448,8 @@ static void rsx_init_shaders_and_ring(void) {
 }
 
 /* ---- Vertex Pack (2D RHW & 3D MVP -> Clip-Space RsxGpuVert) ---- */
-static inline void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src, const D3D8StateSnapshot *st) {
+static inline void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src,
+                               const D3D8StateSnapshot *st, int color_mode) {
     if (src->is_rhw) {
         /* d3d8_unpack_verts already scaled XYZRHW px/py into 1280x720 RSX screen space */
         dst->x = (src->px / (float)RSX_WIDTH)  * 2.0f - 1.0f;
@@ -468,12 +470,34 @@ static inline void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src, const D3D8S
         dst->w = cw;
     }
 
-    if (src->has_diffuse) {
+    if (color_mode == 1) {
+        /* SELECTARG(TEXTURE) — do not tint texture with stale vertex diffuse */
+        dst->r = 1.0f; dst->g = 1.0f; dst->b = 1.0f;
+        dst->a = src->has_diffuse ? ((float)((src->diffuse >> 24) & 0xFFu) * (1.0f / 255.0f)) : 1.0f;
+    } else if (color_mode == 2) {
+        /* D3DTA_TFACTOR */
+        uint32_t tf = st->rs[D3DRS_TEXTUREFACTOR];
+        dst->a = (float)((tf >> 24) & 0xFFu) * (1.0f / 255.0f);
+        dst->r = (float)((tf >> 16) & 0xFFu) * (1.0f / 255.0f);
+        dst->g = (float)((tf >>  8) & 0xFFu) * (1.0f / 255.0f);
+        dst->b = (float)(tf & 0xFFu)         * (1.0f / 255.0f);
+    } else if (src->has_diffuse) {
         uint32_t d = src->diffuse;
         dst->a = (float)((d >> 24) & 0xFFu) * (1.0f / 255.0f);
         dst->r = (float)((d >> 16) & 0xFFu) * (1.0f / 255.0f);
         dst->g = (float)((d >>  8) & 0xFFu) * (1.0f / 255.0f);
         dst->b = (float)(d & 0xFFu)         * (1.0f / 255.0f);
+    } else if (!src->is_rhw && st->rs[D3DRS_LIGHTING] != 0u) {
+        /* Lit 3D mesh without vertex diffuse: apply D3DRS_AMBIENT with safe 0.32 floor
+         * so night-mission buildings don't glow blinding white and never turn pitch-black */
+        uint32_t amb = st->rs[D3DRS_AMBIENT];
+        float ar = (float)((amb >> 16) & 0xFFu) * (1.0f / 255.0f);
+        float ag = (float)((amb >>  8) & 0xFFu) * (1.0f / 255.0f);
+        float ab = (float)(amb & 0xFFu)         * (1.0f / 255.0f);
+        dst->r = 0.32f + 0.68f * ar;
+        dst->g = 0.32f + 0.68f * ag;
+        dst->b = 0.32f + 0.68f * ab;
+        dst->a = 1.0f;
     } else {
         dst->r = 1.0f; dst->g = 1.0f; dst->b = 1.0f; dst->a = 1.0f;
     }
@@ -730,6 +754,43 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     RsxGpuVert *out = (RsxGpuVert *)((uint8_t *)g_vring_ptr + slice_off + g_vring_cursor);
     g_vring_cursor = (g_vring_cursor + need_bytes + 15u) & ~15u;
 
+    /* Evaluate Stage 0 COLOROP/COLORARG1/COLORARG2/ALPHAOP + Stage 1 fallback */
+    int32_t  t0    = st->bound_tex[0];
+    int32_t  t1    = st->bound_tex[1];
+    uint32_t cop0  = st->tss[0][1];
+    uint32_t carg1 = st->tss[0][2] & 0x0Fu;
+    uint32_t carg2 = st->tss[0][3] & 0x0Fu;
+    uint32_t aop0  = st->tss[0][4];
+    uint32_t aarg1 = st->tss[0][5] & 0x0Fu;
+    uint32_t aarg2 = st->tss[0][6] & 0x0Fu;
+
+    int tex_wanted = 0;
+    if (cop0 == 2u)      tex_wanted = (carg1 == 2u);
+    else if (cop0 == 3u) tex_wanted = (carg2 == 2u);
+    else if (cop0 >= 4u) tex_wanted = (carg1 == 2u || carg2 == 2u);
+    if (!tex_wanted) {
+        if (aop0 == 2u)      tex_wanted = (aarg1 == 2u);
+        else if (aop0 == 3u) tex_wanted = (aarg2 == 2u);
+        else if (aop0 >= 4u) tex_wanted = (aarg1 == 2u || aarg2 == 2u);
+    }
+
+    int color_mode = 0; /* 0=diffuse/ambient, 1=pure white (SELECTARG texture), 2=TFACTOR */
+    if ((cop0 == 2u && carg1 == 2u) || (cop0 == 3u && carg2 == 2u)) {
+        color_mode = 1;
+    } else if ((cop0 == 2u && carg1 == 3u) || (cop0 == 3u && carg2 == 3u) ||
+               (cop0 >= 4u && ((carg1 == 3u && carg2 == 2u) || (carg2 == 3u && carg1 == 2u)))) {
+        color_mode = 2;
+    }
+
+    int32_t active_tex = t0;
+    if (active_tex < 0 || active_tex >= D3D8_MAX_TEXTURES || !g_rsx_texs[active_tex].used) {
+        if (t1 >= 0 && t1 < D3D8_MAX_TEXTURES && g_rsx_texs[t1].used) {
+            active_tex = t1;
+        }
+    }
+    int use_tex0 = (tex_wanted && active_tex >= 0 && active_tex < D3D8_MAX_TEXTURES && g_rsx_texs[active_tex].used);
+    const gcmTexture *tex = use_tex0 ? &g_rsx_texs[active_tex].gcm_tex : &g_white_tex.gcm_tex;
+
     /* Transform unique vertices ONCE in L1-cached RAM, then stream to VRAM (4-6x faster!) */
     if (indices && num_verts < draw_verts) {
         if (num_verts > g_xform_cap) {
@@ -738,7 +799,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         }
         if (g_xform_scratch && num_verts <= g_xform_cap) {
             for (uint32_t v = 0; v < num_verts; v++) {
-                pack_vertex(&g_xform_scratch[v], &verts[v], st);
+                pack_vertex(&g_xform_scratch[v], &verts[v], st, color_mode);
             }
             for (uint32_t i = 0; i < draw_verts; i++) {
                 uint16_t vi = indices[i];
@@ -749,27 +810,20 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
             for (uint32_t i = 0; i < draw_verts; i++) {
                 uint16_t vi = indices[i];
                 if (vi >= num_verts) vi = 0;
-                pack_vertex(&out[i], &verts[vi], st);
+                pack_vertex(&out[i], &verts[vi], st, color_mode);
             }
         }
     } else if (indices) {
         for (uint32_t i = 0; i < draw_verts; i++) {
             uint16_t vi = indices[i];
             if (vi >= num_verts) vi = 0;
-            pack_vertex(&out[i], &verts[vi], st);
+            pack_vertex(&out[i], &verts[vi], st, color_mode);
         }
     } else {
         for (uint32_t i = 0; i < draw_verts; i++) {
-            pack_vertex(&out[i], &verts[i], st);
+            pack_vertex(&out[i], &verts[i], st, color_mode);
         }
     }
-
-    /* Bind Texture 0 (or 1x1 white fallback if untextured or COLOROP == DISABLE / SELECTARG2) */
-    int32_t t0 = st->bound_tex[0];
-    uint32_t cop0 = st->tss[0][1];
-    uint32_t aop0 = st->tss[0][4];
-    int use_tex0 = (t0 >= 0 && t0 < D3D8_MAX_TEXTURES && g_rsx_texs[t0].used && cop0 != 1u && cop0 != 3u);
-    const gcmTexture *tex = use_tex0 ? &g_rsx_texs[t0].gcm_tex : &g_white_tex.gcm_tex;
     if (tex != g_c_tex0) {
         g_c_tex0 = tex;
         rsxLoadTexture(g_ctx, 0u, tex);
@@ -855,6 +909,24 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                       (unsigned)z_en, (unsigned)z_wr, (unsigned)st->rs[D3DRS_ZFUNC],
                       (unsigned)cull, (unsigned)bl_en, (unsigned)st->rs[D3DRS_SRCBLEND], (unsigned)st->rs[D3DRS_DESTBLEND],
                       (unsigned)at_en, (int)t0, (unsigned)cop0);
+        }
+        {
+            static uint32_t s_mat_logged = 0u;
+            if (s_mat_logged < 12u && g_f_draws_3d >= 25u && (g_f_draws_3d % 7u) == 0u) {
+                s_mat_logged++;
+                igi2_logf("DIAG_MAT",
+                          "#%u f=%u d3d=%u nv=%u t0=%d t1=%d use=%d cop=%u(%u,%u) aop=%u cm=%d hd=%u lgt=%u amb=0x%08X tf=0x%08X bl=%u(%u,%u) at=%u cull=%u col=(%.2f,%.2f,%.2f,%.2f) uv=(%.2f,%.2f)",
+                          (unsigned)s_mat_logged, (unsigned)g_frame_count, (unsigned)g_f_draws_3d,
+                          (unsigned)draw_verts, (int)t0, (int)t1, use_tex0,
+                          (unsigned)cop0, (unsigned)carg1, (unsigned)carg2, (unsigned)aop0,
+                          color_mode, (unsigned)verts[0].has_diffuse,
+                          (unsigned)st->rs[D3DRS_LIGHTING], (unsigned)st->rs[D3DRS_AMBIENT],
+                          (unsigned)st->rs[D3DRS_TEXTUREFACTOR],
+                          (unsigned)bl_en, (unsigned)st->rs[D3DRS_SRCBLEND], (unsigned)st->rs[D3DRS_DESTBLEND],
+                          (unsigned)at_en, (unsigned)cull,
+                          (double)out[0].r, (double)out[0].g, (double)out[0].b, (double)out[0].a,
+                          (double)out[0].u, (double)out[0].v);
+            }
         }
     }
 }
