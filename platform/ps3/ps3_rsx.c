@@ -168,6 +168,19 @@ static const gcmTexture   *g_c_tex0 = NULL;
 static const gcmTexture   *g_c_tex1 = NULL;
 static uint32_t            g_f_draws_3d = 0u, g_f_draws_2d = 0u, g_f_tris = 0u, g_f_oob_idx = 0u;
 static int                 g_seen_first_3d_frame = 0;
+
+typedef struct {
+    uint32_t tris, prim, cop0, carg1, carg2, cop1, aop0;
+    uint32_t bl_en, sf, df, at_en, cull, z_en, z_wr, lgt, hd, cm;
+    int32_t  t0, t1;
+    int      use0, use1;
+    float    r, g, b, a;
+} Top3DRec;
+#define TOP3D_MAX 8
+static Top3DRec g_top3d[TOP3D_MAX];
+static uint32_t g_top3d_n = 0;
+static uint32_t g_f_st1_draws = 0;
+static uint32_t g_f_notex_draws = 0;
 static int                 g_f_logged_3d_sample = 0;
 static int                 g_first_flip = 1;
 #define RSX_VRING_SLICE    ((RSX_VRING_BYTES / RSX_NUM_BUFS) & ~127u)
@@ -912,6 +925,32 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         g_f_draws_2d++;
     } else {
         g_f_draws_3d++;
+        if (use_tex1) g_f_st1_draws++;
+        if (!use_tex0 && !use_tex1) g_f_notex_draws++;
+        if ((g_frame_count % 60u) == 0u && tri_add >= 4u) {
+            int slot = -1;
+            if (g_top3d_n < TOP3D_MAX) {
+                slot = (int)g_top3d_n++;
+            } else {
+                uint32_t min_t = g_top3d[0].tris;
+                int min_i = 0;
+                for (int k = 1; k < TOP3D_MAX; k++) {
+                    if (g_top3d[k].tris < min_t) { min_t = g_top3d[k].tris; min_i = k; }
+                }
+                if (tri_add > min_t) slot = min_i;
+            }
+            if (slot >= 0) {
+                Top3DRec *tr = &g_top3d[slot];
+                tr->tris = tri_add; tr->prim = prim_type;
+                tr->cop0 = cop0; tr->carg1 = carg1; tr->carg2 = carg2;
+                tr->cop1 = cop1; tr->aop0 = aop0;
+                tr->bl_en = bl_en; tr->sf = st->rs[D3DRS_SRCBLEND]; tr->df = st->rs[D3DRS_DESTBLEND];
+                tr->at_en = at_en; tr->cull = cull; tr->z_en = z_en; tr->z_wr = z_wr;
+                tr->lgt = st->rs[D3DRS_LIGHTING]; tr->hd = verts[0].has_diffuse; tr->cm = (uint32_t)color_mode;
+                tr->t0 = t0; tr->t1 = t1; tr->use0 = use_tex0; tr->use1 = use_tex1;
+                tr->r = out[0].r; tr->g = out[0].g; tr->b = out[0].b; tr->a = out[0].a;
+            }
+        }
         if (!g_f_logged_3d_sample && (!g_seen_first_3d_frame || (g_frame_count % 60u) == 0u)) {
             g_f_logged_3d_sample = 1;
             g_seen_first_3d_frame = 1;
@@ -999,11 +1038,29 @@ static void rsx_on_present(void) {
         }
     }
     if (g_f_draws_3d > 0u && (g_f_logged_3d_sample || (g_frame_count % 60u) == 0u)) {
-        igi2_logf("DIAG_3D_SUM", "f=%u draws_3d=%u draws_2d=%u tris=%u nan=%u neg_w=%u oob_idx=%u",
+        igi2_logf("DIAG_3D_SUM", "f=%u draws_3d=%u draws_2d=%u st1=%u notex=%u tris=%u nan=%u neg_w=%u oob_idx=%u",
                   (unsigned)g_frame_count, (unsigned)g_f_draws_3d, (unsigned)g_f_draws_2d,
+                  (unsigned)g_f_st1_draws, (unsigned)g_f_notex_draws,
                   (unsigned)g_f_tris, (unsigned)g_err_nan_vert, (unsigned)g_negw_clips, (unsigned)g_f_oob_idx);
+        for (uint32_t k = 0; k < g_top3d_n; k++) {
+            Top3DRec *tr = &g_top3d[k];
+            uint32_t a0 = (tr->t0 >= 0 && tr->t0 < D3D8_MAX_TEXTURES && g_rsx_texs[tr->t0].used) ? g_rsx_texs[tr->t0].alpha_nz : 0u;
+            uint32_t c0 = (tr->t0 >= 0 && tr->t0 < D3D8_MAX_TEXTURES && g_rsx_texs[tr->t0].used) ? g_rsx_texs[tr->t0].sample_argb : 0u;
+            uint32_t a1 = (tr->t1 >= 0 && tr->t1 < D3D8_MAX_TEXTURES && g_rsx_texs[tr->t1].used) ? g_rsx_texs[tr->t1].alpha_nz : 0u;
+            uint32_t c1 = (tr->t1 >= 0 && tr->t1 < D3D8_MAX_TEXTURES && g_rsx_texs[tr->t1].used) ? g_rsx_texs[tr->t1].sample_argb : 0u;
+            igi2_logf("TOP3D", "#%u tris=%u p=%u t0=%d(u=%d,a=%u,%08X) t1=%d(u=%d,a=%u,%08X) cop=%u(%u,%u)/%u aop=%u bl=%u(%u,%u) at=%u cu=%u z=%u/%u hd=%u lg=%u cm=%u col=(%.2f,%.2f,%.2f,%.2f)",
+                      (unsigned)k, (unsigned)tr->tris, (unsigned)tr->prim,
+                      (int)tr->t0, tr->use0, (unsigned)a0, (unsigned)c0,
+                      (int)tr->t1, tr->use1, (unsigned)a1, (unsigned)c1,
+                      (unsigned)tr->cop0, (unsigned)tr->carg1, (unsigned)tr->carg2,
+                      (unsigned)tr->cop1, (unsigned)tr->aop0,
+                      (unsigned)tr->bl_en, (unsigned)tr->sf, (unsigned)tr->df,
+                      (unsigned)tr->at_en, (unsigned)tr->cull, (unsigned)tr->z_en, (unsigned)tr->z_wr,
+                      (unsigned)tr->hd, (unsigned)tr->lgt, (unsigned)tr->cm,
+                      (double)tr->r, (double)tr->g, (double)tr->b, (double)tr->a);
+        }
     }
-    g_f_draws_3d = 0u; g_f_draws_2d = 0u; g_f_tris = 0u; g_f_oob_idx = 0u;
+    g_f_draws_3d = 0u; g_top3d_n = 0u; g_f_st1_draws = 0u; g_f_notex_draws = 0u; g_f_draws_2d = 0u; g_f_tris = 0u; g_f_oob_idx = 0u;
     g_f_logged_3d_sample = 0;
     g_frame_draws = 0u;
 
