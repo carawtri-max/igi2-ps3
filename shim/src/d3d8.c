@@ -242,6 +242,7 @@ static uint32_t g_vtbl_surf   = 0;
 static uint32_t g_d3d_obj     = 0;
 static uint32_t g_device_obj  = 0;
 static uint32_t g_backbuf_surf = 0;
+static int      g_offscreen_rt = 0;
 static uint32_t g_depth_surf   = 0;
 static int      g_initialized  = 0;
 
@@ -1101,6 +1102,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                           (unsigned)g_st.backbuf_h, (int)g_st.bound_tex[0],
                           (unsigned)g_cur_fvf);
             }
+            g_offscreen_rt = 0;
             if (g_backend.on_present) g_backend.on_present();
             return D3D_OK;
         }
@@ -1370,7 +1372,19 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             return D3D_OK;
         }
         case 30: *out_pop = 8u;  return D3D_OK;
-        case 31: *out_pop = 12u; return D3D_OK;
+        case 31: { /* SetRenderTarget(pRenderTarget, pNewZStencil) */
+            *out_pop = 12u;
+            if (a1 != 0u) {
+                g_offscreen_rt = (a1 != g_backbuf_surf) ? 1 : 0;
+                static uint32_t s_rt_logs = 0u;
+                if (s_rt_logs < 16u) {
+                    s_rt_logs++;
+                    igi2_logf("D3D8", "SetRenderTarget #%u rt=0x%X backbuf=0x%X -> offscreen=%d",
+                              (unsigned)s_rt_logs, (unsigned)a1, (unsigned)g_backbuf_surf, g_offscreen_rt);
+                }
+            }
+            return D3D_OK;
+        }
         case 32: *out_pop = 8u;  if (a1) WR32(a1, g_backbuf_surf); return D3D_OK;
         case 33: *out_pop = 8u;  if (a1) WR32(a1, g_depth_surf);   return D3D_OK;
         case 34: { /* BeginScene */
@@ -1387,7 +1401,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 s_clr_logged = 1;
                 igi2_logf("D3D8", "FIRST Clear: flags=0x%X color=0x%08X", (unsigned)a3, (unsigned)a4);
             }
-            if (g_backend.on_clear) g_backend.on_clear(a3, a4, u32_to_f32(a5), a6);
+            if (!g_offscreen_rt && g_backend.on_clear) g_backend.on_clear(a3, a4, u32_to_f32(a5), a6);
             return D3D_OK;
         }
         case 37: /* SetTransform(state, pMatrix) */
@@ -1555,6 +1569,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
         case 69: *out_pop = 8u;  return D3D_OK;
         case 70: { /* DrawPrimitive(primType, startVertex, primCount) */
             *out_pop = 16u;
+            if (g_offscreen_rt) return D3D_OK;
             int32_t vbid = g_stream_vb[0];
             uint32_t nv = d3d8_prim_to_verts(a1, a3);
             if (vbid >= 0 && nv > 0 && g_backend.on_draw) {
@@ -1575,6 +1590,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
         }
         case 71: { /* DrawIndexedPrimitive(type, minIdx, numVerts, startIdx, primCount) */
             *out_pop = 24u;
+            if (g_offscreen_rt) return D3D_OK;
             int32_t vbid = g_stream_vb[0];
             uint32_t ni = d3d8_prim_to_verts(a1, a5);
             if (vbid >= 0 && g_cur_ib >= 0 && a3 > 0 && ni > 0 && g_backend.on_draw) {
@@ -1633,6 +1649,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
         }
         case 72: { /* DrawPrimitiveUP(primType, primCount, pVerts, stride) */
             *out_pop = 20u;
+            if (g_offscreen_rt) return D3D_OK;
             uint32_t nv = d3d8_prim_to_verts(a1, a2);
             if (a3 && nv > 0 && g_backend.on_draw) {
                 if (d3d8_unpack_verts(a3, a4, g_cur_fvf, nv)) {
@@ -1644,6 +1661,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
         }
         case 73: { /* DrawIndexedPrimitiveUP(type, minIdx, numVerts, primCount, pIdx, idxFmt, pVerts, stride) */
             *out_pop = 36u;
+            if (g_offscreen_rt) return D3D_OK;
             uint32_t ni = d3d8_prim_to_verts(a1, a4);
             if (a5 && a7 && a3 > 0 && ni > 0 && g_backend.on_draw) {
                 if (d3d8_unpack_verts(a7 + a2 * a8, a8, g_cur_fvf, a3)) {
