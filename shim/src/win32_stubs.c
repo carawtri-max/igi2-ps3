@@ -1612,7 +1612,37 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         if (strcmp(name, "RegOpenKeyA") == 0)         { if (a3) WR32(a3, 0x4001u); *out_eax = 0u; *io_esp += 16u; return 1; }
         if (strcmp(name, "RegOpenKeyExA") == 0)       { if (a5) WR32(a5, 0x4001u); *out_eax = 0u; *io_esp += 24u; return 1; }
         if (strcmp(name, "RegCreateKeyExA") == 0)     { *out_eax = 0u; *io_esp += 40u; return 1; }
-        if (strcmp(name, "RegQueryValueExA") == 0)    { *out_eax = 2u; *io_esp += 28u; return 1; }
+        if (strcmp(name, "RegQueryValueExA") == 0) {
+            char vname[64];
+            rd_cstr(a2, vname, sizeof(vname));
+            if (ci_cmp(vname, "Version") == 0) {
+                static const char dxv[] = "4.08.01.0881";
+                uint32_t need = (uint32_t)sizeof(dxv);
+                if (a4) WR32(a4, 1u); /* REG_SZ */
+                if (a5 && a6) {
+                    uint32_t cap = RD32(a6);
+                    if (cap >= need) wr_cstr(a5, dxv, cap);
+                }
+                if (a6) WR32(a6, need);
+                *out_eax = 0u;
+                *io_esp += 28u;
+                return 1;
+            }
+            if (ci_cmp(vname, "InstalledVersion") == 0) {
+                static const uint8_t dxb[8] = {0, 0, 0, 4, 0, 8, 0, 1};
+                if (a4) WR32(a4, 3u); /* REG_BINARY */
+                if (a5 && a6 && RD32(a6) >= 8u) {
+                    for (uint32_t i = 0; i < 8u; i++) WR8(a5 + i, dxb[i]);
+                }
+                if (a6) WR32(a6, 8u);
+                *out_eax = 0u;
+                *io_esp += 28u;
+                return 1;
+            }
+            *out_eax = 2u;
+            *io_esp += 28u;
+            return 1;
+        }
         if (strcmp(name, "RegSetValueExA") == 0)      { *out_eax = 0u; *io_esp += 28u; return 1; }
         if (strcmp(name, "RegCloseKey") == 0)         { *out_eax = 0u; *io_esp += 8u;  return 1; }
         if (strcmp(name, "GetUserNameA") == 0) {
@@ -1640,9 +1670,33 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
 
     /* ---- VERSION.dll ---- */
     if (ci_cmp(dll, "VERSION.dll") == 0) {
-        if (strcmp(name, "GetFileVersionInfoSizeA") == 0) { *out_eax = 0u; *io_esp += 12u; return 1; }
-        if (strcmp(name, "GetFileVersionInfoA") == 0)     { *out_eax = 0u; *io_esp += 20u; return 1; }
-        if (strcmp(name, "VerQueryValueA") == 0)          { *out_eax = 0u; *io_esp += 20u; return 1; }
+        if (strcmp(name, "GetFileVersionInfoSizeA") == 0) {
+            if (a2) WR32(a2, 0u);
+            *out_eax = 52u;
+            *io_esp += 12u;
+            return 1;
+        }
+        if (strcmp(name, "GetFileVersionInfoA") == 0) {
+            if (a4 && a3 >= 52u) {
+                guest_mem_zero(a4, 52u);
+                WR32(a4 + 0u,  0xFEEF04BDu); /* dwSignature */
+                WR32(a4 + 4u,  0x00010000u); /* dwStrucVersion */
+                WR32(a4 + 8u,  0x00050001u); /* dwFileVersionMS: 5.1 */
+                WR32(a4 + 12u, 0x0A280371u); /* dwFileVersionLS: 2600.881 */
+                WR32(a4 + 16u, 0x00050001u); /* dwProductVersionMS: 5.1 */
+                WR32(a4 + 20u, 0x0A280371u); /* dwProductVersionLS: 2600.881 */
+            }
+            *out_eax = 1u;
+            *io_esp += 20u;
+            return 1;
+        }
+        if (strcmp(name, "VerQueryValueA") == 0) {
+            if (a3) WR32(a3, a1);
+            if (a4) WR32(a4, 52u);
+            *out_eax = 1u;
+            *io_esp += 20u;
+            return 1;
+        }
     }
 
     /* ---- WSOCK32.dll (supports both names and #ordinals) & WININET.dll ---- */
