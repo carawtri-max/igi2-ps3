@@ -806,13 +806,22 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     uint32_t cop1  = st->tss[1][1];
     uint32_t carg1_1 = st->tss[1][2] & 0x0Fu;
     uint32_t carg2_1 = st->tss[1][3] & 0x0Fu;
+    /* Only multiply TEX0 * TEX1 when Stage 1 is actually MODULATE (4/5/6) or SELECTARG(TEX).
+     * For ADD (7..11) or BLEND*ALPHA (12..16), multiplying by TEX1 darkens/blacks out Stage 0. */
     int tex1_wanted = 0;
-    if (cop1 == 2u)      tex1_wanted = (carg1_1 == 2u);
-    else if (cop1 == 3u) tex1_wanted = (carg2_1 == 2u);
-    else if (cop1 >= 4u) tex1_wanted = (carg1_1 == 2u || carg2_1 == 2u);
+    if (cop1 == 4u || cop1 == 5u || cop1 == 6u) {
+        tex1_wanted = (carg1_1 == 2u || carg2_1 == 2u);
+    }
 
     int use_tex0 = (tex_wanted && t0 >= 0 && t0 < D3D8_MAX_TEXTURES && g_rsx_texs[t0].used);
     int use_tex1 = (tex1_wanted && t1 >= 0 && t1 < D3D8_MAX_TEXTURES && g_rsx_texs[t1].used);
+    /* For BLEND*ALPHA (12..16) where Stage 0 center is pure black (0xFF000000) and Stage 1 has real texture, show Stage 1 */
+    if ((cop1 >= 12u && cop1 <= 16u) && use_tex0 && t1 >= 0 && t1 < D3D8_MAX_TEXTURES && g_rsx_texs[t1].used) {
+        if ((g_rsx_texs[t0].sample_argb & 0x00FFFFFFu) == 0u &&
+            (g_rsx_texs[t1].sample_argb & 0x00FFFFFFu) != 0u) {
+            t0 = t1;
+        }
+    }
     const gcmTexture *tex  = use_tex0 ? &g_rsx_texs[t0].gcm_tex : &g_white_tex.gcm_tex;
     const gcmTexture *tex1 = use_tex1 ? &g_rsx_texs[t1].gcm_tex : &g_white_tex.gcm_tex;
 
