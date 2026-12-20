@@ -132,6 +132,9 @@ static uint32_t  g_diag_plays = 0u;
 static uint32_t  g_diag_streams = 0u;
 static uint32_t  g_diag_unsup = 0u;
 static uint32_t  g_diag_cfg = 0u;
+#ifdef IGI2_HAS_MINIMP3
+static uint32_t  g_diag_mp3_dec = 0u;
+#endif
 
 /* IMA ADPCM standard tables */
 static const int8_t g_ima_idx_tbl[16] = {
@@ -188,6 +191,58 @@ static void stream_free_mp3(MssStream *s) {
     }
 }
 
+static int suffix_is_mp3(const char *s) {
+    if (!s) return 0;
+    size_t n = strlen(s);
+    if (n < 4u) return 0;
+    return (tolower((unsigned char)s[n - 4u]) == '.' &&
+            tolower((unsigned char)s[n - 3u]) == 'm' &&
+            tolower((unsigned char)s[n - 2u]) == 'p' &&
+            s[n - 1u] == '3');
+}
+
+/* Scan past leading zero padding (up to 16 KB, e.g. menu_music.mp3 has 1044 zero bytes)
+ * and locate either an ID3v2 tag or a valid MPEG-1/2 Layer III frame sync. */
+static uint32_t find_mp3_start_guest(uint32_t base, uint32_t len, int *out_found) {
+    if (out_found) *out_found = 0;
+    if (!base || len < 4u) return 0u;
+    uint32_t max_zero = (len < 16384u) ? len : 16384u;
+    uint32_t nz = 0u;
+    while (nz < max_zero && RD8(base + nz) == 0u) nz++;
+    if (nz + 4u > len) return 0u;
+
+    /* Check ID3v2 header at first non-zero byte */
+    if (nz + 10u <= len &&
+        RD8(base + nz) == 'I' && RD8(base + nz + 1u) == 'D' && RD8(base + nz + 2u) == '3') {
+        uint32_t sz = ((uint32_t)(RD8(base + nz + 6u) & 0x7Fu) << 21) |
+                      ((uint32_t)(RD8(base + nz + 7u) & 0x7Fu) << 14) |
+                      ((uint32_t)(RD8(base + nz + 8u) & 0x7Fu) << 7)  |
+                      ((uint32_t)(RD8(base + nz + 9u) & 0x7Fu));
+        uint32_t skip = nz + 10u + sz;
+        if (out_found) *out_found = 1;
+        return (skip < len) ? skip : nz;
+    }
+
+    /* Scan up to 64 bytes from first non-zero byte for MPEG-1/2 Layer III frame sync */
+    uint32_t scan_end = nz + 64u;
+    if (scan_end + 3u > len) scan_end = len - 3u;
+    for (uint32_t i = nz; i <= scan_end; i++) {
+        if (RD8(base + i) == 0xFFu) {
+            uint8_t b1 = RD8(base + i + 1u);
+            uint8_t b2 = RD8(base + i + 2u);
+            if ((b1 & 0xE0u) == 0xE0u &&
+                (b1 & 0x18u) != 0x08u &&
+                (b1 & 0x06u) == 0x02u &&
+                (b2 & 0xF0u) != 0xF0u &&
+                (b2 & 0x0Cu) != 0x0Cu) {
+                if (out_found) *out_found = 1;
+                return i;
+            }
+        }
+    }
+    return nz;
+}
+
 #ifdef IGI2_HAS_MINIMP3
 static uint32_t mp3_id3v2_skip_guest(uint32_t base, uint32_t len) {
     if (!base || len < 10u) return 0u;
@@ -204,18 +259,33 @@ static uint32_t mp3_id3v2_skip_guest(uint32_t base, uint32_t len) {
 
 static uint32_t mp3_id3v2_skip_file(FILE *fp, uint32_t file_base, uint32_t len) {
     if (!fp || len < 10u) return 0u;
-    uint8_t hdr[10];
+    uint32_t nz = 0u;
+    uint32_t max_zero = (len < 16384u) ? len : 16384u;
+    uint8_t zbuf[512];
     fseek(fp, (long)file_base, SEEK_SET);
-    if (fread(hdr, 1, 10, fp) != 10) return 0u;
+    while (nz < max_zero) {
+        uint32_t chunk = max_zero - nz;
+        if (chunk > (uint32_t)sizeof(zbuf)) chunk = (uint32_t)sizeof(zbuf);
+        size_t got = fread(zbuf, 1, chunk, fp);
+        if (got == 0u) break;
+        size_t k = 0u;
+        while (k < got && zbuf[k] == 0u) k++;
+        nz += (uint32_t)k;
+        if (k < got) break;
+    }
+    if (nz + 10u > len) return 0u;
+    uint8_t hdr[10];
+    fseek(fp, (long)(file_base + nz), SEEK_SET);
+    if (fread(hdr, 1, 10, fp) != 10) return nz;
     if (hdr[0] == 'I' && hdr[1] == 'D' && hdr[2] == '3') {
         uint32_t sz = ((uint32_t)(hdr[6] & 0x7Fu) << 21) |
                       ((uint32_t)(hdr[7] & 0x7Fu) << 14) |
                       ((uint32_t)(hdr[8] & 0x7Fu) << 7)  |
                       ((uint32_t)(hdr[9] & 0x7Fu));
-        uint32_t skip = 10u + sz;
-        return (skip < len) ? skip : 0u;
+        uint32_t skip = nz + 10u + sz;
+        return (skip < len) ? skip : nz;
     }
-    return 0u;
+    return nz;
 }
 
 static MssMp3State *mp3_state_create(uint32_t start_off, uint32_t total_len) {
@@ -279,6 +349,12 @@ static int mp3_decode_next_frame(MssMp3State *st, FILE *fp, uint32_t file_base, 
             st->pcm_ch     = (info.channels >= 2) ? 2u : 1u;
             st->pcm_hz     = (info.hz > 0) ? (uint32_t)info.hz : 44100u;
             st->pcm_pos    = 0.0;
+            if (g_diag_mp3_dec < 6u) {
+                g_diag_mp3_dec++;
+                igi2_logf("MSS", "MP3_DEC_OK #%u hz=%u ch=%u samples=%d fbytes=%d",
+                          (unsigned)g_diag_mp3_dec, (unsigned)st->pcm_hz,
+                          (unsigned)st->pcm_ch, samples, info.frame_bytes);
+            }
             return 1;
         }
         if (info.frame_bytes == 0) {
@@ -504,35 +580,6 @@ static void set_vol_pan_raw(MssVoice *v, uint32_t raw_vol, uint32_t raw_pan) {
     v->vol_r = g * (1.0f - (p < 0.5f ? (0.5f - p) * 2.0f : 0.0f));
 }
 
-/* Detect MP3 frame sync or ID3v2 header (scanning past leading zero padding up to 512B)
- * so we never play compressed MP3 bytes as raw PCM buzz/static */
-static int looks_like_mp3(uint32_t base, uint32_t len) {
-    if (!base || len < 4u) return 0;
-    uint32_t scan = (len < 512u) ? (len - 3u) : 509u;
-    for (uint32_t i = 0; i <= scan; i++) {
-        uint8_t b0 = RD8(base + i);
-        if (b0 == 'I' && RD8(base + i + 1u) == 'D' && RD8(base + i + 2u) == '3') {
-            return 1;
-        }
-        if (b0 == 0xFFu) {
-            uint8_t b1 = RD8(base + i + 1u);
-            uint8_t b2 = RD8(base + i + 2u);
-            /* Valid MPEG-1/2 Layer III frame header: sync 11 bits, ver!=01, layer==01 (MP3),
-             * bitrate_idx!=15, samplerate_idx!=3 */
-            if ((b1 & 0xE0u) == 0xE0u &&
-                (b1 & 0x18u) != 0x08u &&
-                (b1 & 0x06u) == 0x02u &&
-                (b2 & 0xF0u) != 0xF0u &&
-                (b2 & 0x0Cu) != 0x0Cu) {
-                return 1;
-            }
-        }
-        /* Stop scanning after first non-zero region if not a header/sync */
-        if (i >= 16u && b0 != 0u) break;
-    }
-    return 0;
-}
-
 /* Parse an in-memory RIFF/WAVE file image in guest RAM; handles PCM (1) and IMA ADPCM (0x11) */
 static int load_guest_sample_file(MssVoice *v, uint32_t base, uint32_t len, const char *suffix) {
     if (!v || !base || len < 16u) return 0;
@@ -620,9 +667,13 @@ static int load_guest_sample_file(MssVoice *v, uint32_t base, uint32_t len, cons
         return 1;
     }
 
-    if (looks_like_mp3(base, len)) {
+    int mp3_hit = 0;
+    uint32_t mp3_skip = find_mp3_start_guest(base, len, &mp3_hit);
+    (void)mp3_skip;
+    if (mp3_hit || suffix_is_mp3(suffix)) {
 #ifdef IGI2_HAS_MINIMP3
-        uint32_t skip = mp3_id3v2_skip_guest(base, len);
+        uint32_t skip = mp3_skip;
+        if (skip >= len) skip = 0u;
         MssMp3State *st = mp3_state_create(skip, len);
         if (st) {
             v->mp3_st     = st;
@@ -1048,7 +1099,9 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         if (ulen) guest_mem_unpin_range(uva, ulen);
     } else if (!strcmp(name, "_AIL_set_sample_address@12")) {
         uint32_t uva = 0, ulen = 0;
-        int is_mp3 = looks_like_mp3(a[1], a[2]);
+        int is_mp3 = 0;
+        uint32_t addr_mp3_skip = find_mp3_start_guest(a[1], a[2], &is_mp3);
+        (void)addr_mp3_skip;
         int zero_lead = (!is_mp3 && a[1] && a[2] >= 8u &&
                          RD32(a[1]) == 0u && RD32(a[1] + 4u) == 0u);
         mss_lock();
@@ -1059,7 +1112,7 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
             voice_free_host_pcm(v);
             if (is_mp3) {
 #ifdef IGI2_HAS_MINIMP3
-                uint32_t skip = mp3_id3v2_skip_guest(a[1], a[2]);
+                uint32_t skip = (addr_mp3_skip < a[2]) ? addr_mp3_skip : 0u;
                 MssMp3State *st = mp3_state_create(skip, a[2]);
                 if (st) {
                     v->mp3_st     = st;
