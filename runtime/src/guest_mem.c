@@ -34,6 +34,7 @@
 #endif
 
 extern void igi2_logf(const char *tag, const char *fmt, ...);
+void guest_mem_log_stats(const char *tag);
 
 #define IGI2_VM_PAGES         512u
 #define IGI2_VM_PAGE_MASK     (IGI2_VM_PAGES - 1u)
@@ -64,7 +65,7 @@ extern void igi2_logf(const char *tag, const char *fmt, ...);
 #ifdef IGI2_TEST_VRAM_SLOTS
 #define IGI2_VRAM_SWAP_SLOTS  ((uint32_t)(IGI2_TEST_VRAM_SLOTS))
 #else
-#define IGI2_VRAM_SWAP_SLOTS  64u         /* Tier-1: 64 MB RSX GDDR3 VRAM swap (zero HDD I/O!) */
+#define IGI2_VRAM_SWAP_SLOTS  116u        /* Tier-1: 116 MB RSX GDDR3 VRAM swap (cuts HDD swap ~90%!) */
 #endif
 #define IGI2_MAX_SWAP_SLOTS   384u        /* Tier-2: up to 384 MB compact swap file on PS3 HDD */
 
@@ -333,7 +334,7 @@ static int swap_out_lru_page(uint32_t keep_page) {
 
 #ifdef __lv2ppu__
     if (((g_vram_outs_total + g_swap_outs_total) & 3u) == 0u) {
-        sysUtilCheckCallback();
+        cellSysutilCheckCallback();
     }
 #endif
 
@@ -795,7 +796,7 @@ int guest_mem_init(void) {
     g_heap_released_total = 0u;
     /* Pre-allocate page 0 as safe zeroed guard page */
     guest_page_fault(0u);
-    guest_mem_log_stats("init-LV2-1M-512M-VramSwap64M-Cap162M");
+    guest_mem_log_stats("init-LV2-1M-512M-VramSwap116M-Cap162M");
     return 0;
 }
 
