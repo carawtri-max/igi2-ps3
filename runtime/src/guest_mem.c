@@ -433,13 +433,16 @@ static int swap_out_lru_page_inner(uint32_t keep_page) {
         if (g_page_pinned[idx] > 0u) continue;      /* active audio sample buffer */
         if (!g_guest_pages[idx]) continue;
 
+        /* Pure Global LRU: never evict hot top-down 0x1DF..0x1FF Mission pages
+         * ahead of cold .bss/heap pages! Use tier only as a tie-breaker. */
         uint32_t top_page = g_heap_top >> GUEST_PAGE_SHIFT;
         uint32_t tier = (idx >= top_page) ? 0u : ((idx >= 0x094u) ? 1u : 2u);
-        if (best_idx == 0u || tier < best_tier ||
-            (tier == best_tier && g_page_last_tick[idx] < best_tick)) {
+        uint32_t tick = g_page_last_tick[idx];
+        if (best_idx == 0u || tick < best_tick ||
+            (tick == best_tick && tier < best_tier)) {
             best_idx  = idx;
             best_tier = tier;
-            best_tick = g_page_last_tick[idx];
+            best_tick = tick;
         }
     }
     if (best_idx == 0u) return 0;
@@ -933,7 +936,7 @@ int guest_mem_init(void) {
     g_heap_released_total = 0u;
     /* Pre-allocate page 0 as safe zeroed guard page */
     guest_page_fault(0u);
-    guest_mem_log_stats("init-LV2-1M-512M-VramSwap160M-3TierVec-Cap162M");
+    guest_mem_log_stats("init-LV2-1M-512M-VramSwap160M-GlobalLRU-Cap162M");
     return 0;
 }
 
