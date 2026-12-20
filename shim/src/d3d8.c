@@ -706,6 +706,8 @@ static int d3d8_unpack_verts(uint32_t guest_vptr, uint32_t stride, uint32_t fvf,
     if (fvf & D3DFVF_SPECULAR) cur += 4u;
     uint32_t off_uv0 = cur;
     uint32_t nf0 = (tc >= 1u) ? d3d8_fvf_tex_floats(fvf, 0u) : 0u;
+    uint32_t off_uv1 = off_uv0 + nf0 * 4u;
+    uint32_t nf1 = (tc >= 2u) ? d3d8_fvf_tex_floats(fvf, 1u) : 0u;
     (void)off_pos;
 
     /* Direct single-page fast path (99.9% of all draws) */
@@ -749,6 +751,12 @@ static int d3d8_unpack_verts(uint32_t guest_vptr, uint32_t stride, uint32_t fvf,
             } else {
                 v->u0 = 0.0f; v->v0 = 0.0f;
             }
+            if (tc >= 2u) {
+                v->u1 = fast_f32(src + off_uv1);
+                v->v1 = (nf1 >= 2u) ? fast_f32(src + off_uv1 + 4u) : 0.0f;
+            } else {
+                v->u1 = v->u0; v->v1 = v->v0;
+            }
         }
         return 1;
     }
@@ -784,6 +792,12 @@ static int d3d8_unpack_verts(uint32_t guest_vptr, uint32_t stride, uint32_t fvf,
             v->v0 = (nf0 >= 2u) ? rd_f32(p + off_uv0 + 4u) : 0.0f;
         } else {
             v->u0 = 0.0f; v->v0 = 0.0f;
+        }
+        if (tc >= 2u) {
+            v->u1 = rd_f32(p + off_uv1);
+            v->v1 = (nf1 >= 2u) ? rd_f32(p + off_uv1 + 4u) : 0.0f;
+        } else {
+            v->u1 = v->u0; v->v1 = v->v0;
         }
     }
     return 1;
