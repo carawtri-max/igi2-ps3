@@ -53,7 +53,7 @@ void guest_mem_log_stats(const char *tag);
 #define IGI2_PHYS_CAP_MB      ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) + 2u)
 #define IGI2_RECLAIM_TRIG_MB  ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) > 2u ? ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) - 2u) : 1u)
 #else
-#define IGI2_SWAP_SOFT_MB     168u        /* 162 MiB dynamic cap (auto-backs off on LV2 OOM) */
+#define IGI2_SWAP_SOFT_MB     162u        /* 162 MiB dynamic cap (auto-backs off on LV2 OOM) */
 #define IGI2_PHYS_CAP_MB      184u        /* hard upper safety cap */
 #define IGI2_RECLAIM_TRIG_MB  148u        /* proactive sparse reclaim before swap */
 #endif
@@ -86,8 +86,8 @@ typedef struct {
     uint32_t     count;
 } SparsePage;
 
-#define IGI2_ZRAM_MAX_BYTES   (448u * 1024u)
-#define IGI2_ZRAM_POOL_BYTES  (24u * 1024u * 1024u)
+#define IGI2_ZRAM_MAX_BYTES   (64u * 1024u)
+#define IGI2_ZRAM_POOL_BYTES  (4u * 1024u * 1024u)
 typedef struct {
     uint32_t *data;
     uint32_t  bytes;

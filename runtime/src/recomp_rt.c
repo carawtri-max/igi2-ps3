@@ -512,9 +512,9 @@ void rt_dispatch(Ctx *c, uint32_t target) {
     }
 
     /* 1. D3D8 COM methods (0x7F100000..0x7F1FFFFF) */
-    {
+    if ((target & 0xFFF00000u) == 0x7F100000u) {
         uint32_t esp_in = c->r[4];
-        if ((target & 0xFFF00000u) == 0x7F100000u) {
+        if (__builtin_expect(!g_seen_begin_scene, 0)) {
             uint32_t iface = (target >> 12) & 0xFu;
             uint32_t slot  = (target >> 2) & 0xFFu;
             if (iface == 1u && slot == 15u) {
@@ -525,7 +525,7 @@ void rt_dispatch(Ctx *c, uint32_t target) {
             }
         }
         if (d3d8_com_dispatch(target, &c->r[4], &c->r[0])) {
-            if (g_d3d_trace_n < MAX_COM_TRACE) {
+            if (__builtin_expect(g_d3d_trace_n < MAX_COM_TRACE, 0)) {
                 g_d3d_trace_n++;
                 igi2_logf("D3D8_COM", "#%u iface=%u slot=%u -> eax=0x%08X esp:0x%08X->0x%08X",
                           (unsigned)g_d3d_trace_n, (unsigned)((target >> 12) & 0xFu),
@@ -537,10 +537,10 @@ void rt_dispatch(Ctx *c, uint32_t target) {
     }
 
     /* 2. DirectInput8 COM methods (0x7F200000..0x7F2FFFFF) */
-    {
+    if ((target & 0xFFF00000u) == 0x7F200000u) {
         uint32_t esp_in = c->r[4];
         if (dinput8_com_dispatch(target, &c->r[4], &c->r[0])) {
-            if (g_di8_trace_n < MAX_COM_TRACE) {
+            if (__builtin_expect(g_di8_trace_n < MAX_COM_TRACE, 0)) {
                 g_di8_trace_n++;
                 igi2_logf("DI8_COM", "#%u iface=%u slot=%u -> eax=0x%08X esp:0x%08X->0x%08X",
                           (unsigned)g_di8_trace_n, (unsigned)((target >> 12) & 0xFu),
@@ -597,6 +597,16 @@ void rt_dispatch(Ctx *c, uint32_t target) {
     /* 5. Recompiled guest function */
     const GuestFunc *gf = lookup_guest_func(target);
     if (gf && (gf->fn || gf->fast)) {
+        if (__builtin_expect(g_seen_begin_scene, 1)) {
+            if (gf->fn) {
+                gf->fn(c);
+            } else {
+                uint64_t res = gf->fast(c, c->r[4], c->r[1], c->r[0]);
+                c->r[0] = (uint32_t)(res & 0xFFFFFFFFu);
+                c->r[4] = (uint32_t)(res >> 32);
+            }
+            return;
+        }
         uint32_t esp_before = c->r[4];
         uint32_t ret_va     = igi2_rd32(esp_before);
         if (gf->fn) {
@@ -698,6 +708,24 @@ static uint32_t log_esp_low(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx,
 
 uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx, uint32_t eax,
                              const GuestFunc **ic) {
+    /* Ultra-fast gameplay hot path (post-BeginScene): zero boot-debug branches */
+    if (__builtin_expect(g_seen_begin_scene, 1)) {
+        if (__builtin_expect(ic && *ic && (*ic)->addr == target && (*ic)->fast, 1)) {
+            return (*ic)->fast(c, esp, ecx, eax);
+        }
+        if (__builtin_expect(target < IAT_THUNK_BASE && target != 0x00659914u, 1)) {
+            const GuestFunc *gf = lookup_guest_func(target);
+            if (__builtin_expect(gf && gf->fast, 1)) {
+                if (ic) *ic = gf;
+                return gf->fast(c, esp, ecx, eax);
+            }
+        }
+        c->r[4] = esp;
+        c->r[1] = ecx;
+        c->r[0] = eax;
+        rt_dispatch(c, target);
+        return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+    }
     if (target == 0x006660E7u) {
         igi2_wr32(0x0834F2C8u, 0u);
         igi2_wr32(0x0834F2C4u, 0u);
