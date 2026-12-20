@@ -37,6 +37,7 @@ extern uint32_t dinput8_DirectInput8Create(uint32_t hinst, uint32_t ver, uint32_
 extern uint64_t ps3_get_qpf(void);
 extern uint64_t ps3_get_qpc(void);
 extern void ps3_clean_exit(int code);
+static int g_d3d8_started = 0;
 extern uint32_t ps3_get_ticks_ms(void);
 extern void     ps3_poll_input(void);
 
@@ -986,7 +987,9 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         if (strcmp(name, "IsDebuggerPresent") == 0)   { *out_eax = 0u; *io_esp += 4u; return 1; }
         if (strcmp(name, "ExitProcess") == 0 || strcmp(name, "TerminateProcess") == 0) {
             boot_log("EXIT:", name);
-            ps3_clean_exit((int)a1);
+            if (g_d3d8_started) {
+                ps3_clean_exit((int)a1);
+            }
             *out_eax = 0u;
             *io_esp += (strcmp(name, "ExitProcess") == 0) ? 8u : 12u;
             return 1;
@@ -1071,7 +1074,7 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             else rd_cstr(a2, proc, sizeof(proc));
             if (strcmp(proc, "DebugSetMute") != 0 || ++s_dsm_cnt <= 2)
                 boot_log("GETPROC:", proc);
-            if (strcmp(proc, "Direct3DCreate8") == 0)        *out_eax = 0x7F0F0001u;
+            if (strcmp(proc, "Direct3DCreate8") == 0)        { g_d3d8_started = 1; *out_eax = 0x7F0F0001u; }
             else if (strcmp(proc, "DirectInput8Create") == 0) *out_eax = 0x7F0F0002u;
             else *out_eax = 0u;
             *io_esp += 12u; return 1;
@@ -1777,6 +1780,7 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
     /* ---- D3D8 & DINPUT8 Direct Exports ---- */
     if (ci_cmp(dll, "d3d8.dll") == 0 && strcmp(name, "Direct3DCreate8") == 0) {
         boot_log("D3D8:", "Direct3DCreate8 called");
+        g_d3d8_started = 1;
         *out_eax = d3d8_Direct3DCreate8(a1);
         *io_esp += 8u; return 1;
     }
