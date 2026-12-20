@@ -253,7 +253,19 @@ static D3D8StateSnapshot g_st;
 static int      g_mvp_dirty    = 1;
 static uint32_t g_cur_fvf      = 0;
 #define D3D8_MAX_VS 64u
-static uint32_t g_vs_fvf[D3D8_MAX_VS];
+typedef struct {
+    uint8_t  valid;
+    uint8_t  num_streams;
+    uint8_t  has_pos,  pos_stream,  pos_dtype;  uint16_t pos_off;
+    uint8_t  has_norm, norm_stream, norm_dtype; uint16_t norm_off;
+    uint8_t  has_diff, diff_stream, diff_dtype; uint16_t diff_off;
+    uint8_t  has_uv0,  uv0_stream,  uv0_dtype;  uint16_t uv0_off;
+    uint8_t  has_uv1,  uv1_stream,  uv1_dtype;  uint16_t uv1_off;
+    uint32_t fvf;
+    uint32_t pfunc;
+} D3D8VSDecl;
+static D3D8VSDecl g_vs_decls[D3D8_MAX_VS];
+static int32_t    g_cur_vs_idx = -1;
 static int32_t  g_stream_vb[4] = {-1, -1, -1, -1};
 static uint32_t g_stream_stride[4] = {0, 0, 0, 0};
 static int32_t  g_cur_ib       = -1;
@@ -807,6 +819,97 @@ static int d3d8_unpack_verts(uint32_t guest_vptr, uint32_t stride, uint32_t fvf,
     return 1;
 }
 
+static inline uint32_t vsd_dtype_bytes(uint32_t dtype) {
+    switch (dtype) {
+        case 0u: return 4u;  /* FLOAT1 */
+        case 1u: return 8u;  /* FLOAT2 */
+        case 2u: return 12u; /* FLOAT3 */
+        case 3u: return 16u; /* FLOAT4 */
+        case 4u: return 4u;  /* D3DCOLOR */
+        case 5u: return 4u;  /* UBYTE4 */
+        case 6u: return 4u;  /* SHORT2 */
+        case 7u: return 8u;  /* SHORT4 */
+        default: return 4u;
+    }
+}
+
+static int d3d8_unpack_verts_decl(const D3D8VSDecl *d, uint32_t vbase, uint32_t count) {
+    if (!d || !d->valid || count == 0u) return 0;
+    if (count > g_vert_cap) {
+        D3D8Vert *nb = (D3D8Vert *)realloc(g_vert_scratch, (size_t)count * sizeof(D3D8Vert));
+        if (!nb) return 0;
+        g_vert_scratch = nb;
+        g_vert_cap = count;
+    }
+    uint32_t sbase[4] = {0, 0, 0, 0};
+    uint32_t sstr[4]  = {0, 0, 0, 0};
+    for (uint32_t st = 0u; st < 4u; st++) {
+        int32_t vbid = g_stream_vb[st];
+        if (vbid >= 0 && vbid < D3D8_MAX_VBS && g_vbs[vbid].used) {
+            sstr[st]  = g_stream_stride[st];
+            sbase[st] = g_vbs[vbid].guest_data + vbase * sstr[st];
+        }
+    }
+    float sx = (g_st.backbuf_w > 0) ? (1280.0f / (float)g_st.backbuf_w) : 1.0f;
+    float sy = (g_st.backbuf_h > 0) ? (720.0f  / (float)g_st.backbuf_h) : 1.0f;
+    uint8_t tc = (uint8_t)(d->has_uv1 ? 2u : (d->has_uv0 ? 1u : 0u));
+
+    for (uint32_t i = 0u; i < count; i++) {
+        D3D8Vert *v = &g_vert_scratch[i];
+        v->px = v->py = v->pz = 0.0f; v->rhw = 1.0f; v->is_rhw = 0u;
+        v->nx = v->ny = v->nz = 0.0f; v->has_normal = d->has_norm;
+        v->diffuse = 0xFFFFFFFFu; v->specular = 0u; v->has_diffuse = d->has_diff;
+        v->u0 = v->v0 = v->u1 = v->v1 = 0.0f;
+        v->tex_count = tc;
+
+        if (d->has_pos && d->pos_stream < 4u && sbase[d->pos_stream]) {
+            uint32_t p = sbase[d->pos_stream] + i * sstr[d->pos_stream] + d->pos_off;
+            if (d->pos_dtype == 3u) {
+                v->px = rd_f32(p + 0u) * sx;
+                v->py = rd_f32(p + 4u) * sy;
+                v->pz = rd_f32(p + 8u);
+                v->rhw = rd_f32(p + 12u);
+                v->is_rhw = 1u;
+            } else if (d->pos_dtype == 1u) {
+                v->px = rd_f32(p + 0u);
+                v->py = rd_f32(p + 4u);
+                v->pz = 0.0f;
+            } else {
+                v->px = rd_f32(p + 0u);
+                v->py = rd_f32(p + 4u);
+                v->pz = rd_f32(p + 8u);
+            }
+        }
+        if (d->has_diff && d->diff_stream < 4u && sbase[d->diff_stream]) {
+            uint32_t p = sbase[d->diff_stream] + i * sstr[d->diff_stream] + d->diff_off;
+            v->diffuse = RD32(p);
+        }
+        if (d->has_uv0 && d->uv0_stream < 4u && sbase[d->uv0_stream]) {
+            uint32_t p = sbase[d->uv0_stream] + i * sstr[d->uv0_stream] + d->uv0_off;
+            if (d->uv0_dtype == 6u) { /* SHORT2 */
+                v->u0 = (float)(int16_t)RD16(p + 0u);
+                v->v0 = (float)(int16_t)RD16(p + 2u);
+            } else {
+                v->u0 = rd_f32(p + 0u);
+                v->v0 = (d->uv0_dtype >= 1u) ? rd_f32(p + 4u) : 0.0f;
+            }
+        }
+        if (d->has_uv1 && d->uv1_stream < 4u && sbase[d->uv1_stream]) {
+            uint32_t p = sbase[d->uv1_stream] + i * sstr[d->uv1_stream] + d->uv1_off;
+            if (d->uv1_dtype == 6u) {
+                v->u1 = (float)(int16_t)RD16(p + 0u);
+                v->v1 = (float)(int16_t)RD16(p + 2u);
+            } else {
+                v->u1 = rd_f32(p + 0u);
+                v->v1 = (d->uv1_dtype >= 1u) ? rd_f32(p + 4u) : 0.0f;
+            }
+        } else {
+            v->u1 = v->u0; v->v1 = v->v0;
+        }
+    }
+    return 1;
+}
+
 /* ---- Lookup Helpers (O(1) tagged fast-path + fallback) ---- */
 static int32_t find_vb(uint32_t obj) {
     if (obj >= 0x00400000u && RD32(obj + 8u) == D3D8_OBJ_MAGIC) {
@@ -899,7 +1002,8 @@ void d3d8_init(void) {
     memset(g_texs, 0, sizeof(g_texs));
     memset(g_surfs, 0, sizeof(g_surfs));
     memset(g_sblocks, 0, sizeof(g_sblocks));
-    memset(g_vs_fvf, 0, sizeof(g_vs_fvf));
+    memset(g_vs_decls, 0, sizeof(g_vs_decls));
+    g_cur_vs_idx = -1;
     d3d8_reset_states();
 
     g_vtbl_d3d    = build_vtable(D3D8_IFACE_D3D,    16u);
@@ -1108,6 +1212,17 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                           (unsigned)g_st_dp, (unsigned)g_st_dip, (unsigned)g_st_dpup, (unsigned)g_st_dipup,
                           (unsigned)g_st_vs, (unsigned)g_st_vb1,
                           (unsigned)g_st_clip, (unsigned)g_st_stenc, (unsigned)g_st_offrt);
+                for (uint32_t vi = 0u; vi < D3D8_MAX_VS; vi++) {
+                    if (g_vs_decls[vi].valid && g_vs_decls[vi].num_streams > 1u) {
+                        D3D8VSDecl *dd = &g_vs_decls[vi];
+                        igi2_logf("VS_MULTI", "id=%u st=%u fn=0x%X pos=%u:%u(%u) diff=%u:%u uv0=%u:%u(%u) uv1=%u:%u(%u)",
+                                  (unsigned)vi, (unsigned)dd->num_streams, (unsigned)dd->pfunc,
+                                  (unsigned)dd->pos_stream, (unsigned)dd->pos_off, (unsigned)dd->pos_dtype,
+                                  (unsigned)dd->diff_stream, (unsigned)dd->diff_off,
+                                  (unsigned)dd->uv0_stream, (unsigned)dd->uv0_off, (unsigned)dd->uv0_dtype,
+                                  (unsigned)dd->uv1_stream, (unsigned)dd->uv1_off, (unsigned)dd->uv1_dtype);
+                    }
+                }
             }
             g_st_dp = g_st_dip = g_st_dpup = g_st_dipup = 0u;
             g_st_vs = g_st_vb1 = g_st_clip = g_st_stenc = g_st_offrt = 0u;
@@ -1585,7 +1700,10 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             if (vbid >= 0 && nv > 0 && g_backend.on_draw) {
                 uint32_t stride = g_stream_stride[0];
                 uint32_t fvf = g_cur_fvf ? g_cur_fvf : g_vbs[vbid].fvf;
-                if (d3d8_unpack_verts(g_vbs[vbid].guest_data + a2 * stride, stride, fvf, nv)) {
+                int unp_ok = (g_cur_is_vs && g_cur_vs_idx >= 0 && g_cur_vs_idx < (int32_t)D3D8_MAX_VS && g_vs_decls[g_cur_vs_idx].valid && g_vs_decls[g_cur_vs_idx].num_streams > 1u)
+                    ? d3d8_unpack_verts_decl(&g_vs_decls[g_cur_vs_idx], a2, nv)
+                    : d3d8_unpack_verts(g_vbs[vbid].guest_data + a2 * stride, stride, fvf, nv);
+                if (unp_ok) {
                     static int s_dp_logged = 0;
                     if (!s_dp_logged) {
                         s_dp_logged = 1;
@@ -1608,7 +1726,10 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 uint32_t stride = g_stream_stride[0];
                 uint32_t fvf = g_cur_fvf ? g_cur_fvf : g_vbs[vbid].fvf;
                 uint32_t vbase = g_base_vidx + a2;
-                if (d3d8_unpack_verts(g_vbs[vbid].guest_data + vbase * stride, stride, fvf, a3)) {
+                int unp_ok = (g_cur_is_vs && g_cur_vs_idx >= 0 && g_cur_vs_idx < (int32_t)D3D8_MAX_VS && g_vs_decls[g_cur_vs_idx].valid && g_vs_decls[g_cur_vs_idx].num_streams > 1u)
+                    ? d3d8_unpack_verts_decl(&g_vs_decls[g_cur_vs_idx], vbase, a3)
+                    : d3d8_unpack_verts(g_vbs[vbid].guest_data + vbase * stride, stride, fvf, a3);
+                if (unp_ok) {
                     if (ni > g_idx_cap) {
                         uint16_t *nb = (uint16_t *)realloc(g_idx_scratch, (size_t)ni * sizeof(uint16_t));
                         if (!nb) return D3D_OK;
@@ -1698,29 +1819,60 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
         case 74: *out_pop = 24u; return D3D_OK;
         case 75: { /* CreateVertexShader(pDecl, pFunc, pHandle, Usage) */
             static uint32_t g_next_vs = 0x00010001u;
-            static uint32_t g_vs_log_n = 0u;
             *out_pop = 20u;
+            D3D8VSDecl decl;
+            memset(&decl, 0, sizeof(decl));
+            decl.pfunc = a2;
             uint32_t parsed_fvf = 0u;
             if (a1) {
-                uint32_t tex_max = 0u;
-                uint32_t pos_fvf = 0u;
+                uint32_t tex_max = 0u, pos_fvf = 0u;
+                uint32_t cur_st = 0u, max_st = 0u;
+                uint32_t st_off[4] = {0u, 0u, 0u, 0u};
                 for (uint32_t di = 0u; di < 64u; ) {
                     uint32_t tok = RD32(a1 + di * 4u);
                     if (tok == 0xFFFFFFFFu) break; /* D3DVSD_END */
                     uint32_t ttype = (tok >> 29) & 0x7u;
-                    if (ttype == 2u) { /* D3DVSD_TOKEN_STREAMDATA */
-                        if (!(tok & 0x10000000u)) { /* D3DVSD_REG (not SKIP) */
+                    if (ttype == 1u) { /* D3DVSD_TOKEN_STREAM */
+                        cur_st = tok & 0xFu;
+                        if (cur_st < 4u && cur_st > max_st) max_st = cur_st;
+                        di += 1u;
+                    } else if (ttype == 2u) { /* D3DVSD_TOKEN_STREAMDATA */
+                        if (tok & 0x10000000u) { /* D3DVSD_SKIP */
+                            uint32_t skip_dw = (tok >> 16) & 0xFu;
+                            if (cur_st < 4u) st_off[cur_st] += skip_dw * 4u;
+                        } else { /* D3DVSD_REG */
                             uint32_t reg   = tok & 0x1Fu;
                             uint32_t dtype = (tok >> 16) & 0xFu;
-                            if (reg == 0u)      pos_fvf = (dtype == 3u) ? D3DFVF_XYZRHW : D3DFVF_XYZ;
-                            else if (reg == 3u) parsed_fvf |= D3DFVF_NORMAL;
-                            else if (reg == 4u) parsed_fvf |= D3DFVF_PSIZE;
-                            else if (reg == 5u) parsed_fvf |= D3DFVF_DIFFUSE;
-                            else if (reg == 6u) parsed_fvf |= D3DFVF_SPECULAR;
-                            else if (reg >= 7u && reg <= 14u) {
+                            uint32_t off   = (cur_st < 4u) ? st_off[cur_st] : 0u;
+                            if (reg == 0u) {
+                                pos_fvf = (dtype == 3u) ? D3DFVF_XYZRHW : D3DFVF_XYZ;
+                                decl.has_pos = 1u; decl.pos_stream = (uint8_t)cur_st;
+                                decl.pos_dtype = (uint8_t)dtype; decl.pos_off = (uint16_t)off;
+                            } else if (reg == 3u) {
+                                parsed_fvf |= D3DFVF_NORMAL;
+                                decl.has_norm = 1u; decl.norm_stream = (uint8_t)cur_st;
+                                decl.norm_dtype = (uint8_t)dtype; decl.norm_off = (uint16_t)off;
+                            } else if (reg == 4u) {
+                                parsed_fvf |= D3DFVF_PSIZE;
+                            } else if (reg == 5u) {
+                                parsed_fvf |= D3DFVF_DIFFUSE;
+                                decl.has_diff = 1u; decl.diff_stream = (uint8_t)cur_st;
+                                decl.diff_dtype = (uint8_t)dtype; decl.diff_off = (uint16_t)off;
+                            } else if (reg == 6u) {
+                                parsed_fvf |= D3DFVF_SPECULAR;
+                            } else if (reg == 7u) {
+                                if (1u > tex_max) tex_max = 1u;
+                                decl.has_uv0 = 1u; decl.uv0_stream = (uint8_t)cur_st;
+                                decl.uv0_dtype = (uint8_t)dtype; decl.uv0_off = (uint16_t)off;
+                            } else if (reg == 8u) {
+                                if (2u > tex_max) tex_max = 2u;
+                                decl.has_uv1 = 1u; decl.uv1_stream = (uint8_t)cur_st;
+                                decl.uv1_dtype = (uint8_t)dtype; decl.uv1_off = (uint16_t)off;
+                            } else if (reg >= 9u && reg <= 14u) {
                                 uint32_t tc = (reg - 7u) + 1u;
                                 if (tc > tex_max) tex_max = tc;
                             }
+                            if (cur_st < 4u) st_off[cur_st] += vsd_dtype_bytes(dtype);
                         }
                         di += 1u;
                     } else if (ttype == 4u) { /* D3DVSD_TOKEN_CONSTMEM */
@@ -1735,16 +1887,14 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 }
                 if (!pos_fvf) pos_fvf = D3DFVF_XYZ;
                 parsed_fvf |= pos_fvf | (tex_max << D3DFVF_TEXCOUNT_SHIFT);
+                decl.valid = 1u;
+                decl.num_streams = (uint8_t)(max_st + 1u);
+                decl.fvf = parsed_fvf;
             }
             if (!parsed_fvf) parsed_fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | 0x0100u;
             uint32_t handle = g_next_vs;
             uint32_t vidx = (handle - 0x00010001u) >> 1;
-            if (vidx < D3D8_MAX_VS) g_vs_fvf[vidx] = parsed_fvf;
-            if (g_vs_log_n < 16u) {
-                g_vs_log_n++;
-                igi2_logf("D3D8", "VS#%u handle=0x%X pDecl=0x%X pFunc=0x%X -> fvf=0x%X",
-                          (unsigned)g_vs_log_n, (unsigned)handle, (unsigned)a1, (unsigned)a2, (unsigned)parsed_fvf);
-            }
+            if (vidx < D3D8_MAX_VS) g_vs_decls[vidx] = decl;
             if (a3) {
                 WR32(a3, handle);
                 g_next_vs += 2u; /* bit 0 = 1 marks VS handle vs FVF */
@@ -1756,12 +1906,15 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             g_cur_is_vs = (a1 & 1u) ? 1 : 0;
             if (a1 & 1u) {
                 uint32_t vidx = (a1 >= 0x00010001u) ? ((a1 - 0x00010001u) >> 1) : D3D8_MAX_VS;
-                if (vidx < D3D8_MAX_VS && g_vs_fvf[vidx] != 0u) {
-                    g_cur_fvf = g_vs_fvf[vidx];
+                if (vidx < D3D8_MAX_VS && g_vs_decls[vidx].valid) {
+                    g_cur_vs_idx = (int32_t)vidx;
+                    g_cur_fvf = g_vs_decls[vidx].fvf;
                 } else {
+                    g_cur_vs_idx = -1;
                     g_cur_fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | 0x0100u;
                 }
             } else {
+                g_cur_vs_idx = -1;
                 g_cur_fvf = a1;
             }
             return D3D_OK;
