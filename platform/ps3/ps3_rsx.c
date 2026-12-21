@@ -532,7 +532,7 @@ static inline void pack_ctx_init(RsxPackCtx *ctx, const D3D8StateSnapshot *st,
     ctx->amb_g      = 0.12f + 0.88f * ((float)((amb >>  8) & 0xFFu) * (1.0f / 255.0f));
     ctx->amb_b      = 0.12f + 0.88f * ((float)(amb & 0xFFu)         * (1.0f / 255.0f));
     /* If real hardware MODULATE2X shader isn't active, lift vertex RGB by 1.8x as safety net */
-    ctx->c_scale    = (want_2x && !g_fp2x_is_real) ? 1.8f : 1.0f;
+    ctx->c_scale    = (want_2x && !g_fp2x_is_real) ? 2.0f : 1.0f;
 }
 
 static inline void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src, const RsxPackCtx *ctx) {
