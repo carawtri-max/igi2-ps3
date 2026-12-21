@@ -14,12 +14,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Restore cached libigi2_recomp.a (v11 - Per-Function Hot-Inline FastMem)
+      - name: Restore cached libigi2_recomp.a (v12 - Call-Graph BFS Hot-Inline + Cell Tune)
         uses: actions/cache/restore@v4
         id: recomp-cache
         with:
           path: recomp_cache
-          key: igi2-recomp-v11-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v12-${{ hashFiles('igi2.exe') }}
 
       - name: Build libigi2_recomp.a (v11 Per-Function Hot-Inline FastMem)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
@@ -146,16 +146,16 @@ jobs:
           #else
           #define IGI2_FAST_INLINE static inline
           #endif
-          IGI2_FAST_INLINE uint16_t igi2_ld16(const uint8_t *p) {
+          static inline __attribute__((always_inline)) uint16_t igi2_ld16(const uint8_t *p) {
               uint16_t v; __asm__ ("lhbrx %0, 0, %1" : "=r"(v) : "r"(p), "m"(*(const igi2_u16_a *)p)); return v;
           }
-          IGI2_FAST_INLINE uint32_t igi2_ld32(const uint8_t *p) {
+          static inline __attribute__((always_inline)) uint32_t igi2_ld32(const uint8_t *p) {
               uint32_t v; __asm__ ("lwbrx %0, 0, %1" : "=r"(v) : "r"(p), "m"(*(const igi2_u32_a *)p)); return v;
           }
-          IGI2_FAST_INLINE void igi2_st16(uint8_t *p, uint16_t v) {
+          static inline __attribute__((always_inline)) void igi2_st16(uint8_t *p, uint16_t v) {
               __asm__ ("sthbrx %1, 0, %2" : "=m"(*(igi2_u16_a *)p) : "r"(v), "r"(p));
           }
-          IGI2_FAST_INLINE void igi2_st32(uint8_t *p, uint32_t v) {
+          static inline __attribute__((always_inline)) void igi2_st32(uint8_t *p, uint32_t v) {
               __asm__ ("stwbrx %1, 0, %2" : "=m"(*(igi2_u32_a *)p) : "r"(v), "r"(p));
           }
 
@@ -416,18 +416,92 @@ jobs:
 
           mkdir -p recomp_obj
           python3 - << 'PYHOT'
-          import glob, re, sys
-          # Surgical per-function -O3 + always_inline FastMem ONLY on top 18 hot functions
-          # (zero EBOOT bloat -> keeps LV2 RAM headroom identical to v9!)
-          hot_addrs = (
-              "554740|5AB030|468D90|4C3540|5BC940|602000|484630|5351B0|"
-              "5FDF50|550610|550420|52BF80|5FE0B0|5E21F0|5BF3E0|564B30|"
-              "55A920|574660"
+          import collections, glob, re, sys
+
+          # v12: Static Direct Call-Graph BFS surgical -O3 + always_inline FastMem
+          # Starts from the 21 top profiled hot roots and expands direct callees
+          # up to depth 3 (capped at 160 / 8846 = 1.8% of functions -> tiny EBOOT,
+          # full LV2 RAM safety, while accelerating 0x00554740's inner helper tree!).
+          SEED_ADDRS = [
+              "554740", "5AB030", "468D90", "4C3540", "5BC940", "602000",
+              "484630", "5351B0", "5FDF50", "550610", "550420", "52BF80",
+              "5FE0B0", "5E21F0", "5BF3E0", "564B30", "55A920", "574660",
+              "5E0530", "49B770", "544530",
+          ]
+          MAX_DEPTH = 3
+          MAX_HOT_FNS = 160
+
+          any_def_re = re.compile(
+              r'^[^\s#/][^\n;]*?\b([A-Za-z_][A-Za-z0-9_]*?([0-9A-Fa-f]{6,8}))\s*\([^;\n]*\)'
           )
-          def_re = re.compile(
-              r'^[^\s#/][^\n;]*?\b([A-Za-z_][A-Za-z0-9_]*?(?:00)?(?:' + hot_addrs + r'))\s*\([^;\n]*\)',
-              re.IGNORECASE
-          )
+          call_re = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*?[0-9A-Fa-f]{6,8})\s*\(')
+
+          def norm_addr6(hx):
+              hx = hx.upper()
+              if len(hx) == 8 and hx.startswith("00"):
+                  return hx[2:]
+              return hx[-6:]
+
+          # Pass 1: Index all function definitions and bodies
+          files = sorted(glob.glob("recomp_out/funcs_*.c"))
+          fn_bodies = {}
+          addr_to_fn = {}
+          for path in files:
+              lines = open(path, errors="ignore").read().splitlines(keepends=True)
+              cur_fn = None
+              buf = []
+              for idx, ln in enumerate(lines):
+                  if cur_fn is None:
+                      m = any_def_re.match(ln)
+                      if m and (';' not in ln):
+                          has_brace = ('{' in ln) or (idx + 1 < len(lines) and '{' in lines[idx + 1])
+                          if has_brace:
+                              cur_fn = m.group(1)
+                              a6 = norm_addr6(m.group(2))
+                              addr_to_fn.setdefault(a6, cur_fn)
+                              buf = [ln]
+                  else:
+                      buf.append(ln)
+                      if ln.startswith('}'):
+                          fn_bodies[cur_fn] = "".join(buf)
+                          cur_fn = None
+                          buf = []
+              if cur_fn is not None:
+                  fn_bodies[cur_fn] = "".join(buf)
+
+          print(f"[HOT_OPT] Indexed {len(fn_bodies)} functions across {len(files)} files")
+
+          # Pass 2: BFS over direct callees from SEED_ADDRS
+          hot_set = set()
+          q = collections.deque()
+          seeds_found = 0
+          for a6 in SEED_ADDRS:
+              fn = addr_to_fn.get(a6)
+              if fn and fn not in hot_set:
+                  hot_set.add(fn)
+                  q.append((fn, 0))
+                  seeds_found += 1
+
+          print(f"[HOT_OPT] Seeds matched: {seeds_found} / {len(SEED_ADDRS)}")
+          if not any(fn.upper().endswith("554740") for fn in hot_set):
+              print("[HOT_OPT] ERROR: Primary hot function 00554740 not found in index!")
+              sys.exit(1)
+
+          while q and len(hot_set) < MAX_HOT_FNS:
+              fn, depth = q.popleft()
+              if depth >= MAX_DEPTH:
+                  continue
+              body = fn_bodies.get(fn, "")
+              for m in call_re.finditer(body):
+                  callee = m.group(1)
+                  if callee != fn and callee in fn_bodies and callee not in hot_set:
+                      hot_set.add(callee)
+                      q.append((callee, depth + 1))
+                      if len(hot_set) >= MAX_HOT_FNS:
+                          break
+
+          print(f"[HOT_OPT] BFS depth<={MAX_DEPTH} selected {len(hot_set)} hot functions (cap={MAX_HOT_FNS})")
+
           HOT_BEGIN = (
               '#pragma GCC push_options\n'
               '#pragma GCC optimize ("O3")\n'
@@ -491,24 +565,25 @@ jobs:
               '#define PWRF32(p,v) igi2_wrf32(IGI2_P2A(p), (float)(v))\n'
               '#define PWRF64(p,v) igi2_wrf64(IGI2_P2A(p), (double)(v))\n'
           )
-          patched_fns = []
-          for path in sorted(glob.glob("recomp_out/funcs_*.c")):
+
+          # Pass 3: Wrap ONLY hot_set functions in place
+          patched_count = 0
+          for path in files:
               lines = open(path, errors="ignore").read().splitlines(keepends=True)
               out = []
               in_hot = False
               changed = False
               for idx, ln in enumerate(lines):
                   if not in_hot:
-                      m = def_re.match(ln)
-                      if m and (';' not in ln):
-                          # Confirm opening brace on this line or next line
+                      m = any_def_re.match(ln)
+                      if m and (';' not in ln) and (m.group(1) in hot_set):
                           has_brace = ('{' in ln) or (idx + 1 < len(lines) and '{' in lines[idx + 1])
                           if has_brace:
                               out.append(HOT_BEGIN)
                               out.append(ln)
                               in_hot = True
                               changed = True
-                              patched_fns.append((path, m.group(1)))
+                              patched_count += 1
                               continue
                       out.append(ln)
                   else:
@@ -520,28 +595,27 @@ jobs:
                   out.append(HOT_END)
               if changed:
                   open(path, "w").write("".join(out))
-          for p, fn in patched_fns:
-              print(f"[HOT_OPT] Surgical -O3 + always_inline -> {p}: {fn}")
-          print(f"[HOT_OPT] Total surgical hot functions patched: {len(patched_fns)}")
-          if not any(fn.upper().endswith("554740") for _, fn in patched_fns):
-              print("[HOT_OPT] ERROR: Primary hot function 00554740 not patched!")
+
+          print(f"[HOT_OPT] Total surgical hot functions patched: {patched_count}")
+          if patched_count < seeds_found:
+              print("[HOT_OPT] ERROR: Patched fewer functions than matched seeds!")
               sys.exit(1)
           PYHOT
           find recomp_out -maxdepth 1 -name '*.c' | sort | xargs -P"$(nproc)" -I{} bash -c '
             src="$1"
             base=$(basename "$src" .c)
-            "$PS3DEV/ppu/bin/ppu-gcc" -O2 -fno-math-errno -fno-trapping-math -fno-strict-aliasing -std=c11 -Wno-unused-variable -Wno-unused-function -Wno-unused-label -I./recomp_cache/include -I./recomp_out -c "$src" -o "recomp_obj/${base}.o"
+            "$PS3DEV/ppu/bin/ppu-gcc" -O2 -mcpu=cell -mtune=cell -fno-math-errno -fno-trapping-math -fno-strict-aliasing -std=c11 -Wno-unused-variable -Wno-unused-function -Wno-unused-label -I./recomp_cache/include -I./recomp_out -c "$src" -o "recomp_obj/${base}.o"
           ' _ {}
 
           "$PS3DEV/ppu/bin/ppu-ar" rcs recomp_cache/libigi2_recomp.a recomp_obj/*.o
           ls -lh recomp_cache/libigi2_recomp.a
 
-      - name: Save cached libigi2_recomp.a (v11 - Per-Function Hot-Inline FastMem)
+      - name: Save cached libigi2_recomp.a (v12 - Call-Graph BFS Hot-Inline + Cell Tune)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: recomp_cache
-          key: igi2-recomp-v11-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v12-${{ hashFiles('igi2.exe') }}
 
       - name: Verify recomp_cache
         run: |
