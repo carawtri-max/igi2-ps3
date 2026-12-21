@@ -14,14 +14,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Restore cached libigi2_recomp.a (v9 - Hot-Inline FastMem)
+      - name: Restore cached libigi2_recomp.a (v10 - Verified Hot-Inline FastMem)
         uses: actions/cache/restore@v4
         id: recomp-cache
         with:
           path: recomp_cache
-          key: igi2-recomp-v9-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v10-${{ hashFiles('igi2.exe') }}
 
-      - name: Build libigi2_recomp.a (v9 Hot-Inline FastMem)
+      - name: Build libigi2_recomp.a (v10 Verified Hot-Inline FastMem)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
         run: |
           set -e
@@ -349,10 +349,43 @@ jobs:
           EOF
 
           mkdir -p recomp_obj
-          HOT_RE='(sub|fn)_(00)?(554740|5AB030|468D90|4C3540|5BC940|602000|484630|5351B0|5FDF50|550610|550420|52BF80|5FE0B0|5E21F0)([^0-9A-Fa-f]|$)'
-          HOT_LIST=$(grep -liE "$HOT_RE" recomp_out/*.c 2>/dev/null | head -n 14 || true)
-          echo "[HOT_OPT] Selected hot files for -O3 -DIGI2_HOT_INLINE:"
-          echo "$HOT_LIST"
+          python3 - << 'PYHOT' > /tmp/hot_files.txt
+          import glob, re, sys
+          # Top 18 hottest recompiled functions from real PS3 profiler (v8/v9 boot logs)
+          hot_addrs = (
+              "554740|5AB030|468D90|4C3540|5BC940|602000|484630|5351B0|"
+              "5FDF50|550610|550420|52BF80|5FE0B0|5E21F0|5BF3E0|564B30|"
+              "55A920|574660"
+          )
+          # Match ONLY actual function definitions (never call sites!) regardless of prefix
+          def_re = re.compile(
+              r'^[ \t]*(?:static[ \t]+)?void[ \t]+([A-Za-z0-9_]*?(?:00)?(?:' + hot_addrs + r'))[ \t]*\(',
+              re.IGNORECASE | re.MULTILINE
+          )
+          matched = []
+          found_primary = False
+          for path in sorted(glob.glob("recomp_out/*.c")):
+              txt = open(path, errors="ignore").read()
+              hits = def_re.findall(txt)
+              if hits:
+                  matched.append(path)
+                  for h in hits:
+                      if h.upper().endswith("554740"):
+                          found_primary = True
+                  sys.stderr.write(f"[HOT_OPT] {path} -> {', '.join(hits)}\n")
+          sys.stderr.write(f"[HOT_OPT] Total hot files matched: {len(matched)}\n")
+          if not matched or not found_primary:
+              sys.stderr.write("[HOT_OPT] ERROR: Failed to locate primary hot function 00554740! Sample defs:\n")
+              sample_re = re.compile(r'^[ \t]*(?:static[ \t]+)?void[ \t]+[A-Za-z0-9_]+[ \t]*\(', re.MULTILINE)
+              for path in sorted(glob.glob("recomp_out/*.c"))[:3]:
+                  for m in sample_re.findall(open(path, errors="ignore").read())[:4]:
+                      sys.stderr.write(f"  {path}: {m.strip()}\n")
+              sys.exit(1)
+          for p in matched[:18]:
+              print(p)
+          PYHOT
+          HOT_LIST=$(cat /tmp/hot_files.txt)
+          echo "[HOT_OPT] Compiling $(echo "$HOT_LIST" | wc -l) hot files with -O3 -DIGI2_HOT_INLINE"
           export HOT_LIST
           find recomp_out -maxdepth 1 -name '*.c' | sort | xargs -P"$(nproc)" -I{} bash -c '
             src="$1"
@@ -367,12 +400,12 @@ jobs:
           "$PS3DEV/ppu/bin/ppu-ar" rcs recomp_cache/libigi2_recomp.a recomp_obj/*.o
           ls -lh recomp_cache/libigi2_recomp.a
 
-      - name: Save cached libigi2_recomp.a (v9 - Hot-Inline FastMem)
+      - name: Save cached libigi2_recomp.a (v10 - Verified Hot-Inline FastMem)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: recomp_cache
-          key: igi2-recomp-v9-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v10-${{ hashFiles('igi2.exe') }}
 
       - name: Verify recomp_cache
         run: |
