@@ -148,18 +148,22 @@ static int is_stack_page(uint32_t idx) {
     return (idx >= IGI2_STACK_PAGE_MIN && idx <= IGI2_STACK_PAGE_MAX);
 }
 
-static uint8_t *alloc_1mb_zero_page(uint8_t *out_is_lv2) {
+static uint8_t *alloc_1mb_raw_page(uint8_t *out_is_lv2) {
 #ifdef __lv2ppu__
     sys_mem_addr_t addr = 0;
     if (sys_memory_allocate(GUEST_PAGE_SIZE, SYS_MEMORY_PAGE_SIZE_1M, &addr) == 0 && addr != 0) {
-        uint8_t *p = (uint8_t *)(uintptr_t)addr;
-        memset(p, 0, GUEST_PAGE_SIZE);
         if (out_is_lv2) *out_is_lv2 = 1u;
-        return p;
+        return (uint8_t *)(uintptr_t)addr;
     }
 #endif
     if (out_is_lv2) *out_is_lv2 = 0u;
-    return (uint8_t *)calloc(1u, GUEST_PAGE_SIZE);
+    return (uint8_t *)malloc(GUEST_PAGE_SIZE);
+}
+
+static uint8_t *alloc_1mb_zero_page(uint8_t *out_is_lv2) {
+    uint8_t *p = alloc_1mb_raw_page(out_is_lv2);
+    if (p) memset(p, 0, GUEST_PAGE_SIZE);
+    return p;
 }
 
 static void free_1mb_page(uint32_t idx) {
@@ -264,7 +268,7 @@ static int restore_vram_into(uint32_t idx, uint8_t *p) {
     if (vslot < 0 || (uint32_t)vslot >= IGI2_VRAM_SWAP_SLOTS || !g_vram_slots[vslot]) return 0;
 
 #ifdef __lv2ppu__
-    cellSysutilCheckCallback();
+    if ((g_mem_vram_in_win & 15u) == 0u) cellSysutilCheckCallback();
 #endif
     uint64_t t0 = mem_now_us();
     copy_1mb_fast(p, g_vram_slots[vslot]);
@@ -371,6 +375,7 @@ static int try_zram_compress(uint32_t idx, const uint8_t *p) {
             }
             uint32_t lcnt = i - lit_start;
             if (out + 1u + lcnt * 2u > max_u32) return 0;
+            if (i >= 4096u && out > (i * 15u) / 8u) return 0; /* Early bailout on dense/incompressible page */
             g_zram_scratch[out++] = lcnt;
             for (uint32_t k = 0u; k < lcnt; k++) {
                 uint64_t lv = q[lit_start + k];
@@ -433,7 +438,7 @@ static int swap_out_lru_page_inner(uint32_t keep_page) {
      * g_page_ref[idx] is set to 1 on every igi2_rd32/wr32 and page fault.
      * Hot active pages (0x007..0x0C5 engine/.bss AND 0x1DF..0x1FF mission)
      * get a second chance and stay in RAM, while genuinely cold pages are evicted. */
-    for (uint32_t steps = 0u; steps < (IGI2_VM_PAGES * 2u); steps++) {
+    for (uint32_t steps = 0u; steps < (IGI2_VM_PAGES * 4u); steps++) {
         uint32_t idx = g_clock_hand;
         g_clock_hand++;
         if (g_clock_hand >= IGI2_VM_PAGES) g_clock_hand = 1u;
@@ -445,7 +450,7 @@ static int swap_out_lru_page_inner(uint32_t keep_page) {
         if (!g_guest_pages[idx]) continue;
 
         if (g_page_ref[idx] != 0u) {
-            g_page_ref[idx] = 0u;                   /* second chance */
+            g_page_ref[idx]--;                      /* multi-chance heat decay */
             continue;
         }
         best_idx = idx;
@@ -465,7 +470,7 @@ static int swap_out_lru_page_inner(uint32_t keep_page) {
     }
 
 #ifdef __lv2ppu__
-    cellSysutilCheckCallback();
+    if ((g_vram_outs_total & 15u) == 0u) cellSysutilCheckCallback();
 #endif
 
     /* Tier-0: Fast in-RAM 64-bit Qword-RLE ZRAM (~1ms restore vs ~49ms VRAM_IN!) */
@@ -860,20 +865,21 @@ uint8_t *guest_page_fault(uint32_t page_idx) {
         return get_guard_page();
     }
 
-    /* 3. Allocate 1 MB LV2 page; if LV2 refuses, auto-shrink soft cap by 2 MB + reclaim/swap */
+    /* 3. Allocate 1 MB LV2 page (skip 1MB memset(0) when full ZRAM/VRAM/HDD restore will overwrite it) */
+    int full_restore = (g_zram[page_idx].data != NULL) || (g_page_vram_slot[page_idx] >= 0) || (g_page_swap_slot[page_idx] >= 0);
     uint8_t is_lv2 = 0u;
-    uint8_t *p = alloc_1mb_zero_page(&is_lv2);
+    uint8_t *p = full_restore ? alloc_1mb_raw_page(&is_lv2) : alloc_1mb_zero_page(&is_lv2);
     if (!p) {
         if (g_soft_cap_mb > 140u && g_committed_pages > 140u) {
             g_soft_cap_mb = (g_committed_pages > 2u) ? (g_committed_pages - 2u) : 140u;
             igi2_logf("MEM", "AUTO_CAP: LV2 tight -> lowered soft cap to %u MB", (unsigned)g_soft_cap_mb);
         }
         guest_mem_reclaim_pages(page_idx, 1);
-        p = alloc_1mb_zero_page(&is_lv2);
+        p = full_restore ? alloc_1mb_raw_page(&is_lv2) : alloc_1mb_zero_page(&is_lv2);
     }
     for (int tries = 0; !p && tries < 4; tries++) {
         if (!swap_out_lru_page(page_idx)) break;
-        p = alloc_1mb_zero_page(&is_lv2);
+        p = full_restore ? alloc_1mb_raw_page(&is_lv2) : alloc_1mb_zero_page(&is_lv2);
     }
     if (!p) {
         if (g_oom_logged < 8u) {
@@ -885,18 +891,23 @@ uint8_t *guest_page_fault(uint32_t page_idx) {
     }
 
     /* 4. Transparently restore ZRAM, VRAM-swapped, HDD-swapped, or sparse-compressed contents */
+    int did_restore = 0;
     if (g_zram[page_idx].data) {
-        restore_zram_into(page_idx, p);
+        did_restore = restore_zram_into(page_idx, p);
     } else if (g_page_vram_slot[page_idx] >= 0) {
-        restore_vram_into(page_idx, p);
+        did_restore = restore_vram_into(page_idx, p);
     } else if (g_page_swap_slot[page_idx] >= 0) {
-        restore_swap_into(page_idx, p);
+        did_restore = restore_swap_into(page_idx, p);
     } else if (g_sparse[page_idx].count > 0u) {
         restore_sparse_into(page_idx, p);
+    }
+    if (full_restore && !did_restore) {
+        memset(p, 0, GUEST_PAGE_SIZE);
     }
 
     g_guest_pages[page_idx] = p;
     g_page_is_lv2[page_idx] = is_lv2;
+    g_page_ref[page_idx]    = did_restore ? 3u : 1u;
     g_committed_pages++;
     if ((g_committed_pages & 15u) == 0u && g_vram_outs_total == 0u && g_swap_outs_total == 0u) {
         igi2_logf("MEM", "committed=%u MB / %u MB (last_page=0x%03X comp=%u heap=0x%08X..0x%08X)",
@@ -1036,7 +1047,7 @@ static inline void gm_le32_wr(uint8_t *p, uint32_t v) {
 }
 
 /* Cold slow paths kept noinline so hot igi2_rd/wr compile as zero-stack-frame leaf functions! */
-static __attribute__((noinline, cold)) uint8_t igi2_rd8_slow(uint32_t addr) {
+__attribute__((noinline, cold)) uint8_t igi2_rd8_slow(uint32_t addr) {
     uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
     uint32_t off = addr & GUEST_PAGE_MASK;
     if (g_zram[idx].data != NULL || g_page_vram_slot[idx] >= 0 || g_page_swap_slot[idx] >= 0) {
@@ -1047,7 +1058,7 @@ static __attribute__((noinline, cold)) uint8_t igi2_rd8_slow(uint32_t addr) {
     return 0u;
 }
 
-static __attribute__((noinline, cold)) uint16_t igi2_rd16_slow(uint32_t addr) {
+__attribute__((noinline, cold)) uint16_t igi2_rd16_slow(uint32_t addr) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     if (off <= GUEST_PAGE_SIZE - 2u) {
         uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
@@ -1060,7 +1071,7 @@ static __attribute__((noinline, cold)) uint16_t igi2_rd16_slow(uint32_t addr) {
     return (uint16_t)igi2_rd8(addr) | ((uint16_t)igi2_rd8(addr + 1u) << 8);
 }
 
-static __attribute__((noinline, cold)) uint32_t igi2_rd32_slow(uint32_t addr) {
+__attribute__((noinline, cold)) uint32_t igi2_rd32_slow(uint32_t addr) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     if (off <= GUEST_PAGE_SIZE - 4u) {
         uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
@@ -1076,13 +1087,13 @@ static __attribute__((noinline, cold)) uint32_t igi2_rd32_slow(uint32_t addr) {
            ((uint32_t)igi2_rd8(addr + 3u) << 24);
 }
 
-static __attribute__((noinline, cold)) uint64_t igi2_rd64_slow(uint32_t addr) {
+__attribute__((noinline, cold)) uint64_t igi2_rd64_slow(uint32_t addr) {
     uint64_t lo = (uint64_t)igi2_rd32(addr);
     uint64_t hi = (uint64_t)igi2_rd32(addr + 4u);
     return lo | (hi << 32);
 }
 
-static __attribute__((noinline, cold)) void igi2_wr8_slow(uint32_t addr, uint8_t val) {
+__attribute__((noinline, cold)) void igi2_wr8_slow(uint32_t addr, uint8_t val) {
     uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
     if (val == 0u && g_sparse[idx].count == 0u && g_zram[idx].data == NULL &&
         g_page_vram_slot[idx] < 0 && g_page_swap_slot[idx] < 0) {
@@ -1092,7 +1103,7 @@ static __attribute__((noinline, cold)) void igi2_wr8_slow(uint32_t addr, uint8_t
     if (p) p[addr & GUEST_PAGE_MASK] = val;
 }
 
-static __attribute__((noinline, cold)) void igi2_wr16_slow(uint32_t addr, uint16_t val) {
+__attribute__((noinline, cold)) void igi2_wr16_slow(uint32_t addr, uint16_t val) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     if (off <= GUEST_PAGE_SIZE - 2u) {
         uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
@@ -1108,7 +1119,7 @@ static __attribute__((noinline, cold)) void igi2_wr16_slow(uint32_t addr, uint16
     igi2_wr8(addr + 1u, (uint8_t)((val >> 8) & 0xFFu));
 }
 
-static __attribute__((noinline, cold)) void igi2_wr32_slow(uint32_t addr, uint32_t val) {
+__attribute__((noinline, cold)) void igi2_wr32_slow(uint32_t addr, uint32_t val) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     if (off <= GUEST_PAGE_SIZE - 4u) {
         uint32_t idx = (addr >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
@@ -1126,7 +1137,7 @@ static __attribute__((noinline, cold)) void igi2_wr32_slow(uint32_t addr, uint32
     igi2_wr8(addr + 3u, (uint8_t)((val >> 24) & 0xFFu));
 }
 
-static __attribute__((noinline, cold)) void igi2_wr64_slow(uint32_t addr, uint64_t val) {
+__attribute__((noinline, cold)) void igi2_wr64_slow(uint32_t addr, uint64_t val) {
     igi2_wr32(addr,      (uint32_t)(val & 0xFFFFFFFFULL));
     igi2_wr32(addr + 4u, (uint32_t)(val >> 32));
 }
