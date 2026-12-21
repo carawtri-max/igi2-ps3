@@ -20,19 +20,20 @@ jobs:
             python3 -c "import zipfile; z=zipfile.ZipFile('igi2_patch.zip'); z.extractall('.'); print('[PATCH] Applied:', z.namelist())"
           fi
 
-      - name: X-Ray Disasm 0x00579490 & 0x0057A660 (v14b)
+      - name: X-Ray Disasm 0x00579490, 0x0057A660 & 0x005AB030 (v14c)
         run: |
           if ! python3 -c "import capstone, pefile" 2>/dev/null; then
-            python3 -m pip install --break-system-packages -q capstone pefile 2>/dev/null || python3 -m pip install -q capstone pefile
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-pip
+            python3 -m pip install --break-system-packages -q capstone pefile || python3 -m pip install -q capstone pefile
           fi
           python3 - << 'PYDUMP'
           import pefile, capstone
           pe = pefile.PE("igi2.exe")
           ib = pe.OPTIONAL_HEADER.ImageBase
           md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
-          def va_to_bytes(va, size=0x1200):
-              rva = va - ib
-              return pe.get_data(rva, size)
+          def va_to_bytes(va, size=0x1800):
+              return pe.get_data(va - ib, size)
           def dump_fn(start_va, max_insns=260):
               data = va_to_bytes(start_va, 0x1800)
               max_tgt = start_va
@@ -43,12 +44,12 @@ jobs:
                   print(f"0x{ins.address:08X}: {ins.mnemonic} {ins.op_str}")
                   n += 1
                   if ins.mnemonic.startswith("j") or ins.mnemonic == "call":
-                      s = ins.op_str.strip()
-                      if s.startswith("0x"):
+                      op = ins.op_str.strip()
+                      if op.startswith("0x"):
                           try:
-                              tgt = int(s, 16)
+                              tgt = int(op, 16)
                               if ins.mnemonic == "call":
-                                  callees.append(f"0x{tgt:08X}")
+                                  callees.append(tgt)
                               elif start_va <= tgt < start_va + 0x1800 and tgt > max_tgt:
                                   max_tgt = tgt
                           except ValueError:
@@ -58,11 +59,16 @@ jobs:
                   if n >= max_insns:
                       print("... (truncated at max_insns)")
                       break
-              print(f"CALLEES 0x{start_va:08X}:", sorted(set(callees)))
-          print("=== DUMP_579490_START ===")
+              uniq = sorted(set(callees))
+              print(f"CALLEES 0x{start_va:08X}:", [f"0x{x:08X}" for x in uniq])
+              return uniq
+          print("===" + " XRAY_START ===")
           dump_fn(0x00579490, 260)
-          dump_fn(0x0057A660, 260)
-          print("=== DUMP_END ===")
+          c2 = dump_fn(0x0057A660, 260)
+          dump_fn(0x005AB030, 180)
+          for tgt in c2[:6]:
+              dump_fn(tgt, 120)
+          print("===" + " XRAY_END ===")
           PYDUMP
 
       - name: Restore cached libigi2_recomp.a (v14 - Direct-Callee Pinpoint Profiler + Hot-Inline)
