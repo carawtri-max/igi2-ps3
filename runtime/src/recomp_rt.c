@@ -158,7 +158,7 @@ extern uint8_t *guest_page_fault(uint32_t page_idx);
 /* ---- Zero-Overhead Single-Frame CPU Hotspot Profiler ([PROF]) ---- */
 #define PROF_TAB_SIZE 1024u
 #define PROF_TAB_MASK (PROF_TAB_SIZE - 1u)
-#define PROF_STK_MAX  64
+#define PROF_STK_MAX  256
 
 typedef struct ProfEntry {
     uint32_t    key;
@@ -174,7 +174,8 @@ typedef struct ProfFrame {
     uint64_t child_tb;
 } ProfFrame;
 
-static int       g_prof_active = 0;
+int              igi2_prof_active = 0;
+#define g_prof_active igi2_prof_active
 static uint32_t  g_prof_reports = 0;
 static uint32_t  g_present_count = 0;
 static uint32_t  g_last_prof_present = 0;
@@ -242,6 +243,14 @@ static inline void prof_pop(int sp) {
     }
 }
 
+int igi2_prof_enter_fn(uint32_t va) {
+    return prof_push(va, NULL);
+}
+
+void igi2_prof_exit_fn(int sp) {
+    prof_pop(sp);
+}
+
 static void prof_on_present(void) {
     uint64_t now_ns = ps3_get_qpc();
     g_present_count++;
@@ -294,7 +303,7 @@ static void prof_on_present(void) {
         /* Print top 12 hotspots by self time */
         int used[PROF_TAB_SIZE];
         memset(used, 0, sizeof(used));
-        for (int rank = 0; rank < 12; rank++) {
+        for (int rank = 0; rank < 20; rank++) {
             int best = -1;
             uint64_t best_tb = 0u;
             for (uint32_t i = 0; i < PROF_TAB_SIZE; i++) {
@@ -338,7 +347,7 @@ static void prof_on_present(void) {
         }
         /* Also print top 6 hotspots by inclusive time (call tree roots) */
         memset(used, 0, sizeof(used));
-        for (int rank = 0; rank < 6; rank++) {
+        for (int rank = 0; rank < 10; rank++) {
             int best = -1;
             uint64_t best_tb = 0u;
             for (uint32_t i = 0; i < PROF_TAB_SIZE; i++) {
