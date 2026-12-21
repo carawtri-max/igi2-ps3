@@ -414,10 +414,11 @@ static int mp3_decode_next_frame(MssMp3State *st, FILE *fp, uint32_t file_base, 
     return 0;
 }
 
-static void mp3_mix_frames(MssMp3State *st, FILE *fp, uint32_t file_base, uint32_t guest_va,
-                           int32_t *loop_count, volatile uint32_t *status,
-                           double *out_pos_frames, uint32_t *out_rate,
-                           float gl, float gr, float *out_lr, uint32_t frames) {
+static float mp3_mix_frames(MssMp3State *st, FILE *fp, uint32_t file_base, uint32_t guest_va,
+                            int32_t *loop_count, volatile uint32_t *status,
+                            double *out_pos_frames, uint32_t *out_rate,
+                            float gl, float gr, float *out_lr, uint32_t frames) {
+    float vpeak = 0.0f;
     for (uint32_t f = 0; f < frames; f++) {
         while (st->pcm_frames == 0u || (uint32_t)st->pcm_pos >= st->pcm_frames) {
             double overflow = (st->pcm_frames > 0u) ? (st->pcm_pos - (double)st->pcm_frames) : 0.0;
@@ -428,12 +429,12 @@ static void mp3_mix_frames(MssMp3State *st, FILE *fp, uint32_t file_base, uint32
                     if (out_pos_frames) *out_pos_frames = 0.0;
                     if (!mp3_decode_next_frame(st, fp, file_base, guest_va)) {
                         *status = MSS_SMP_DONE;
-                        return;
+                        return vpeak;
                     }
                     overflow = 0.0;
                 } else {
                     *status = MSS_SMP_DONE;
-                    return;
+                    return vpeak;
                 }
             }
             if (overflow > 0.0 && overflow < (double)st->pcm_frames) {
@@ -456,12 +457,18 @@ static void mp3_mix_frames(MssMp3State *st, FILE *fp, uint32_t file_base, uint32
         }
         float sl = l0 + (l1 - l0) * frac;
         float sr = r0 + (r1 - r0) * frac;
-        out_lr[f * 2u]     += sl * gl;
-        out_lr[f * 2u + 1] += sr * gr;
+        float ol = sl * gl, or_ = sr * gr;
+        out_lr[f * 2u]     += ol;
+        out_lr[f * 2u + 1] += or_;
+        float al = (ol < 0.0f) ? -ol : ol;
+        float ar = (or_ < 0.0f) ? -or_ : or_;
+        if (al > vpeak) vpeak = al;
+        if (ar > vpeak) vpeak = ar;
         double step = (double)(st->pcm_hz ? st->pcm_hz : 44100u) / (double)MSS_MIX_RATE;
         st->pcm_pos += step;
         if (out_pos_frames) *out_pos_frames += step;
     }
+    return vpeak;
 }
 #endif
 
@@ -627,8 +634,8 @@ static void set_vol_pan_raw(MssVoice *v, uint32_t raw_vol, uint32_t raw_pan) {
  * true 0.0 stays silent and 1.0 stays bounded). */
 static float mss_music_gain(float g) {
     if (g <= 0.0005f) return 0.0f;
-    if (g >= 1.0f)    return 0.90f;
-    return sqrtf(g) * 0.90f;
+    if (g >= 1.0f)    return 1.00f;
+    return sqrtf(g);
 }
 
 /* Parse an in-memory RIFF/WAVE file image in guest RAM; handles PCM (1) and IMA ADPCM (0x11) */
@@ -909,6 +916,8 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
     if (!g_mss_started) return;
 
     mss_lock();
+    float blk_mus_peak = 0.0f;
+    int   blk_streams  = 0;
 
     for (int pass = 0; pass < 2; pass++) {
         MssVoice *arr = (pass == 0) ? g_v2d : g_v3d;
@@ -933,10 +942,11 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
                 }
                 float mg_l = (!v->is_3d) ? mss_music_gain(gl) : (gl * 0.70f);
                 float mg_r = (!v->is_3d) ? mss_music_gain(gr) : (gr * 0.70f);
-                mp3_mix_frames(v->mp3_st, NULL, 0u, v->guest_addr,
-                               &v->loop_count, &v->status,
-                               &v->pos_frames, &v->rate,
-                               mg_l, mg_r, out_lr, frames);
+                float vp = mp3_mix_frames(v->mp3_st, NULL, 0u, v->guest_addr,
+                                          &v->loop_count, &v->status,
+                                          &v->pos_frames, &v->rate,
+                                          mg_l, mg_r, out_lr, frames);
+                if (!v->is_3d && vp > blk_mus_peak) blk_mus_peak = vp;
                 continue;
             }
 #endif
@@ -996,8 +1006,15 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
                 read_voice_frame(v, idx1, ch, bps, stride, &l1, &r1);
                 float sl = l0 + (l1 - l0) * frac;
                 float sr = r0 + (r1 - r0) * frac;
-                out_lr[f * 2u]     += sl * gl;
-                out_lr[f * 2u + 1] += sr * gr;
+                float ol = sl * gl, or_ = sr * gr;
+                out_lr[f * 2u]     += ol;
+                out_lr[f * 2u + 1] += or_;
+                if (!v->is_3d && v->byte_len >= 200000u) {
+                    float al = (ol < 0.0f) ? -ol : ol;
+                    float ar = (or_ < 0.0f) ? -or_ : or_;
+                    if (al > blk_mus_peak) blk_mus_peak = al;
+                    if (ar > blk_mus_peak) blk_mus_peak = ar;
+                }
                 v->pos_frames += step;
             }
         }
@@ -1008,11 +1025,13 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
         MssStream *s = &g_streams[i];
         if (!s->used || s->status != MSS_SMP_PLAYING || !s->fp) continue;
 #ifdef IGI2_HAS_MINIMP3
+        blk_streams++;
         if (s->mp3_st) {
-            mp3_mix_frames(s->mp3_st, s->fp, s->data_offset, 0u,
-                           &s->loop_count, &s->status,
-                           &s->pos_frames, &s->rate,
-                           mss_music_gain(s->vol_l), mss_music_gain(s->vol_r), out_lr, frames);
+            float vp = mp3_mix_frames(s->mp3_st, s->fp, s->data_offset, 0u,
+                                      &s->loop_count, &s->status,
+                                      &s->pos_frames, &s->rate,
+                                      mss_music_gain(s->vol_l), mss_music_gain(s->vol_r), out_lr, frames);
+            if (vp > blk_mus_peak) blk_mus_peak = vp;
             continue;
         }
 #endif
@@ -1050,6 +1069,8 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
 
     static uint32_t s_live_ticks = 0u;
     static float    s_live_peak = 0.0f;
+    static float    s_live_mus_peak = 0.0f;
+    static int      s_live_streams = 0;
     static int      s_mus_active = 0;
     static uint32_t s_mus_len = 0u;
     static float    s_mus_vol = 0.0f;
@@ -1076,15 +1097,19 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
         if (a_s > blk_peak) blk_peak = a_s;
     }
     if (blk_peak > s_live_peak) s_live_peak = blk_peak;
+    if (blk_mus_peak > s_live_mus_peak) s_live_mus_peak = blk_mus_peak;
+    if (blk_streams > s_live_streams) s_live_streams = blk_streams;
     s_live_ticks++;
     if (s_live_ticks >= 375u) { /* ~2s at 48kHz / 256 samples */
-        if (s_mus_active) {
-            igi2_logf("MSS_LIVE", "playing va=0x%08X len=%u mp3=%d vol=%.2f out_peak=%.4f",
+        if (s_mus_active || s_live_streams > 0) {
+            igi2_logf("MSS_LIVE", "playing va=0x%08X len=%u mp3=%d vol=%.2f mus_peak=%.4f mix_peak=%.4f strm=%d",
                       (unsigned)s_mus_va, (unsigned)s_mus_len, s_mus_mp3,
-                      (double)s_mus_vol, (double)s_live_peak);
+                      (double)s_mus_vol, (double)s_live_mus_peak, (double)s_live_peak, s_live_streams);
         }
         s_live_ticks = 0u;
         s_live_peak = 0.0f;
+        s_live_mus_peak = 0.0f;
+        s_live_streams = 0;
         s_mus_active = 0;
     }
 }
@@ -1377,9 +1402,17 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
                                ? 2u
                                : ((v->fmt == MSS_DIG_MONO_16 || v->fmt == MSS_DIG_STEREO_16) ? 2u : 1u);
             uint32_t stride = ch * bps; if (stride == 0u) stride = 2u;
-            uint32_t tframes = v->host_pcm ? v->host_frames : (v->byte_len / stride);
-            total_ms = (v->rate) ? (uint32_t)(((uint64_t)tframes * 1000u) / v->rate) : 0u;
-            cur_ms   = (v->rate) ? (uint32_t)((v->pos_frames * 1000.0) / (double)v->rate) : 0u;
+            if (v->mp3_st) {
+                /* Estimate MP3 duration at ~128 kbps (16 bytes/ms) so game never stops MP3 music early */
+                total_ms = (v->byte_len >= 16u) ? (v->byte_len / 16u) : 1000u;
+                uint32_t mhz = v->rate ? v->rate : 44100u;
+                cur_ms = (uint32_t)((v->pos_frames * 1000.0) / (double)mhz);
+                if (cur_ms > total_ms) total_ms = cur_ms + 1000u;
+            } else {
+                uint32_t tframes = v->host_pcm ? v->host_frames : (v->byte_len / stride);
+                total_ms = (v->rate) ? (uint32_t)(((uint64_t)tframes * 1000u) / v->rate) : 0u;
+                cur_ms   = (v->rate) ? (uint32_t)((v->pos_frames * 1000.0) / (double)v->rate) : 0u;
+            }
             ok = 1;
         }
         mss_unlock();
