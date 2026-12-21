@@ -189,13 +189,18 @@ typedef struct {
 } D3D8VB;
 
 typedef struct {
-    int      used;
-    uint32_t guest_obj;
-    uint32_t length;
-    uint32_t usage;
-    uint32_t format; /* D3DFMT_INDEX16 or D3DFMT_INDEX32 */
-    uint32_t guest_data;
-    int      refcount;
+    int       used;
+    uint32_t  guest_obj;
+    uint32_t  length;
+    uint32_t  usage;
+    uint32_t  format; /* D3DFMT_INDEX16 or D3DFMT_INDEX32 */
+    uint32_t  guest_data;
+    int       refcount;
+    uint8_t   ib_dirty;
+    uint8_t   ib_dynamic;
+    uint32_t  ib_locks;
+    uint32_t  cache_count;
+    uint16_t *cache_idx;
 } D3D8IB;
 
 typedef struct {
@@ -297,6 +302,9 @@ static uint32_t   g_vb_cache_hits  = 0u;
 static uint32_t   g_vb_cache_fills = 0u;
 static uint32_t   g_vb_cache_miss  = 0u;
 
+#define D3D8_IB_CACHE_MAX_BYTES (4u * 1024u * 1024u)
+static uint32_t   g_ib_cache_bytes = 0u;
+
 static void d3d8_vb_free_cache(D3D8VB *vb) {
     if (vb && vb->cache_verts) {
         uint32_t sz = vb->cache_count * (uint32_t)sizeof(D3D8Vert);
@@ -307,11 +315,65 @@ static void d3d8_vb_free_cache(D3D8VB *vb) {
         vb->cache_count = 0u;
     }
 }
+static void d3d8_ib_free_cache(D3D8IB *ib) {
+    if (ib && ib->cache_idx) {
+        uint32_t sz = ib->cache_count * (uint32_t)sizeof(uint16_t);
+        if (g_ib_cache_bytes >= sz) g_ib_cache_bytes -= sz;
+        else g_ib_cache_bytes = 0u;
+        free(ib->cache_idx);
+        ib->cache_idx = NULL;
+        ib->cache_count = 0u;
+    }
+}
+static inline uint16_t fast_le16(const uint8_t *p);
+static inline uint32_t fast_le32(const uint8_t *p);
+static const uint16_t *d3d8_ib_get_cache(D3D8IB *ib) {
+    if (!ib || ib->ib_dynamic || !ib->guest_data || ib->length < 2u) return NULL;
+    int is32 = (ib->format == D3DFMT_INDEX32);
+    uint32_t count = ib->length / (is32 ? 4u : 2u);
+    if (count == 0u || count > 262144u) return NULL;
+    if (!ib->ib_dirty && ib->cache_idx && ib->cache_count == count) {
+        return ib->cache_idx;
+    }
+    uint32_t need_bytes = count * (uint32_t)sizeof(uint16_t);
+    if (ib->cache_idx && ib->cache_count != count) {
+        d3d8_ib_free_cache(ib);
+    }
+    if (!ib->cache_idx) {
+        if (g_ib_cache_bytes + need_bytes > D3D8_IB_CACHE_MAX_BYTES) return NULL;
+        ib->cache_idx = (uint16_t *)malloc(need_bytes);
+        if (!ib->cache_idx) return NULL;
+        ib->cache_count = count;
+        g_ib_cache_bytes += need_bytes;
+    }
+    uint32_t va = ib->guest_data;
+    uint32_t pg = (va >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
+    uint32_t off = va & GUEST_PAGE_MASK;
+    uint8_t *ptr = g_guest_pages[pg];
+    if (ptr && (off + ib->length) <= GUEST_PAGE_SIZE) {
+        const uint8_t *ip = ptr + off;
+        if (is32) {
+            for (uint32_t i = 0; i < count; i++, ip += 4u)
+                ib->cache_idx[i] = (uint16_t)fast_le32(ip);
+        } else {
+            for (uint32_t i = 0; i < count; i++, ip += 2u)
+                ib->cache_idx[i] = fast_le16(ip);
+        }
+    } else {
+        for (uint32_t i = 0; i < count; i++) {
+            ib->cache_idx[i] = is32 ? (uint16_t)RD32(va + i * 4u)
+                                    : RD16(va + i * 2u);
+        }
+    }
+    ib->ib_dirty = 0u;
+    return ib->cache_idx;
+}
+/* v16: Return raw PPC timebase ticks (zero 64-bit divisions per draw!); ps3_rsx converts once per 2s window */
 static inline uint64_t d3d8_now_us(void) {
 #if defined(__powerpc__) || defined(__powerpc64__) || defined(__PPU__)
     uint64_t tb;
     __asm__ __volatile__ ("mftb %0" : "=r"(tb));
-    return (tb * 10ULL) / 798ULL;
+    return tb;
 #else
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -2479,28 +2541,47 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 }
                 g_d3d8_unp_us += (d3d8_now_us() - ut0);
                 if (vptr) {
-                    if (ni > g_idx_cap) {
-                        uint16_t *nb = (uint16_t *)realloc(g_idx_scratch, (size_t)ni * sizeof(uint16_t));
-                        if (!nb) return D3D_OK;
-                        g_idx_scratch = nb; g_idx_cap = ni;
-                    }
                     D3D8IB *ib = &g_ibs[g_cur_ib];
-                    int is32 = (ib->format == D3DFMT_INDEX32);
-                    uint32_t ib_va = ib->guest_data + a4 * (is32 ? 4u : 2u);
-                    uint32_t ib_bytes = ni * (is32 ? 4u : 2u);
-                    uint32_t ib_pg = (ib_va >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
-                    uint32_t ib_off = ib_va & GUEST_PAGE_MASK;
-                    uint8_t *ib_ptr = g_guest_pages[ib_pg];
-                    if (ib_ptr && (ib_off + ib_bytes) <= GUEST_PAGE_SIZE) {
-                        const uint8_t *ip = ib_ptr + ib_off;
-                        if (is32) {
-                            for (uint32_t i = 0; i < ni; i++, ip += 4u) {
-                                uint32_t raw = fast_le32(ip);
+                    const uint16_t *ic = d3d8_ib_get_cache(ib);
+                    const uint16_t *draw_idx = NULL;
+                    if (ic && (a4 + ni) <= ib->cache_count) {
+                        if (a2 == 0u) {
+                            draw_idx = ic + a4;
+                        } else {
+                            if (ni > g_idx_cap) {
+                                uint16_t *nb = (uint16_t *)realloc(g_idx_scratch, (size_t)ni * sizeof(uint16_t));
+                                if (!nb) return D3D_OK;
+                                g_idx_scratch = nb; g_idx_cap = ni;
+                            }
+                            const uint16_t *src = ic + a4;
+                            for (uint32_t i = 0; i < ni; i++) {
+                                uint32_t raw = (uint32_t)src[i];
                                 uint32_t rel = (raw >= a2) ? (raw - a2) : 0u;
                                 g_idx_scratch[i] = (uint16_t)(rel < a3 ? rel : 0u);
                             }
-                        } else {
-                            if (a2 == 0u) {
+                            draw_idx = g_idx_scratch;
+                        }
+                    } else {
+                        if (ni > g_idx_cap) {
+                            uint16_t *nb = (uint16_t *)realloc(g_idx_scratch, (size_t)ni * sizeof(uint16_t));
+                            if (!nb) return D3D_OK;
+                            g_idx_scratch = nb; g_idx_cap = ni;
+                        }
+                        int is32 = (ib->format == D3DFMT_INDEX32);
+                        uint32_t ib_va = ib->guest_data + a4 * (is32 ? 4u : 2u);
+                        uint32_t ib_bytes = ni * (is32 ? 4u : 2u);
+                        uint32_t ib_pg = (ib_va >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
+                        uint32_t ib_off = ib_va & GUEST_PAGE_MASK;
+                        uint8_t *ib_ptr = g_guest_pages[ib_pg];
+                        if (ib_ptr && (ib_off + ib_bytes) <= GUEST_PAGE_SIZE) {
+                            const uint8_t *ip = ib_ptr + ib_off;
+                            if (is32) {
+                                for (uint32_t i = 0; i < ni; i++, ip += 4u) {
+                                    uint32_t raw = fast_le32(ip);
+                                    uint32_t rel = (raw >= a2) ? (raw - a2) : 0u;
+                                    g_idx_scratch[i] = (uint16_t)(rel < a3 ? rel : 0u);
+                                }
+                            } else if (a2 == 0u) {
                                 for (uint32_t i = 0; i < ni; i++, ip += 2u) {
                                     uint32_t raw = (uint32_t)fast_le16(ip);
                                     g_idx_scratch[i] = (uint16_t)(raw < a3 ? raw : 0u);
@@ -2512,14 +2593,15 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                                     g_idx_scratch[i] = (uint16_t)(rel < a3 ? rel : 0u);
                                 }
                             }
+                        } else {
+                            for (uint32_t i = 0; i < ni; i++) {
+                                uint32_t raw = is32 ? RD32(ib->guest_data + (a4 + i) * 4u)
+                                                    : RD16(ib->guest_data + (a4 + i) * 2u);
+                                uint32_t rel = (raw >= a2) ? (raw - a2) : 0u;
+                                g_idx_scratch[i] = (uint16_t)(rel < a3 ? rel : 0u);
+                            }
                         }
-                    } else {
-                        for (uint32_t i = 0; i < ni; i++) {
-                            uint32_t raw = is32 ? RD32(ib->guest_data + (a4 + i) * 4u)
-                                                : RD16(ib->guest_data + (a4 + i) * 2u);
-                            uint32_t rel = (raw >= a2) ? (raw - a2) : 0u;
-                            g_idx_scratch[i] = (uint16_t)(rel < a3 ? rel : 0u);
-                        }
+                        draw_idx = g_idx_scratch;
                     }
                     {
                         static int s_dip_logged = 0;
@@ -2530,7 +2612,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                         }
                     }
                     if (vptr[0].is_rhw == 0u) update_mvp();
-                    g_backend.on_draw(a1, vptr, a3, g_idx_scratch, ni, &g_st);
+                    g_backend.on_draw(a1, vptr, a3, draw_idx, ni, &g_st);
                 }
             }
             return D3D_OK;
@@ -2805,7 +2887,7 @@ static uint32_t dispatch_vb(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
                 if (!(lflags & 0x10u)) { /* not D3DLOCK_READONLY */
                     g_vbs[id].vb_dirty = 1u;
                     g_vbs[id].vb_locks++;
-                    if (g_vbs[id].vb_locks > 3u) {
+                    if (g_vbs[id].vb_locks > 16u) {
                         g_vbs[id].vb_dynamic = 1u;
                         d3d8_vb_free_cache(&g_vbs[id]);
                     }
@@ -2840,6 +2922,7 @@ static uint32_t dispatch_ib(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
         case 1:  *out_pop = 4u;  return (id >= 0) ? (uint32_t)(++g_ibs[id].refcount) : 1u;
         case 2:  *out_pop = 4u;
             if (id >= 0 && --g_ibs[id].refcount <= 0) {
+                d3d8_ib_free_cache(&g_ibs[id]);
                 if (g_ibs[id].guest_data) { igi2_heap_free(g_ibs[id].guest_data); g_ibs[id].guest_data = 0u; }
                 if (g_ibs[id].guest_obj)  { igi2_heap_free(g_ibs[id].guest_obj);  g_ibs[id].guest_obj  = 0u; }
                 g_ibs[id].used = 0;
@@ -2851,6 +2934,17 @@ static uint32_t dispatch_ib(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
         case 11: /* Lock */
             *out_pop = 20u;
             if (id < 0 || !a3) return D3DERR_INVALIDCALL;
+            {
+                uint32_t lflags = RD32(esp + 20u);
+                if (!(lflags & 0x10u)) { /* not D3DLOCK_READONLY */
+                    g_ibs[id].ib_dirty = 1u;
+                    g_ibs[id].ib_locks++;
+                    if (g_ibs[id].ib_locks > 16u) {
+                        g_ibs[id].ib_dynamic = 1u;
+                        d3d8_ib_free_cache(&g_ibs[id]);
+                    }
+                }
+            }
             WR32(a3, g_ibs[id].guest_data + a1);
             return D3D_OK;
         case 12: *out_pop = 4u;  return D3D_OK;

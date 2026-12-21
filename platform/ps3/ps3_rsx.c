@@ -236,11 +236,12 @@ extern uint64_t g_d3d8_unp_us;
 extern uint64_t g_mem_stall_us;
 extern uint32_t g_mem_vram_in_win;
 extern uint32_t g_mem_hdd_in_win;
+/* v16: Raw PPC timebase ticks (zero 64-bit divisions per draw!); converted once per 2s window */
 static inline uint64_t rsx_now_us(void) {
 #if defined(__powerpc__) || defined(__powerpc64__) || defined(__PPU__)
     uint64_t tb;
     __asm__ __volatile__ ("mftb %0" : "=r"(tb));
-    return (tb * 10ULL) / 798ULL;
+    return tb;
 #else
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -969,11 +970,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                 pack_vertex(&out[v], &verts[v], &pctx);
             }
         }
-        for (uint32_t i = 0; i < draw_verts; i++) {
-            uint16_t vi = indices[i];
-            if (__builtin_expect(vi >= num_verts, 0)) { vi = 0u; g_f_oob_idx++; }
-            idx_out[i] = vi;
-        }
+        memcpy(idx_out, indices, (size_t)draw_verts * sizeof(uint16_t));
     } else if (indices) {
         for (uint32_t i = 0; i < draw_verts; i++) {
             uint16_t vi = indices[i];
@@ -1240,8 +1237,13 @@ static void rsx_on_present(void) {
         uint32_t dpf     = g_diag_draws / (g_diag_win_frames ? g_diag_win_frames : 1u);
         uint32_t tpf     = g_diag_tris  / (g_diag_win_frames ? g_diag_win_frames : 1u);
         uint32_t fdiv    = g_diag_win_frames ? g_diag_win_frames : 1u;
+#if defined(__powerpc__) || defined(__powerpc64__) || defined(__PPU__)
+        uint32_t draw_ms = (uint32_t)((g_diag_draw_us / 79800ULL) / fdiv);
+        uint32_t unp_ms  = (uint32_t)((g_d3d8_unp_us  / 79800ULL) / fdiv);
+#else
         uint32_t draw_ms = (uint32_t)((g_diag_draw_us / 1000ULL) / fdiv);
         uint32_t unp_ms  = (uint32_t)((g_d3d8_unp_us  / 1000ULL) / fdiv);
+#endif
         uint32_t mem_ms  = (uint32_t)((g_mem_stall_us / 1000ULL) / fdiv);
         igi2_logf("PERF",
                   "fps=%u.%u avg=%ums max=%ums draw=%ums unp=%ums mem=%ums(v=%u,h=%u) draws/f=%u tris/f=%u tex=%u | GLITCH dark_tri=%u nan=%u zero_mvp=%u bad_tex=%u neg_w=%u zfix=%u blank_f=%u draw_swing=%u z_fight=%u",

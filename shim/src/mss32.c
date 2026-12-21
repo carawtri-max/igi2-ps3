@@ -593,16 +593,25 @@ static FILE *open_stream_ps3(const char *win_path, char *resolved, size_t max_le
         if (p[0] == '.') p += 2;
         else p++;
     }
-    const char *bases[2] = {
+    const char *bases[6] = {
         "/dev_hdd0/game/IGI200000/USRDIR/pc/",
-        "/dev_hdd0/game/IGI200000/USRDIR/"
+        "/dev_hdd0/game/IGI200000/USRDIR/",
+        "/dev_hdd0/game/IGI200000/USRDIR/pc/LOCAL/",
+        "/dev_hdd0/game/IGI200000/USRDIR/pc/sounds/",
+        "/dev_hdd0/game/IGI200000/USRDIR/pc/sounds/music/",
+        "/dev_hdd0/game/IGI200000/USRDIR/pc/music/"
     };
-    for (int b = 0; b < 2; b++) {
+    const char *bname = p;
+    for (const char *q = p; *q; q++) {
+        if (*q == '/' || *q == '\\') bname = q + 1;
+    }
+    for (int b = 0; b < 6; b++) {
+        const char *rel = (b < 3) ? p : bname;
         for (int cm = 0; cm < 3; cm++) {
             size_t n = (size_t)snprintf(resolved, max_len, "%s", bases[b]);
             int seen_sep = 0;
-            for (size_t i = 0; p[i] && n + 1 < max_len; i++) {
-                char c = (p[i] == '\\') ? '/' : p[i];
+            for (size_t i = 0; rel[i] && n + 1 < max_len; i++) {
+                char c = (rel[i] == '\\') ? '/' : rel[i];
                 if (c == '/') seen_sep = 1;
                 if (cm == 1) c = (char)tolower((unsigned char)c);
                 else if (cm == 2) c = (!seen_sep) ? (char)toupper((unsigned char)c) : (char)tolower((unsigned char)c);
