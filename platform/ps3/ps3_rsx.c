@@ -159,6 +159,7 @@ static u32                 g_fp_offset = 0;
 static rsxFragmentProgram *g_fp2x = NULL;
 static void               *g_fp2x_vram = NULL;
 static u32                 g_fp2x_offset = 0;
+static int                 g_fp2x_is_real = 0;
 static int                 g_c_fp_mode = -1;
 static int                 g_shaders_ready = 0;
 
@@ -486,8 +487,10 @@ static void rsx_init_shaders_and_ring(void) {
                     memcpy(g_fp2x_vram, fp2x_ucode, fp2x_size);
                     rsx_mem_barrier();
                     rsxAddressToOffset(g_fp2x_vram, &g_fp2x_offset);
+                    g_fp2x_is_real = (fp2x_size > fp_size) ? 1 : 0;
                 } else {
                     g_fp2x = NULL;
+                    g_fp2x_is_real = 0;
                 }
             } else {
                 g_fp2x = NULL;
@@ -500,72 +503,89 @@ static void rsx_init_shaders_and_ring(void) {
     }
 }
 
-/* ---- Vertex Pack (2D RHW & 3D MVP -> Clip-Space RsxGpuVert) ---- */
-static inline void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src,
-                               const D3D8StateSnapshot *st, int color_mode) {
-    if (src->is_rhw == 1u) {
-        /* d3d8_unpack_verts already scaled XYZRHW px/py into 1280x720 RSX screen space */
-        dst->x = (src->px / (float)RSX_WIDTH)  * 2.0f - 1.0f;
-        dst->y = 1.0f - (src->py / (float)RSX_HEIGHT) * 2.0f;
-        dst->z = src->pz * 2.0f - 1.0f;
-        dst->w = 1.0f;
-    } else if (src->is_rhw == 2u) {
-        /* Pre-transformed clip-space vertex from D3D8 vs.1.1 shader: (cx, cy, cz, cw) */
+/* ---- Vertex Pack (Hoisted per-draw context -> Clip-Space RsxGpuVert) ---- */
+typedef struct {
+    const float *m;
+    int   color_mode;
+    int   lit_amb;
+    int   use_u1_0;
+    int   use_u1_1;
+    float tf_r, tf_g, tf_b, tf_a;
+    float amb_r, amb_g, amb_b;
+    float c_scale;
+} RsxPackCtx;
+
+static inline void pack_ctx_init(RsxPackCtx *ctx, const D3D8StateSnapshot *st,
+                                 int color_mode, int want_2x) {
+    ctx->m          = st->mat_mvp;
+    ctx->color_mode = color_mode;
+    ctx->lit_amb    = (st->rs[D3DRS_LIGHTING] != 0u) ? 1 : 0;
+    ctx->use_u1_0   = ((st->tss[0][11] & 0x0Fu) == 1u) ? 1 : 0;
+    ctx->use_u1_1   = ((st->tss[1][11] & 0x0Fu) == 1u) ? 1 : 0;
+    uint32_t tf     = st->rs[D3DRS_TEXTUREFACTOR];
+    ctx->tf_a       = (float)((tf >> 24) & 0xFFu) * (1.0f / 255.0f);
+    ctx->tf_r       = (float)((tf >> 16) & 0xFFu) * (1.0f / 255.0f);
+    ctx->tf_g       = (float)((tf >>  8) & 0xFFu) * (1.0f / 255.0f);
+    ctx->tf_b       = (float)(tf & 0xFFu)         * (1.0f / 255.0f);
+    uint32_t amb    = st->rs[D3DRS_AMBIENT];
+    ctx->amb_r      = 0.12f + 0.88f * ((float)((amb >> 16) & 0xFFu) * (1.0f / 255.0f));
+    ctx->amb_g      = 0.12f + 0.88f * ((float)((amb >>  8) & 0xFFu) * (1.0f / 255.0f));
+    ctx->amb_b      = 0.12f + 0.88f * ((float)(amb & 0xFFu)         * (1.0f / 255.0f));
+    /* If real hardware MODULATE2X shader isn't active, lift vertex RGB by 1.8x as safety net */
+    ctx->c_scale    = (want_2x && !g_fp2x_is_real) ? 1.8f : 1.0f;
+}
+
+static inline void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src, const RsxPackCtx *ctx) {
+    if (src->is_rhw == 2u) {
         dst->x = src->px;
         dst->y = src->py;
         dst->z = src->pz * 2.0f - src->rhw;
         dst->w = src->rhw;
-    } else {
-        const float *m = st->mat_mvp;
+    } else if (src->is_rhw == 0u) {
+        const float *m = ctx->m;
         float x = src->px, y = src->py, z = src->pz;
         float cx = x * m[0] + y * m[4] + z * m[8]  + m[12];
         float cy = x * m[1] + y * m[5] + z * m[9]  + m[13];
         float cz = x * m[2] + y * m[6] + z * m[10] + m[14];
         float cw = x * m[3] + y * m[7] + z * m[11] + m[15];
-        /* Remap D3D Z [0, w] -> OpenGL/RSX Z [-w, w] */
         dst->x = cx;
         dst->y = cy;
         dst->z = cz * 2.0f - cw;
         dst->w = cw;
+    } else {
+        dst->x = src->px * (2.0f / (float)RSX_WIDTH) - 1.0f;
+        dst->y = 1.0f - src->py * (2.0f / (float)RSX_HEIGHT);
+        dst->z = src->pz * 2.0f - 1.0f;
+        dst->w = 1.0f;
     }
 
-    if (color_mode == 1) {
-        /* SELECTARG(TEXTURE) — do not tint texture with stale vertex diffuse */
-        dst->r = 1.0f; dst->g = 1.0f; dst->b = 1.0f;
-        dst->a = src->has_diffuse ? ((float)((src->diffuse >> 24) & 0xFFu) * (1.0f / 255.0f)) : 1.0f;
-    } else if (color_mode == 2) {
-        /* D3DTA_TFACTOR */
-        uint32_t tf = st->rs[D3DRS_TEXTUREFACTOR];
-        dst->a = (float)((tf >> 24) & 0xFFu) * (1.0f / 255.0f);
-        dst->r = (float)((tf >> 16) & 0xFFu) * (1.0f / 255.0f);
-        dst->g = (float)((tf >>  8) & 0xFFu) * (1.0f / 255.0f);
-        dst->b = (float)(tf & 0xFFu)         * (1.0f / 255.0f);
+    float r, g, b, a;
+    if (ctx->color_mode == 1) {
+        r = 1.0f; g = 1.0f; b = 1.0f;
+        a = src->has_diffuse ? ((float)((src->diffuse >> 24) & 0xFFu) * (1.0f / 255.0f)) : 1.0f;
+    } else if (ctx->color_mode == 2) {
+        r = ctx->tf_r; g = ctx->tf_g; b = ctx->tf_b; a = ctx->tf_a;
     } else if (src->has_diffuse) {
         uint32_t d = src->diffuse;
-        dst->a = (float)((d >> 24) & 0xFFu) * (1.0f / 255.0f);
-        dst->r = (float)((d >> 16) & 0xFFu) * (1.0f / 255.0f);
-        dst->g = (float)((d >>  8) & 0xFFu) * (1.0f / 255.0f);
-        dst->b = (float)(d & 0xFFu)         * (1.0f / 255.0f);
-    } else if (src->is_rhw != 1u && st->rs[D3DRS_LIGHTING] != 0u) {
-        /* Lit 3D mesh without vertex diffuse: apply D3DRS_AMBIENT with safe 0.32 floor
-         * so night-mission buildings don't glow blinding white and never turn pitch-black */
-        uint32_t amb = st->rs[D3DRS_AMBIENT];
-        float ar = (float)((amb >> 16) & 0xFFu) * (1.0f / 255.0f);
-        float ag = (float)((amb >>  8) & 0xFFu) * (1.0f / 255.0f);
-        float ab = (float)(amb & 0xFFu)         * (1.0f / 255.0f);
-        dst->r = 0.12f + 0.88f * ar;
-        dst->g = 0.12f + 0.88f * ag;
-        dst->b = 0.12f + 0.88f * ab;
-        dst->a = 1.0f;
+        a = (float)((d >> 24) & 0xFFu) * (1.0f / 255.0f);
+        r = (float)((d >> 16) & 0xFFu) * (1.0f / 255.0f);
+        g = (float)((d >>  8) & 0xFFu) * (1.0f / 255.0f);
+        b = (float)(d & 0xFFu)         * (1.0f / 255.0f);
+    } else if (src->is_rhw != 1u && ctx->lit_amb) {
+        r = ctx->amb_r; g = ctx->amb_g; b = ctx->amb_b; a = 1.0f;
     } else {
-        dst->r = 1.0f; dst->g = 1.0f; dst->b = 1.0f; dst->a = 1.0f;
+        r = 1.0f; g = 1.0f; b = 1.0f; a = 1.0f;
     }
-    uint32_t tci0 = st->tss[0][11] & 0x0Fu;
-    uint32_t tci1 = st->tss[1][11] & 0x0Fu;
-    dst->u  = (tci0 == 1u) ? src->u1 : src->u0;
-    dst->v  = (tci0 == 1u) ? src->v1 : src->v0;
-    dst->u1 = (tci1 == 1u) ? src->u1 : src->u0;
-    dst->v1 = (tci1 == 1u) ? src->v1 : src->v0;
+    if (ctx->c_scale > 1.0f) {
+        r *= ctx->c_scale; if (r > 1.0f) r = 1.0f;
+        g *= ctx->c_scale; if (g > 1.0f) g = 1.0f;
+        b *= ctx->c_scale; if (b > 1.0f) b = 1.0f;
+    }
+    dst->r = r; dst->g = g; dst->b = b; dst->a = a;
+    dst->u  = ctx->use_u1_0 ? src->u1 : src->u0;
+    dst->v  = ctx->use_u1_0 ? src->v1 : src->v0;
+    dst->u1 = ctx->use_u1_1 ? src->u1 : src->u0;
+    dst->v1 = ctx->use_u1_1 ? src->v1 : src->v0;
 }
 
 /* ---- Backend Callbacks ---- */
@@ -887,10 +907,14 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     const gcmTexture *tex  = use_tex0 ? &g_rsx_texs[t0].gcm_tex : &g_white_tex.gcm_tex;
     const gcmTexture *tex1 = use_tex1 ? &g_rsx_texs[t1].gcm_tex : &g_white_tex.gcm_tex;
 
+    int want_2x = (cop0 == 5u || cop1 == 5u || cop0 == 6u || cop1 == 6u) ? 1 : 0;
+    RsxPackCtx pctx;
+    pack_ctx_init(&pctx, st, color_mode, want_2x);
+
     /* Native indexed path: pack unique vertices ONCE directly to VRAM + stream 16-bit index buffer */
     if (use_indexed) {
         for (uint32_t v = 0; v < num_verts; v++) {
-            pack_vertex(&out[v], &verts[v], st, color_mode);
+            pack_vertex(&out[v], &verts[v], &pctx);
         }
         for (uint32_t i = 0; i < draw_verts; i++) {
             uint16_t vi = indices[i];
@@ -901,19 +925,19 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         for (uint32_t i = 0; i < draw_verts; i++) {
             uint16_t vi = indices[i];
             if (vi >= num_verts) vi = 0u;
-            pack_vertex(&out[i], &verts[vi], st, color_mode);
+            pack_vertex(&out[i], &verts[vi], &pctx);
         }
     } else {
         for (uint32_t i = 0; i < draw_verts; i++) {
-            pack_vertex(&out[i], &verts[i], st, color_mode);
+            pack_vertex(&out[i], &verts[i], &pctx);
         }
     }
 
     /* Switch between 1x FP and MODULATE2X FP (fixes dark terrain/buildings on Stage 0/1 MODULATE2X) */
-    int want_2x = (g_fp2x && (cop0 == 5u || cop1 == 5u || cop0 == 6u || cop1 == 6u)) ? 1 : 0;
-    if (want_2x != g_c_fp_mode) {
-        g_c_fp_mode = want_2x;
-        if (want_2x) {
+    int hw_2x = (g_fp2x && g_fp2x_is_real && want_2x) ? 1 : 0;
+    if (hw_2x != g_c_fp_mode) {
+        g_c_fp_mode = hw_2x;
+        if (hw_2x) {
             rsxLoadFragmentProgramLocation(g_ctx, g_fp2x, g_fp2x_offset, GCM_LOCATION_RSX);
         } else {
             rsxLoadFragmentProgramLocation(g_ctx, g_fp, g_fp_offset, GCM_LOCATION_RSX);
