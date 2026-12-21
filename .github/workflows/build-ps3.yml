@@ -14,136 +14,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: X-Ray Hot Functions (00554740 + 005AB030)
-        run: |
-          set -e
-          if ! python3 -c "import capstone, pefile" 2>/dev/null; then
-            DEBIAN_FRONTEND=noninteractive apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-pip git
-            python3 -m pip install --break-system-packages capstone pefile || python3 -m pip install capstone pefile
-          fi
-          rm -rf /tmp/igi-recomp-xray /tmp/xray_out
-          git clone --depth 1 https://github.com/HenryKun55/igi-recomp.git /tmp/igi-recomp-xray
-          python3 - << 'PYPATCH'
-          ap = "/tmp/igi-recomp-xray/tools/recomp/analyze.py"
-          asrc = open(ap).read()
-          old_a = "return self.md.reg_name(a)[-2:] == self.md.reg_name(b)[-2:]"
-          new_a = "na, nb = self.md.reg_name(a), self.md.reg_name(b)\n        return bool(na and nb and na[-2:] == nb[-2:])"
-          if old_a in asrc:
-              open(ap, "w").write(asrc.replace(old_a, new_a, 1))
-          gp = "/tmp/igi-recomp-xray/tools/recomp/gen.py"
-          gsrc = open(gp).read()
-          for old_s, new_s in [
-              ("self.tick_mem, self.tick_imm, self.tick_slots = tick_rate.build(self.an)",
-               "self.tick_mem, self.tick_imm, self.tick_slots = {}, {}, {}"),
-              ("self.probes = ", "self.probes = set() # "),
-              ("self.hle = ", "self.hle = {} # "),
-          ]:
-              if old_s in gsrc:
-                  gsrc = gsrc.replace(old_s, new_s, 1)
-          open(gp, "w").write(gsrc)
-          PYPATCH
-          mkdir -p /tmp/xray_out
-          python3 /tmp/igi-recomp-xray/tools/recomp/gen.py igi2.exe /tmp/xray_out >/dev/null
-          python3 - << 'PYXRAY'
-          import collections, glob, re, pefile
-
-          TARGETS = ["554740", "5AB030", "468D90", "4C3540", "5BC940"]
-          any_def_re = re.compile(
-              r'^[^\s#/][^\n;]*?\b([A-Za-z_][A-Za-z0-9_]*?([0-9A-Fa-f]{6,8}))\s*\([^;\n]*\)'
-          )
-          call_re = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*?[0-9A-Fa-f]{6,8})\s*\(')
-          hex_re = re.compile(r'0x00([67][0-9A-Fa-f]{5})u?\b')
-
-          def norm6(hx):
-              hx = hx.upper()
-              return hx[2:] if (len(hx) == 8 and hx.startswith("00")) else hx[-6:]
-
-          # Load PE for string lookup
-          pe = pefile.PE("igi2.exe", fast_load=True)
-          img_base = pe.OPTIONAL_HEADER.ImageBase
-          def read_cstr(va):
-              rva = va - img_base
-              try:
-                  raw = pe.get_data(rva, 64)
-              except Exception:
-                  return None
-              nul = raw.find(b'\x00')
-              if nul < 3:
-                  return None
-              chunk = raw[:nul]
-              if all(32 <= b < 127 for b in chunk):
-                  return chunk.decode("ascii", errors="ignore")
-              return None
-
-          fn_lines = {}
-          addr_to_fn = {}
-          for path in sorted(glob.glob("/tmp/xray_out/funcs_*.c")):
-              lines = open(path, errors="ignore").read().splitlines()
-              cur = None
-              buf = []
-              for idx, ln in enumerate(lines):
-                  if cur is None:
-                      m = any_def_re.match(ln)
-                      if m and (';' not in ln):
-                          has_b = ('{' in ln) or (idx + 1 < len(lines) and '{' in lines[idx + 1])
-                          if has_b:
-                              cur = m.group(1)
-                              addr_to_fn.setdefault(norm6(m.group(2)), cur)
-                              buf = [ln]
-                  else:
-                      buf.append(ln)
-                      if ln.startswith('}'):
-                          fn_lines[cur] = buf
-                          cur = None
-                          buf = []
-              if cur is not None:
-                  fn_lines[cur] = buf
-
-          print("=== XRAY START ===")
-          for a6 in TARGETS:
-              fn = addr_to_fn.get(a6)
-              if not fn:
-                  print(f"[XRAY] {a6}: NOT FOUND")
-                  continue
-              lines = fn_lines[fn]
-              body = "\n".join(lines)
-              callees = collections.Counter(
-                  m.group(1) for m in call_re.finditer(body)
-                  if m.group(1) != fn and m.group(1) in fn_lines
-              )
-              mem_ops = len(re.findall(r'\b[GP](?:RD|WR)(?:8|16|32|64|F32|F64)\b', body))
-              flt_ops = len(re.findall(r'\b[GP](?:RD|WR)F(?:32|64)\b', body))
-              icalls = len(re.findall(r'\b(?:rt_icall|icall)\b', body))
-              strs = []
-              for hm in hex_re.finditer(body):
-                  st = read_cstr(int("00" + hm.group(1), 16))
-                  if st and st not in strs:
-                      strs.append(st)
-              cal_desc = ", ".join(f"{k}(x{v},{len(fn_lines[k])}L)" for k, v in callees.most_common(12))
-              print(f"[XRAY] {fn} lines={len(lines)} mem={mem_ops} flt={flt_ops} icall={icalls}")
-              print(f"  callees: {cal_desc}")
-              if strs:
-                  print(f"  strings: {strs[:8]}")
-
-          for a6, lim in [("554740", 140), ("5AB030", 100)]:
-              fn = addr_to_fn.get(a6)
-              if not fn:
-                  continue
-              lines = fn_lines[fn]
-              print(f"--- CODE {fn} (showing {min(len(lines), lim)}/{len(lines)} lines) ---")
-              for ln in lines[:lim]:
-                  print(ln)
-          print("=== XRAY END ===")
-          PYXRAY
-          rm -rf /tmp/igi-recomp-xray /tmp/xray_out
-
-      - name: Restore cached libigi2_recomp.a (v12 - Call-Graph BFS Hot-Inline + Cell Tune)
+      - name: Restore cached libigi2_recomp.a (v14 - Direct-Callee Pinpoint Profiler + Hot-Inline)
         uses: actions/cache/restore@v4
         id: recomp-cache
         with:
           path: recomp_cache
-          key: igi2-recomp-v12-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v14-${{ hashFiles('igi2.exe') }}
 
       - name: Build libigi2_recomp.a (v11 Per-Function Hot-Inline FastMem)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
@@ -535,6 +411,16 @@ jobs:
           #undef rt_rep_stos
           #define rt_rep_movs(m, df, cx, si, di, sz) igi2_rep_movs((m), (df), (cx), (si), (di), (sz))
           #define rt_rep_stos(m, df, cx, di, ax, sz) igi2_rep_stos((m), (df), (cx), (di), (ax), (sz))
+          /* v14: Zero-overhead direct-callee scoped profiler (active on 5 frames only) */
+          extern int  igi2_prof_active;
+          extern int  igi2_prof_enter_fn(uint32_t va);
+          extern void igi2_prof_exit_fn(int sp);
+          static inline void igi2_prof_cleanup(int *sp) {
+              if (__builtin_expect(*sp >= 0, 0)) igi2_prof_exit_fn(*sp);
+          }
+          #define IGI2_PROF_SCOPE(va) \
+              int _igi2_psp __attribute__((cleanup(igi2_prof_cleanup))) = \
+                  __builtin_expect(igi2_prof_active, 0) ? igi2_prof_enter_fn((uint32_t)(va)) : -1
           #endif /* IGI2_PS3_MEM_OVERRIDE */
           EOF
 
@@ -690,25 +576,77 @@ jobs:
               '#define PWRF64(p,v) igi2_wrf64(IGI2_P2A(p), (double)(v))\n'
           )
 
-          # Pass 3: Wrap ONLY hot_set functions in place
+          # Pass 2b (v14): Direct-Callee Pinpoint Profiler BFS from 554740 & 5AB030 (depth 1..3)
+          PROF_SEEDS = ["554740", "5AB030"]
+          MAX_PROF_DEPTH = 3
+          MAX_PROF_FNS = 80
+          prof_set = {}
+          pq = collections.deque()
+          p_seen = set()
+          for a6 in PROF_SEEDS:
+              fn = addr_to_fn.get(a6)
+              if fn:
+                  p_seen.add(fn)
+                  pq.append((fn, 0))
+          while pq and len(prof_set) < MAX_PROF_FNS:
+              fn, depth = pq.popleft()
+              if depth >= MAX_PROF_DEPTH:
+                  continue
+              body = fn_bodies.get(fn, "")
+              for m in call_re.finditer(body):
+                  callee = m.group(1)
+                  if callee != fn and callee in fn_bodies and callee not in p_seen:
+                      p_seen.add(callee)
+                      hm = re.search(r'([0-9A-Fa-f]{6,8})$', callee)
+                      if hm:
+                          prof_set[callee] = int(norm_addr6(hm.group(1)), 16)
+                      pq.append((callee, depth + 1))
+                      if len(prof_set) >= MAX_PROF_FNS:
+                          break
+          print(f"[PROF_HOOK] Direct callees under 554740/5AB030 selected: {len(prof_set)} (cap={MAX_PROF_FNS})")
+
+          # Pass 3: Wrap hot_set with -O3 FastMem AND inject IGI2_PROF_SCOPE into prof_set
           patched_count = 0
+          prof_patched = 0
           for path in files:
               lines = open(path, errors="ignore").read().splitlines(keepends=True)
               out = []
               in_hot = False
+              pending_prof_va = None
               changed = False
               for idx, ln in enumerate(lines):
+                  if pending_prof_va is not None:
+                      out.append(ln)
+                      if '{' in ln:
+                          out.append(f"    IGI2_PROF_SCOPE(0x{pending_prof_va:08X}u);\n")
+                          pending_prof_va = None
+                          prof_patched += 1
+                          changed = True
+                      continue
                   if not in_hot:
                       m = any_def_re.match(ln)
-                      if m and (';' not in ln) and (m.group(1) in hot_set):
-                          has_brace = ('{' in ln) or (idx + 1 < len(lines) and '{' in lines[idx + 1])
-                          if has_brace:
-                              out.append(HOT_BEGIN)
-                              out.append(ln)
-                              in_hot = True
-                              changed = True
-                              patched_count += 1
-                              continue
+                      if m and (';' not in ln):
+                          fn_name = m.group(1)
+                          is_h = fn_name in hot_set
+                          is_p = fn_name in prof_set
+                          if is_h or is_p:
+                              has_brace = ('{' in ln) or (idx + 1 < len(lines) and '{' in lines[idx + 1])
+                              if has_brace:
+                                  if is_h:
+                                      out.append(HOT_BEGIN)
+                                      in_hot = True
+                                      patched_count += 1
+                                      changed = True
+                                  out.append(ln)
+                                  if is_p:
+                                      va = prof_set[fn_name]
+                                      if '{' in ln:
+                                          out.append(f"    IGI2_PROF_SCOPE(0x{va:08X}u);\n")
+                                          prof_patched += 1
+                                          changed = True
+                                      else:
+                                          pending_prof_va = va
+                                  continue
                       out.append(ln)
                   else:
                       out.append(ln)
@@ -721,6 +659,7 @@ jobs:
                   open(path, "w").write("".join(out))
 
           print(f"[HOT_OPT] Total surgical hot functions patched: {patched_count}")
+          print(f"[PROF_HOOK] Total direct-callee profiler hooks injected: {prof_patched}")
           if patched_count < seeds_found:
               print("[HOT_OPT] ERROR: Patched fewer functions than matched seeds!")
               sys.exit(1)
@@ -734,12 +673,12 @@ jobs:
           "$PS3DEV/ppu/bin/ppu-ar" rcs recomp_cache/libigi2_recomp.a recomp_obj/*.o
           ls -lh recomp_cache/libigi2_recomp.a
 
-      - name: Save cached libigi2_recomp.a (v12 - Call-Graph BFS Hot-Inline + Cell Tune)
+      - name: Save cached libigi2_recomp.a (v14 - Direct-Callee Pinpoint Profiler + Hot-Inline)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: recomp_cache
-          key: igi2-recomp-v12-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v14-${{ hashFiles('igi2.exe') }}
 
       - name: Verify recomp_cache
         run: |
