@@ -1,162 +1,923 @@
-name: Build Project IGI PS3 (Stage 4 - Cell O2/O3)
+name: Build IGI2 PS3 PKG
 
 on:
   push:
+    branches: [ main ]
   workflow_dispatch:
 
-concurrency:
-  group: ps3-build
-  cancel-in-progress: true
-
 jobs:
-  build-ps3:
+  build:
     runs-on: ubuntu-latest
+    container:
+      image: nyirsh/vitals-ps3-sdk:latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Prepare /usr/local/ps3dev directory
+      - name: Auto-apply igi2_patch.zip (1-file mobile upload)
         run: |
-          sudo mkdir -p /usr/local/ps3dev
-          sudo chown -R $(id -u):$(id -g) /usr/local/ps3dev
+          if [ -f igi2_patch.zip ]; then
+            python3 -c "import zipfile; z=zipfile.ZipFile('igi2_patch.zip'); z.extractall('.'); print('[PATCH] Applied:', z.namelist())"
+          fi
 
-      - name: Cache PS3DEV + PSL1GHT + tiny3D toolchain
-        id: cache-ps3dev
-        uses: actions/cache@v4
+      - name: X-Ray Disasm 0x00579490 & 0x0057A660 (v14b)
+        run: |
+          if ! python3 -c "import capstone, pefile" 2>/dev/null; then
+            python3 -m pip install --break-system-packages -q capstone pefile 2>/dev/null || python3 -m pip install -q capstone pefile
+          fi
+          python3 - << 'PYDUMP'
+          import pefile, capstone
+          pe = pefile.PE("igi2.exe")
+          ib = pe.OPTIONAL_HEADER.ImageBase
+          md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+          def va_to_bytes(va, size=0x1200):
+              rva = va - ib
+              return pe.get_data(rva, size)
+          def dump_fn(start_va, max_insns=260):
+              data = va_to_bytes(start_va, 0x1800)
+              max_tgt = start_va
+              callees = []
+              print(f"=== FN 0x{start_va:08X} ===")
+              n = 0
+              for ins in md.disasm(data, start_va):
+                  print(f"0x{ins.address:08X}: {ins.mnemonic} {ins.op_str}")
+                  n += 1
+                  if ins.mnemonic.startswith("j") or ins.mnemonic == "call":
+                      s = ins.op_str.strip()
+                      if s.startswith("0x"):
+                          try:
+                              tgt = int(s, 16)
+                              if ins.mnemonic == "call":
+                                  callees.append(f"0x{tgt:08X}")
+                              elif start_va <= tgt < start_va + 0x1800 and tgt > max_tgt:
+                                  max_tgt = tgt
+                          except ValueError:
+                              pass
+                  if ins.mnemonic in ("ret", "retn") and ins.address >= max_tgt:
+                      break
+                  if n >= max_insns:
+                      print("... (truncated at max_insns)")
+                      break
+              print(f"CALLEES 0x{start_va:08X}:", sorted(set(callees)))
+          print("=== DUMP_579490_START ===")
+          dump_fn(0x00579490, 260)
+          dump_fn(0x0057A660, 260)
+          print("=== DUMP_END ===")
+          PYDUMP
+
+      - name: Restore cached libigi2_recomp.a (v14 - Direct-Callee Pinpoint Profiler + Hot-Inline)
+        uses: actions/cache/restore@v4
+        id: recomp-cache
         with:
-          path: /usr/local/ps3dev
-          key: ps3dev-gcc72-psl1ght2020-tiny3d-v1
+          path: recomp_cache
+          key: igi2-recomp-v14-${{ hashFiles('igi2.exe') }}
 
-      - name: Install PS3DEV + PSL1GHT 2020 + tiny3D (on cache miss)
-        if: steps.cache-ps3dev.outputs.cache-hit != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build libigi2_recomp.a (v11 Per-Function Hot-Inline FastMem)
+        if: steps.recomp-cache.outputs.cache-hit != 'true'
         run: |
           set -e
-          URL="https://github.com/ps3dev/ps3dev/releases/download/nightly-2026-07-26/ps3dev-linux-X64.tar.gz"
-          curl -fL "$URL" -o ps3dev.tar.gz
-          tar -xzf ps3dev.tar.gz -C /usr/local/ps3dev
-          rm -f ps3dev.tar.gz
+          export PS3DEV=/opt/ps3dk-src/stage/ps3dev
+          export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$PATH"
 
-          FOUND_PS3DEV=$(find /usr/local/ps3dev -maxdepth 3 -type d -name ppu | head -n 1 | xargs dirname)
-          FOUND_PSL1GHT="$FOUND_PS3DEV/psl1ght"
-          [ ! -d "$FOUND_PSL1GHT/ppu" ] && FOUND_PSL1GHT="$FOUND_PS3DEV"
-          export PS3DEV="$FOUND_PS3DEV"
-          export PSL1GHT="$FOUND_PSL1GHT"
-          export PATH="$FOUND_PS3DEV/bin:$FOUND_PS3DEV/ppu/bin:$FOUND_PS3DEV/spu/bin:$PATH"
-
-          rm -rf /tmp/psl1ght_2020
-          git clone https://github.com/ps3dev/PSL1GHT.git /tmp/psl1ght_2020
-          cd /tmp/psl1ght_2020 && git checkout 6e565a7
-          make -C ppu -j$(nproc)
-          make -C ppu install
-
-          PORTLIBS="$PS3DEV/portlibs/ppu"
-          if [ ! -f "$PORTLIBS/lib/libtiny3d.a" ]; then
-            rm -rf /tmp/tiny3D
-            git clone --depth 1 https://github.com/wargio/tiny3D.git /tmp/tiny3D
-            [ -d /tmp/tiny3D/tools ] && make -C /tmp/tiny3D/tools || true
-            make -C /tmp/tiny3D/lib
-            mkdir -p "$PORTLIBS/lib" "$PORTLIBS/include"
-            find /tmp/tiny3D/lib -name "libtiny3d.a" -exec cp -f {} "$PORTLIBS/lib/" \;
-            find /tmp/tiny3D/lib -name "*.h" -exec cp -f {} "$PORTLIBS/include/" \;
+          if ! python3 -c "import capstone, pefile" 2>/dev/null; then
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-pip git
+            python3 -m pip install --break-system-packages capstone pefile || python3 -m pip install capstone pefile
           fi
 
-          rm -rf /tmp/psl1ght_tools
-          git clone --depth 1 https://github.com/ps3dev/PSL1GHT.git /tmp/psl1ght_tools
-          make -C /tmp/psl1ght_tools/tools/ps3py
-          mkdir -p /usr/local/ps3dev/ps3py_bundle
-          cp -r /tmp/psl1ght_tools/tools/ps3py /usr/local/ps3dev/ps3py_bundle/
-          cp -r /tmp/psl1ght_tools/tools/sfo_pkg /usr/local/ps3dev/ps3py_bundle/
+          rm -rf /tmp/igi-recomp recomp_out recomp_cache
+          git clone --depth 1 https://github.com/HenryKun55/igi-recomp.git /tmp/igi-recomp
 
-      - name: Set PS3DEV environment
-        run: |
-          FOUND_PS3DEV=$(find /usr/local/ps3dev -maxdepth 3 -type d -name ppu | head -n 1 | xargs dirname)
-          FOUND_PSL1GHT="$FOUND_PS3DEV/psl1ght"
-          [ ! -d "$FOUND_PSL1GHT/ppu" ] && FOUND_PSL1GHT="$FOUND_PS3DEV"
-          echo "PS3DEV=$FOUND_PS3DEV" >> "$GITHUB_ENV"
-          echo "PSL1GHT=$FOUND_PSL1GHT" >> "$GITHUB_ENV"
-          echo "$FOUND_PS3DEV/bin" >> "$GITHUB_PATH"
-          echo "$FOUND_PS3DEV/ppu/bin" >> "$GITHUB_PATH"
-          echo "$FOUND_PS3DEV/spu/bin" >> "$GITHUB_PATH"
+          python3 - << 'EOF'
+          # 1) Patch analyze.py for safe reg_name check
+          ap = "/tmp/igi-recomp/tools/recomp/analyze.py"
+          asrc = open(ap).read()
+          old_a = "return self.md.reg_name(a)[-2:] == self.md.reg_name(b)[-2:]"
+          new_a = "na, nb = self.md.reg_name(a), self.md.reg_name(b)\n        return bool(na and nb and na[-2:] == nb[-2:])"
+          if old_a in asrc:
+              open(ap, "w").write(asrc.replace(old_a, new_a, 1))
 
-      - name: Install Python capstone
-        run: python3 -m pip install capstone
+          # 2) Patch gen.py to strip IGI 1 tick_rate, probes, and HLE hooks
+          gp = "/tmp/igi-recomp/tools/recomp/gen.py"
+          gsrc = open(gp).read()
+          repls = [
+              ("self.tick_mem, self.tick_imm, self.tick_slots = tick_rate.build(self.an)",
+               "self.tick_mem, self.tick_imm, self.tick_slots = {}, {}, {}"),
+              ("self.probes = ", "self.probes = set() # "),
+              ("self.hle = ", "self.hle = {} # "),
+          ]
+          for old_s, new_s in repls:
+              if old_s in gsrc:
+                  gsrc = gsrc.replace(old_s, new_s, 1)
+          open(gp, "w").write(gsrc)
+          EOF
 
-      - name: Configure PS3 CMake build
-        run: cmake -S . -B build-ps3 -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=platform/ps3/ps3_toolchain.cmake
+          mkdir -p recomp_out recomp_cache/include
+          python3 /tmp/igi-recomp/tools/recomp/gen.py igi2.exe recomp_out
 
-      - name: Restore cached libigi_recomp.a
-        id: cache-recomp
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            build-ps3/libigi_recomp.a
-            build-ps3/CMakeFiles/igi_recomp.dir
-          key: ps3-recomp-be-gcc72-v4-o2-${{ hashFiles('runtime/include/recomp.h', 'tools/recomp/**', 'platform/ps3/ps3_compat.h') }}
-          restore-keys: ps3-recomp-be-gcc72-v4-o2-
+          python3 - << 'EOF'
+          import glob, re
+          total_fns = 0
+          total_fixed = 0
+          for path in sorted(glob.glob("recomp_out/funcs_*.c")):
+              lines = open(path).read().splitlines(keepends=True)
+              out = []
+              in_fn = False
+              fn_buf = []
+              fn_hdr = ""
+              changed = False
+              for line in lines:
+                  if not in_fn:
+                      if (line and not line[0].isspace() and not line.startswith('#')
+                              and '{' in line and '}' not in line
+                              and not line.startswith(('typedef ', 'struct ', 'enum ', 'union '))
+                              and '=(' not in line and '= {' not in line and '={' not in line):
+                          cand_hdr = "".join(out[-2:]) + line
+                          if '(' in cand_hdr:
+                              in_fn = True
+                              fn_buf = [line]
+                              fn_hdr = cand_hdr
+                              total_fns += 1
+                              continue
+                      out.append(line)
+                  else:
+                      fn_buf.append(line)
+                      if line.startswith('}'):
+                          body = "".join(fn_buf)
+                          used = set(re.findall(r'\bgoto\s+(L_[0-9A-Fa-f]+)\s*;', body))
+                          defined = set(re.findall(r'\b(L_[0-9A-Fa-f]+)\s*:', body))
+                          missing = sorted(used - defined)
+                          if missing:
+                              m_ctx = re.search(r'Ctx\s*\*\s*(\w+)', fn_hdr)
+                              ctx_arg = m_ctx.group(1) if m_ctx else "0"
+                              ret_stmt = "return;" if re.search(r'\bvoid\b', fn_hdr) else "return 0;"
+                              inject = "".join(
+                                  f'{lbl}: rt_unimplemented({ctx_arg}, 0x{lbl[2:]}u, "missing_label"); {ret_stmt}\n'
+                                  for lbl in missing
+                              )
+                              fn_buf.insert(-1, inject)
+                              total_fixed += len(missing)
+                              changed = True
+                          out.extend(fn_buf)
+                          in_fn = False
+                          fn_buf = []
+                          fn_hdr = ""
+              if fn_buf:
+                  out.extend(fn_buf)
+              if changed:
+                  open(path, "w").write("".join(out))
+          print(f"[SANITIZE] Scanned {total_fns} functions, auto-stubbed {total_fixed} missing goto labels")
+          EOF
 
-      - name: Keep cached object timestamps fresh
-        run: |
-          if [ -f build-ps3/libigi_recomp.a ]; then
-            find build-ps3/CMakeFiles/igi_recomp.dir -type f -exec touch -d "+10 minutes" {} + || true
-            touch -d "+10 minutes" build-ps3/libigi_recomp.a || true
-          fi
+          cp -r /tmp/igi-recomp/runtime/include/* recomp_cache/include/
 
-      - name: Build libigi_recomp.a
-        run: |
-          if [ ! -f build-ps3/libigi_recomp.a ]; then
-            cmake --build build-ps3 --target igi_recomp -j2
-          fi
+          cat << 'EOF' >> recomp_cache/include/recomp.h
 
-      - name: Save libigi_recomp.a to cache
-        if: steps.cache-recomp.outputs.cache-hit != 'true'
+          #ifndef IGI2_PS3_MEM_OVERRIDE
+          #define IGI2_PS3_MEM_OVERRIDE
+          /* === IGI2-PS3 v4: Full Big-Endian (lhbrx/lwbrx/sthbrx/stwbrx) + 1MB Sparse Guest RAM Override === */
+          #include <string.h>
+          #define GUEST_PAGE_SHIFT 20u
+          #define GUEST_PAGE_SIZE  (1u << GUEST_PAGE_SHIFT)
+          #define GUEST_PAGE_MASK  (GUEST_PAGE_SIZE - 1u)
+          #define GUEST_NUM_PAGES  512u
+          extern uint8_t *g_guest_pages[GUEST_NUM_PAGES];
+          uint8_t *guest_page_fault(uint32_t page_idx);
+
+          static inline uint8_t *igi2_gptr(uint32_t a) {
+              uint32_t pg = (a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
+              uint8_t *b = g_guest_pages[pg];
+              if (__builtin_expect(!b, 0)) b = guest_page_fault(pg);
+              return b + (a & GUEST_PAGE_MASK);
+          }
+          typedef uint16_t __attribute__((may_alias)) igi2_u16_a;
+          typedef uint32_t __attribute__((may_alias)) igi2_u32_a;
+          #ifdef IGI2_HOT_INLINE
+          #define IGI2_FAST_INLINE static inline __attribute__((always_inline))
+          #else
+          #define IGI2_FAST_INLINE static inline
+          #endif
+          static inline __attribute__((always_inline)) uint16_t igi2_ld16(const uint8_t *p) {
+              uint16_t v; __asm__ ("lhbrx %0, 0, %1" : "=r"(v) : "r"(p), "m"(*(const igi2_u16_a *)p)); return v;
+          }
+          static inline __attribute__((always_inline)) uint32_t igi2_ld32(const uint8_t *p) {
+              uint32_t v; __asm__ ("lwbrx %0, 0, %1" : "=r"(v) : "r"(p), "m"(*(const igi2_u32_a *)p)); return v;
+          }
+          static inline __attribute__((always_inline)) void igi2_st16(uint8_t *p, uint16_t v) {
+              __asm__ ("sthbrx %1, 0, %2" : "=m"(*(igi2_u16_a *)p) : "r"(v), "r"(p));
+          }
+          static inline __attribute__((always_inline)) void igi2_st32(uint8_t *p, uint32_t v) {
+              __asm__ ("stwbrx %1, 0, %2" : "=m"(*(igi2_u32_a *)p) : "r"(v), "r"(p));
+          }
+
+          extern uint8_t  igi2_rd8_slow (uint32_t a);
+          extern uint16_t igi2_rd16_slow(uint32_t a);
+          extern uint32_t igi2_rd32_slow(uint32_t a);
+          extern uint64_t igi2_rd64_slow(uint32_t a);
+          extern void     igi2_wr8_slow (uint32_t a, uint8_t  v);
+          extern void     igi2_wr16_slow(uint32_t a, uint16_t v);
+          extern void     igi2_wr32_slow(uint32_t a, uint32_t v);
+          extern void     igi2_wr64_slow(uint32_t a, uint64_t v);
+
+          IGI2_FAST_INLINE uint8_t igi2_rd8(uint32_t a) {
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL, 1)) return b[a & GUEST_PAGE_MASK];
+              return igi2_rd8_slow(a);
+          }
+          IGI2_FAST_INLINE uint16_t igi2_rd16(uint32_t a) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 1u), 1)) return igi2_ld16(b + off);
+              return igi2_rd16_slow(a);
+          }
+          IGI2_FAST_INLINE uint32_t igi2_rd32(uint32_t a) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 3u), 1)) return igi2_ld32(b + off);
+              return igi2_rd32_slow(a);
+          }
+          IGI2_FAST_INLINE uint64_t igi2_rd64(uint32_t a) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 7u), 1)) {
+                  return (uint64_t)igi2_ld32(b + off) | ((uint64_t)igi2_ld32(b + off + 4u) << 32);
+              }
+              return igi2_rd64_slow(a);
+          }
+          IGI2_FAST_INLINE float igi2_rdf32(uint32_t a) {
+              uint32_t u = igi2_rd32(a); float f; memcpy(&f, &u, 4); return f;
+          }
+          IGI2_FAST_INLINE double igi2_rdf64(uint32_t a) {
+              uint64_t u = igi2_rd64(a); double d; memcpy(&d, &u, 8); return d;
+          }
+          IGI2_FAST_INLINE void igi2_wr8(uint32_t a, uint8_t v) {
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL, 1)) { b[a & GUEST_PAGE_MASK] = v; return; }
+              igi2_wr8_slow(a, v);
+          }
+          IGI2_FAST_INLINE void igi2_wr16(uint32_t a, uint16_t v) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 1u), 1)) { igi2_st16(b + off, v); return; }
+              igi2_wr16_slow(a, v);
+          }
+          IGI2_FAST_INLINE void igi2_wr32(uint32_t a, uint32_t v) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 3u), 1)) { igi2_st32(b + off, v); return; }
+              igi2_wr32_slow(a, v);
+          }
+          IGI2_FAST_INLINE void igi2_wr64(uint32_t a, uint64_t v) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 7u), 1)) {
+                  igi2_st32(b + off, (uint32_t)v); igi2_st32(b + off + 4u, (uint32_t)(v >> 32)); return;
+              }
+              igi2_wr64_slow(a, v);
+          }
+          IGI2_FAST_INLINE void igi2_wrf32(uint32_t a, float f) {
+              uint32_t u; memcpy(&u, &f, 4); igi2_wr32(a, u);
+          }
+          IGI2_FAST_INLINE void igi2_wrf64(uint32_t a, double d) {
+              uint64_t u; memcpy(&u, &d, 8); igi2_wr64(a, u);
+          }
+
+          static inline RtStr igi2_rep_movs(uint8_t *m, uint32_t df, uint32_t cx, uint32_t si, uint32_t di, uint32_t sz) {
+              (void)m;
+              if (__builtin_expect(!df && cx > 0u, 1)) {
+                  uint32_t rem = cx * sz;
+                  while (rem > 0u) {
+                      uint32_t soff = si & GUEST_PAGE_MASK;
+                      uint32_t doff = di & GUEST_PAGE_MASK;
+                      uint32_t c = rem;
+                      if (c > GUEST_PAGE_SIZE - soff) c = GUEST_PAGE_SIZE - soff;
+                      if (c > GUEST_PAGE_SIZE - doff) c = GUEST_PAGE_SIZE - doff;
+                      uint8_t *sp = igi2_gptr(si);
+                      uint8_t *dp = igi2_gptr(di);
+                      memmove(dp, sp, c);
+                      si += c; di += c; rem -= c;
+                  }
+                  RtStr r = { 0u, si, di };
+                  return r;
+              }
+              int32_t step = df ? -(int32_t)sz : (int32_t)sz;
+              while (cx) {
+                  if (sz == 1u)      igi2_wr8 (di, igi2_rd8 (si));
+                  else if (sz == 2u) igi2_wr16(di, igi2_rd16(si));
+                  else               igi2_wr32(di, igi2_rd32(si));
+                  si += (uint32_t)step;
+                  di += (uint32_t)step;
+                  cx--;
+              }
+              RtStr r = { 0u, si, di };
+              return r;
+          }
+
+          static inline RtStr igi2_rep_stos(uint8_t *m, uint32_t df, uint32_t cx, uint32_t di, uint32_t ax, uint32_t sz) {
+              (void)m;
+              if (__builtin_expect(!df && cx > 0u && (sz == 1u || ax == 0u), 1)) {
+                  uint32_t rem = cx * sz;
+                  int bv = (int)(ax & 0xFFu);
+                  while (rem > 0u) {
+                      uint32_t doff = di & GUEST_PAGE_MASK;
+                      uint32_t c = rem;
+                      if (c > GUEST_PAGE_SIZE - doff) c = GUEST_PAGE_SIZE - doff;
+                      memset(igi2_gptr(di), bv, c);
+                      di += c; rem -= c;
+                  }
+                  RtStr r = { 0u, 0u, di };
+                  return r;
+              }
+              int32_t step = df ? -(int32_t)sz : (int32_t)sz;
+              while (cx) {
+                  if (sz == 1u)      igi2_wr8 (di, (uint8_t)ax);
+                  else if (sz == 2u) igi2_wr16(di, (uint16_t)ax);
+                  else               igi2_wr32(di, ax);
+                  di += (uint32_t)step;
+                  cx--;
+              }
+              RtStr r = { 0u, 0u, di };
+              return r;
+          }
+
+
+          /* Per-function always_inline hot memory accessors (used ONLY in top 18 hot functions) */
+          #define IGI2_ALWAYS_INLINE static inline __attribute__((always_inline))
+          IGI2_ALWAYS_INLINE uint8_t igi2_rd8_h(uint32_t a) {
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL, 1)) return b[a & GUEST_PAGE_MASK];
+              return igi2_rd8_slow(a);
+          }
+          IGI2_ALWAYS_INLINE uint16_t igi2_rd16_h(uint32_t a) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 1u), 1)) return igi2_ld16(b + off);
+              return igi2_rd16_slow(a);
+          }
+          IGI2_ALWAYS_INLINE uint32_t igi2_rd32_h(uint32_t a) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 3u), 1)) return igi2_ld32(b + off);
+              return igi2_rd32_slow(a);
+          }
+          IGI2_ALWAYS_INLINE uint64_t igi2_rd64_h(uint32_t a) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 7u), 1)) {
+                  return (uint64_t)igi2_ld32(b + off) | ((uint64_t)igi2_ld32(b + off + 4u) << 32);
+              }
+              return igi2_rd64_slow(a);
+          }
+          IGI2_ALWAYS_INLINE float igi2_rdf32_h(uint32_t a) {
+              uint32_t u = igi2_rd32_h(a); float f; memcpy(&f, &u, 4); return f;
+          }
+          IGI2_ALWAYS_INLINE double igi2_rdf64_h(uint32_t a) {
+              uint64_t u = igi2_rd64_h(a); double d; memcpy(&d, &u, 8); return d;
+          }
+          IGI2_ALWAYS_INLINE void igi2_wr8_h(uint32_t a, uint8_t v) {
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL, 1)) { b[a & GUEST_PAGE_MASK] = v; return; }
+              igi2_wr8_slow(a, v);
+          }
+          IGI2_ALWAYS_INLINE void igi2_wr16_h(uint32_t a, uint16_t v) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 1u), 1)) { igi2_st16(b + off, v); return; }
+              igi2_wr16_slow(a, v);
+          }
+          IGI2_ALWAYS_INLINE void igi2_wr32_h(uint32_t a, uint32_t v) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 3u), 1)) { igi2_st32(b + off, v); return; }
+              igi2_wr32_slow(a, v);
+          }
+          IGI2_ALWAYS_INLINE void igi2_wr64_h(uint32_t a, uint64_t v) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 7u), 1)) {
+                  igi2_st32(b + off, (uint32_t)v); igi2_st32(b + off + 4u, (uint32_t)(v >> 32)); return;
+              }
+              igi2_wr64_slow(a, v);
+          }
+          IGI2_ALWAYS_INLINE void igi2_wrf32_h(uint32_t a, float f) {
+              uint32_t u; memcpy(&u, &f, 4); igi2_wr32_h(a, u);
+          }
+          IGI2_ALWAYS_INLINE void igi2_wrf64_h(uint32_t a, double d) {
+              uint64_t u; memcpy(&u, &d, 8); igi2_wr64_h(a, u);
+          }
+
+          #define IGI2_P2A(p)   ((uint32_t)(uintptr_t)(p))
+
+          #undef GRD8
+          #undef GRD16
+          #undef GRD32
+          #undef GRD64
+          #undef GRDF32
+          #undef GRDF64
+          #undef GWR8
+          #undef GWR16
+          #undef GWR32
+          #undef GWR64
+          #undef GWRF32
+          #undef GWRF64
+          #define GRD8(a)       igi2_rd8((uint32_t)(a))
+          #define GRD16(a)      igi2_rd16((uint32_t)(a))
+          #define GRD32(a)      igi2_rd32((uint32_t)(a))
+          #define GRD64(a)      igi2_rd64((uint32_t)(a))
+          #define GRDF32(a)     igi2_rdf32((uint32_t)(a))
+          #define GRDF64(a)     igi2_rdf64((uint32_t)(a))
+          #define GWR8(a,v)     igi2_wr8((uint32_t)(a), (uint8_t)(v))
+          #define GWR16(a,v)    igi2_wr16((uint32_t)(a), (uint16_t)(v))
+          #define GWR32(a,v)    igi2_wr32((uint32_t)(a), (uint32_t)(v))
+          #define GWR64(a,v)    igi2_wr64((uint32_t)(a), (uint64_t)(v))
+          #define GWRF32(a,v)   igi2_wrf32((uint32_t)(a), (float)(v))
+          #define GWRF64(a,v)   igi2_wrf64((uint32_t)(a), (double)(v))
+
+          #undef PRD8
+          #undef PRD16
+          #undef PRD32
+          #undef PRD64
+          #undef PRDF32
+          #undef PRDF64
+          #undef PWR8
+          #undef PWR16
+          #undef PWR32
+          #undef PWR64
+          #undef PWRF32
+          #undef PWRF64
+          #define PRD8(p)       igi2_rd8(IGI2_P2A(p))
+          #define PRD16(p)      igi2_rd16(IGI2_P2A(p))
+          #define PRD32(p)      igi2_rd32(IGI2_P2A(p))
+          #define PRD64(p)      igi2_rd64(IGI2_P2A(p))
+          #define PRDF32(p)     igi2_rdf32(IGI2_P2A(p))
+          #define PRDF64(p)     igi2_rdf64(IGI2_P2A(p))
+          #define PWR8(p,v)     igi2_wr8(IGI2_P2A(p), (uint8_t)(v))
+          #define PWR16(p,v)    igi2_wr16(IGI2_P2A(p), (uint16_t)(v))
+          #define PWR32(p,v)    igi2_wr32(IGI2_P2A(p), (uint32_t)(v))
+          #define PWR64(p,v)    igi2_wr64(IGI2_P2A(p), (uint64_t)(v))
+          #define PWRF32(p,v)   igi2_wrf32(IGI2_P2A(p), (float)(v))
+          #define PWRF64(p,v)   igi2_wrf64(IGI2_P2A(p), (double)(v))
+
+          #undef rt_rep_movs
+          #undef rt_rep_stos
+          #define rt_rep_movs(m, df, cx, si, di, sz) igi2_rep_movs((m), (df), (cx), (si), (di), (sz))
+          #define rt_rep_stos(m, df, cx, di, ax, sz) igi2_rep_stos((m), (df), (cx), (di), (ax), (sz))
+          /* v14: Zero-overhead direct-callee scoped profiler (active on 5 frames only) */
+          extern int  igi2_prof_active;
+          extern int  igi2_prof_enter_fn(uint32_t va);
+          extern void igi2_prof_exit_fn(int sp);
+          static inline void igi2_prof_cleanup(int *sp) {
+              if (__builtin_expect(*sp >= 0, 0)) igi2_prof_exit_fn(*sp);
+          }
+          #define IGI2_PROF_SCOPE(va) \
+              int _igi2_psp __attribute__((cleanup(igi2_prof_cleanup))) = \
+                  __builtin_expect(igi2_prof_active, 0) ? igi2_prof_enter_fn((uint32_t)(va)) : -1
+          #endif /* IGI2_PS3_MEM_OVERRIDE */
+          EOF
+
+          mkdir -p recomp_obj
+          python3 - << 'PYHOT'
+          import collections, glob, re, sys
+
+          # v12: Static Direct Call-Graph BFS surgical -O3 + always_inline FastMem
+          # Starts from the 21 top profiled hot roots and expands direct callees
+          # up to depth 3 (capped at 160 / 8846 = 1.8% of functions -> tiny EBOOT,
+          # full LV2 RAM safety, while accelerating 0x00554740's inner helper tree!).
+          SEED_ADDRS = [
+              "554740", "5AB030", "468D90", "4C3540", "5BC940", "602000",
+              "484630", "5351B0", "5FDF50", "550610", "550420", "52BF80",
+              "5FE0B0", "5E21F0", "5BF3E0", "564B30", "55A920", "574660",
+              "5E0530", "49B770", "544530",
+          ]
+          MAX_DEPTH = 3
+          MAX_HOT_FNS = 160
+
+          any_def_re = re.compile(
+              r'^[^\s#/][^\n;]*?\b([A-Za-z_][A-Za-z0-9_]*?([0-9A-Fa-f]{6,8}))\s*\([^;\n]*\)'
+          )
+          call_re = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*?[0-9A-Fa-f]{6,8})\s*\(')
+
+          def norm_addr6(hx):
+              hx = hx.upper()
+              if len(hx) == 8 and hx.startswith("00"):
+                  return hx[2:]
+              return hx[-6:]
+
+          # Pass 1: Index all function definitions and bodies
+          files = sorted(glob.glob("recomp_out/funcs_*.c"))
+          fn_bodies = {}
+          addr_to_fn = {}
+          for path in files:
+              lines = open(path, errors="ignore").read().splitlines(keepends=True)
+              cur_fn = None
+              buf = []
+              for idx, ln in enumerate(lines):
+                  if cur_fn is None:
+                      m = any_def_re.match(ln)
+                      if m and (';' not in ln):
+                          has_brace = ('{' in ln) or (idx + 1 < len(lines) and '{' in lines[idx + 1])
+                          if has_brace:
+                              cur_fn = m.group(1)
+                              a6 = norm_addr6(m.group(2))
+                              addr_to_fn.setdefault(a6, cur_fn)
+                              buf = [ln]
+                  else:
+                      buf.append(ln)
+                      if ln.startswith('}'):
+                          fn_bodies[cur_fn] = "".join(buf)
+                          cur_fn = None
+                          buf = []
+              if cur_fn is not None:
+                  fn_bodies[cur_fn] = "".join(buf)
+
+          print(f"[HOT_OPT] Indexed {len(fn_bodies)} functions across {len(files)} files")
+
+          # Pass 2: BFS over direct callees from SEED_ADDRS
+          hot_set = set()
+          q = collections.deque()
+          seeds_found = 0
+          for a6 in SEED_ADDRS:
+              fn = addr_to_fn.get(a6)
+              if fn and fn not in hot_set:
+                  hot_set.add(fn)
+                  q.append((fn, 0))
+                  seeds_found += 1
+
+          print(f"[HOT_OPT] Seeds matched: {seeds_found} / {len(SEED_ADDRS)}")
+          if not any(fn.upper().endswith("554740") for fn in hot_set):
+              print("[HOT_OPT] ERROR: Primary hot function 00554740 not found in index!")
+              sys.exit(1)
+
+          while q and len(hot_set) < MAX_HOT_FNS:
+              fn, depth = q.popleft()
+              if depth >= MAX_DEPTH:
+                  continue
+              body = fn_bodies.get(fn, "")
+              for m in call_re.finditer(body):
+                  callee = m.group(1)
+                  if callee != fn and callee in fn_bodies and callee not in hot_set:
+                      hot_set.add(callee)
+                      q.append((callee, depth + 1))
+                      if len(hot_set) >= MAX_HOT_FNS:
+                          break
+
+          print(f"[HOT_OPT] BFS depth<={MAX_DEPTH} selected {len(hot_set)} hot functions (cap={MAX_HOT_FNS})")
+
+          HOT_BEGIN = (
+              '#pragma GCC push_options\n'
+              '#pragma GCC optimize ("O3")\n'
+              '#undef GRD8\n#undef GRD16\n#undef GRD32\n#undef GRD64\n#undef GRDF32\n#undef GRDF64\n'
+              '#undef GWR8\n#undef GWR16\n#undef GWR32\n#undef GWR64\n#undef GWRF32\n#undef GWRF64\n'
+              '#undef PRD8\n#undef PRD16\n#undef PRD32\n#undef PRD64\n#undef PRDF32\n#undef PRDF64\n'
+              '#undef PWR8\n#undef PWR16\n#undef PWR32\n#undef PWR64\n#undef PWRF32\n#undef PWRF64\n'
+              '#define GRD8(a)     igi2_rd8_h((uint32_t)(a))\n'
+              '#define GRD16(a)    igi2_rd16_h((uint32_t)(a))\n'
+              '#define GRD32(a)    igi2_rd32_h((uint32_t)(a))\n'
+              '#define GRD64(a)    igi2_rd64_h((uint32_t)(a))\n'
+              '#define GRDF32(a)   igi2_rdf32_h((uint32_t)(a))\n'
+              '#define GRDF64(a)   igi2_rdf64_h((uint32_t)(a))\n'
+              '#define GWR8(a,v)   igi2_wr8_h((uint32_t)(a), (uint8_t)(v))\n'
+              '#define GWR16(a,v)  igi2_wr16_h((uint32_t)(a), (uint16_t)(v))\n'
+              '#define GWR32(a,v)  igi2_wr32_h((uint32_t)(a), (uint32_t)(v))\n'
+              '#define GWR64(a,v)  igi2_wr64_h((uint32_t)(a), (uint64_t)(v))\n'
+              '#define GWRF32(a,v) igi2_wrf32_h((uint32_t)(a), (float)(v))\n'
+              '#define GWRF64(a,v) igi2_wrf64_h((uint32_t)(a), (double)(v))\n'
+              '#define PRD8(p)     igi2_rd8_h(IGI2_P2A(p))\n'
+              '#define PRD16(p)    igi2_rd16_h(IGI2_P2A(p))\n'
+              '#define PRD32(p)    igi2_rd32_h(IGI2_P2A(p))\n'
+              '#define PRD64(p)    igi2_rd64_h(IGI2_P2A(p))\n'
+              '#define PRDF32(p)   igi2_rdf32_h(IGI2_P2A(p))\n'
+              '#define PRDF64(p)   igi2_rdf64_h(IGI2_P2A(p))\n'
+              '#define PWR8(p,v)   igi2_wr8_h(IGI2_P2A(p), (uint8_t)(v))\n'
+              '#define PWR16(p,v)  igi2_wr16_h(IGI2_P2A(p), (uint16_t)(v))\n'
+              '#define PWR32(p,v)  igi2_wr32_h(IGI2_P2A(p), (uint32_t)(v))\n'
+              '#define PWR64(p,v)  igi2_wr64_h(IGI2_P2A(p), (uint64_t)(v))\n'
+              '#define PWRF32(p,v) igi2_wrf32_h(IGI2_P2A(p), (float)(v))\n'
+              '#define PWRF64(p,v) igi2_wrf64_h(IGI2_P2A(p), (double)(v))\n'
+          )
+          HOT_END = (
+              '#pragma GCC pop_options\n'
+              '#undef GRD8\n#undef GRD16\n#undef GRD32\n#undef GRD64\n#undef GRDF32\n#undef GRDF64\n'
+              '#undef GWR8\n#undef GWR16\n#undef GWR32\n#undef GWR64\n#undef GWRF32\n#undef GWRF64\n'
+              '#undef PRD8\n#undef PRD16\n#undef PRD32\n#undef PRD64\n#undef PRDF32\n#undef PRDF64\n'
+              '#undef PWR8\n#undef PWR16\n#undef PWR32\n#undef PWR64\n#undef PWRF32\n#undef PWRF64\n'
+              '#define GRD8(a)     igi2_rd8((uint32_t)(a))\n'
+              '#define GRD16(a)    igi2_rd16((uint32_t)(a))\n'
+              '#define GRD32(a)    igi2_rd32((uint32_t)(a))\n'
+              '#define GRD64(a)    igi2_rd64((uint32_t)(a))\n'
+              '#define GRDF32(a)   igi2_rdf32((uint32_t)(a))\n'
+              '#define GRDF64(a)   igi2_rdf64((uint32_t)(a))\n'
+              '#define GWR8(a,v)   igi2_wr8((uint32_t)(a), (uint8_t)(v))\n'
+              '#define GWR16(a,v)  igi2_wr16((uint32_t)(a), (uint16_t)(v))\n'
+              '#define GWR32(a,v)  igi2_wr32((uint32_t)(a), (uint32_t)(v))\n'
+              '#define GWR64(a,v)  igi2_wr64((uint32_t)(a), (uint64_t)(v))\n'
+              '#define GWRF32(a,v) igi2_wrf32((uint32_t)(a), (float)(v))\n'
+              '#define GWRF64(a,v) igi2_wrf64((uint32_t)(a), (double)(v))\n'
+              '#define PRD8(p)     igi2_rd8(IGI2_P2A(p))\n'
+              '#define PRD16(p)    igi2_rd16(IGI2_P2A(p))\n'
+              '#define PRD32(p)    igi2_rd32(IGI2_P2A(p))\n'
+              '#define PRD64(p)    igi2_rd64(IGI2_P2A(p))\n'
+              '#define PRDF32(p)   igi2_rdf32(IGI2_P2A(p))\n'
+              '#define PRDF64(p)   igi2_rdf64(IGI2_P2A(p))\n'
+              '#define PWR8(p,v)   igi2_wr8(IGI2_P2A(p), (uint8_t)(v))\n'
+              '#define PWR16(p,v)  igi2_wr16(IGI2_P2A(p), (uint16_t)(v))\n'
+              '#define PWR32(p,v)  igi2_wr32(IGI2_P2A(p), (uint32_t)(v))\n'
+              '#define PWR64(p,v)  igi2_wr64(IGI2_P2A(p), (uint64_t)(v))\n'
+              '#define PWRF32(p,v) igi2_wrf32(IGI2_P2A(p), (float)(v))\n'
+              '#define PWRF64(p,v) igi2_wrf64(IGI2_P2A(p), (double)(v))\n'
+          )
+
+          # Pass 2b (v14): Direct-Callee Pinpoint Profiler BFS from 554740 & 5AB030 (depth 1..3)
+          PROF_SEEDS = ["554740", "5AB030"]
+          MAX_PROF_DEPTH = 3
+          MAX_PROF_FNS = 80
+          prof_set = {}
+          pq = collections.deque()
+          p_seen = set()
+          for a6 in PROF_SEEDS:
+              fn = addr_to_fn.get(a6)
+              if fn:
+                  p_seen.add(fn)
+                  pq.append((fn, 0))
+          while pq and len(prof_set) < MAX_PROF_FNS:
+              fn, depth = pq.popleft()
+              if depth >= MAX_PROF_DEPTH:
+                  continue
+              body = fn_bodies.get(fn, "")
+              for m in call_re.finditer(body):
+                  callee = m.group(1)
+                  if callee != fn and callee in fn_bodies and callee not in p_seen:
+                      p_seen.add(callee)
+                      hm = re.search(r'([0-9A-Fa-f]{6,8})$', callee)
+                      if hm:
+                          prof_set[callee] = int(norm_addr6(hm.group(1)), 16)
+                      pq.append((callee, depth + 1))
+                      if len(prof_set) >= MAX_PROF_FNS:
+                          break
+          print(f"[PROF_HOOK] Direct callees under 554740/5AB030 selected: {len(prof_set)} (cap={MAX_PROF_FNS})")
+
+          # Pass 3: Wrap hot_set with -O3 FastMem AND inject IGI2_PROF_SCOPE into prof_set
+          patched_count = 0
+          prof_patched = 0
+          for path in files:
+              lines = open(path, errors="ignore").read().splitlines(keepends=True)
+              out = []
+              in_hot = False
+              pending_prof_va = None
+              changed = False
+              for idx, ln in enumerate(lines):
+                  if pending_prof_va is not None:
+                      out.append(ln)
+                      if '{' in ln:
+                          out.append(f"    IGI2_PROF_SCOPE(0x{pending_prof_va:08X}u);\n")
+                          pending_prof_va = None
+                          prof_patched += 1
+                          changed = True
+                      continue
+                  if not in_hot:
+                      m = any_def_re.match(ln)
+                      if m and (';' not in ln):
+                          fn_name = m.group(1)
+                          is_h = fn_name in hot_set
+                          is_p = fn_name in prof_set
+                          if is_h or is_p:
+                              has_brace = ('{' in ln) or (idx + 1 < len(lines) and '{' in lines[idx + 1])
+                              if has_brace:
+                                  if is_h:
+                                      out.append(HOT_BEGIN)
+                                      in_hot = True
+                                      patched_count += 1
+                                      changed = True
+                                  out.append(ln)
+                                  if is_p:
+                                      va = prof_set[fn_name]
+                                      if '{' in ln:
+                                          out.append(f"    IGI2_PROF_SCOPE(0x{va:08X}u);\n")
+                                          prof_patched += 1
+                                          changed = True
+                                      else:
+                                          pending_prof_va = va
+                                  continue
+                      out.append(ln)
+                  else:
+                      out.append(ln)
+                      if ln.startswith('}'):
+                          out.append(HOT_END)
+                          in_hot = False
+              if in_hot:
+                  out.append(HOT_END)
+              if changed:
+                  open(path, "w").write("".join(out))
+
+          print(f"[HOT_OPT] Total surgical hot functions patched: {patched_count}")
+          print(f"[PROF_HOOK] Total direct-callee profiler hooks injected: {prof_patched}")
+          if patched_count < seeds_found:
+              print("[HOT_OPT] ERROR: Patched fewer functions than matched seeds!")
+              sys.exit(1)
+          PYHOT
+          find recomp_out -maxdepth 1 -name '*.c' | sort | xargs -P"$(nproc)" -I{} bash -c '
+            src="$1"
+            base=$(basename "$src" .c)
+            "$PS3DEV/ppu/bin/ppu-gcc" -O2 -mcpu=cell -mtune=cell -fno-math-errno -fno-trapping-math -fno-strict-aliasing -std=c11 -Wno-unused-variable -Wno-unused-function -Wno-unused-label -I./recomp_cache/include -I./recomp_out -c "$src" -o "recomp_obj/${base}.o"
+          ' _ {}
+
+          "$PS3DEV/ppu/bin/ppu-ar" rcs recomp_cache/libigi2_recomp.a recomp_obj/*.o
+          ls -lh recomp_cache/libigi2_recomp.a
+
+      - name: Save cached libigi2_recomp.a (v14 - Direct-Callee Pinpoint Profiler + Hot-Inline)
+        if: steps.recomp-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: |
-            build-ps3/libigi_recomp.a
-            build-ps3/CMakeFiles/igi_recomp.dir
-          key: ${{ steps.cache-recomp.outputs.cache-primary-key }}
+          path: recomp_cache
+          key: igi2-recomp-v14-${{ hashFiles('igi2.exe') }}
 
-      - name: Build PS3 ELF (igi)
-        run: cmake --build build-ps3 --target igi -j$(nproc)
+      - name: Verify recomp_cache
+        run: |
+          if [ ! -f recomp_cache/libigi2_recomp.a ]; then
+            echo "ERROR: recomp_cache/libigi2_recomp.a not found in cache!"
+            exit 1
+          fi
+          ls -lh recomp_cache/libigi2_recomp.a
 
-      - name: Package PS3HEN IGI_PS3.pkg
+      - name: Compile RSX Shaders (2-Stage Multitexture VP + NV40 TEX0*TEX1*COL0 FP)
         run: |
           set -e
-          mkdir -p pkg_build/USRDIR
-          cp build-ps3/igi pkg_build/igi.elf
-          powerpc64-ps3-elf-strip --strip-debug pkg_build/igi.elf
-          sprxlinker pkg_build/igi.elf
-          CONTENT_ID="UP0001-IGI100000_00-0000000000000000"
-          make_self_npdrm pkg_build/igi.elf pkg_build/USRDIR/EBOOT.BIN "$CONTENT_ID"
-          rm -f pkg_build/igi.elf
-          if [ -f platform/ps3/assets/ICON0.PNG ]; then
-            cp platform/ps3/assets/ICON0.PNG pkg_build/ICON0.PNG
-          else
-            python3 - << 'PYEOF'
-          import struct, zlib
-          w, h = 320, 176
-          raw = b"".join(bytes([0]) + b"".join(bytes((180,220,140) if (x<6 or x>=w-6 or y<6 or y>=h-6) else (18+(x*16)//w,34+(y*28)//h,24+(x*12)//w)) for x in range(w)) for y in range(h))
-          ck = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
-          open("pkg_build/ICON0.PNG", "wb").write(b"\x89PNG\r\n\x1a\n" + ck(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + ck(b"IDAT", zlib.compress(raw, 9)) + ck(b"IEND", b""))
-          PYEOF
-          fi
-          [ -f platform/ps3/assets/PIC1.PNG ] && cp platform/ps3/assets/PIC1.PNG pkg_build/PIC1.PNG
-          [ -f platform/ps3/assets/SND0.AT3 ] && cp platform/ps3/assets/SND0.AT3 pkg_build/SND0.AT3
-          python3 /usr/local/ps3dev/ps3py_bundle/ps3py/sfo.py --title "Project IGI" --appid "IGI100000" -f /usr/local/ps3dev/ps3py_bundle/sfo_pkg/sfo.xml pkg_build/PARAM.SFO
-          python3 /usr/local/ps3dev/ps3py_bundle/ps3py/pkg.py --contentid "$CONTENT_ID" pkg_build/ IGI_PS3.pkg
+          export PS3DEV=/opt/ps3dk-src/stage/ps3dev
+          mkdir -p build
+          python3 - << 'EOF'
+          import os, struct, subprocess, sys
 
-      - name: Upload IGI_PS3.pkg
-        if: success()
+          ps3dev = os.environ["PS3DEV"]
+          cgcomp = os.path.join(ps3dev, "bin", "cgcomp")
+
+          # 1) Compile 2-UV Vertex Program (POSITION + COLOR0 + TEXCOORD0 + TEXCOORD1)
+          vp_candidates = [
+              ("vp20_2uv", ["-v", "-a"],
+               "!!VP2.0\n#profile vp40\n#var float4 pos : $vin.POSITION : ATTR0 : 0 : 1\n#var float4 col : $vin.COLOR0 : ATTR3 : 1 : 1\n#var float2 uv0 : $vin.TEXCOORD0 : ATTR8 : 2 : 1\n#var float2 uv1 : $vin.TEXCOORD1 : ATTR9 : 3 : 1\n#var float4 oPos : $vout.HPOS : HPOS : -1 : 1\n#var float4 oCol : $vout.COL0 : COL0 : -1 : 1\n#var float2 oUv0 : $vout.TEX0 : TEX0 : -1 : 1\n#var float2 oUv1 : $vout.TEX1 : TEX1 : -1 : 1\nMOV o[HPOS], v[0];\nMOV o[COL0], v[3];\nMOV o[TEX0], v[8];\nMOV o[TEX1], v[9];\nEND\n"),
+              ("arbvp_2uv", ["-v", "-a"],
+               "!!ARBvp1.0\nMOV result.position, vertex.position;\nMOV result.color, vertex.color;\nMOV result.texcoord[0], vertex.texcoord[0];\nMOV result.texcoord[1], vertex.texcoord[1];\nEND\n"),
+          ]
+          chosen_vp = None
+          for name, flags, src in vp_candidates:
+              tmp_src = f"build/test_{name}.vcg"
+              tmp_out = f"build/test_{name}.vpo"
+              open(tmp_src, "w").write(src)
+              r = subprocess.run([cgcomp] + flags + [tmp_src, tmp_out], capture_output=True, text=True)
+              if r.returncode == 0 and os.path.exists(tmp_out) and os.path.getsize(tmp_out) >= 64:
+                  print(f"[VP_TEST] {name}: OK ({os.path.getsize(tmp_out)}B)")
+                  if chosen_vp is None:
+                      chosen_vp = (name, tmp_out)
+              else:
+                  print(f"[VP_TEST] {name}: rc={r.returncode} err={r.stderr.strip()}")
+          if not chosen_vp:
+              print("ERROR: No 2-UV VP candidate compiled!")
+              sys.exit(1)
+          print(f"[VP_SELECTED] {chosen_vp[0]} -> build/igi2_vp.vpo")
+          open("build/igi2_vp.vpo", "wb").write(open(chosen_vp[1], "rb").read())
+
+          def decode_insn(chunk):
+              w0, w1, w2, w3 = struct.unpack(">4I", chunk)
+              hw0 = ((w0 & 0xFFFF) << 16) | ((w0 >> 16) & 0xFFFF)
+              op = (hw0 >> 24) & 0x3F
+              last = hw0 & 1
+              return op, last, f"{w0:08X}_{w1:08X}_{w2:08X}_{w3:08X}"
+
+          # 2) Compile 2-Stage Multitexture Fragment Program (TEX0 * TEX1 * COL0 = 4 insns / 64B)
+          fp_candidates = [
+              ("fp20_2tex", ["-f", "-a"],
+               "!!FP2.0\n#profile fp40\n#var float4 col : $vin.COLOR0 : COL0 : 0 : 1\n#var float2 uv0 : $vin.TEXCOORD0 : TEX0 : 1 : 1\n#var float2 uv1 : $vin.TEXCOORD1 : TEX1 : 2 : 1\n#var sampler2D tex0 : TEXUNIT0 : texunit 0 : 3 : 1\n#var sampler2D tex1 : TEXUNIT1 : texunit 1 : 4 : 1\n#var float4 main : $vout.COLOR : COL : -1 : 1\nTEX   R0, f[TEX0].xyxx, TEX0, 2D;\nTEX   R1, f[TEX1].xyxx, TEX1, 2D;\nMULR  R0, R0, R1;\nMULR  o[COLR], R0, f[COL0];\nEND\n"),
+              ("arbfp_2tex_nv2", ["-f", "-a"],
+               "!!ARBfp1.0\nOPTION NV_fragment_program2;\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL result.color, R0, fragment.color.primary;\nEND\n"),
+              ("arbfp_2tex_std", ["-f", "-a"],
+               "!!ARBfp1.0\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL result.color, R0, fragment.color.primary;\nEND\n"),
+          ]
+
+          chosen_fp = None
+          for name, flags, src in fp_candidates:
+              tmp_src = f"build/test_{name}.fcg"
+              tmp_out = f"build/test_{name}.fpo"
+              open(tmp_src, "w").write(src)
+              r = subprocess.run([cgcomp] + flags + [tmp_src, tmp_out], capture_output=True, text=True)
+              if r.returncode != 0 or not os.path.exists(tmp_out):
+                  print(f"[FP_TEST] {name}: rc={r.returncode} err={r.stderr.strip()}")
+                  continue
+              data = open(tmp_out, "rb").read()
+              if len(data) < 96:
+                  print(f"[FP_TEST] {name}: file={len(data)}B (too small for 4-insn 2-tex ucode)")
+                  continue
+              tail = data[-64:]
+              insns = [decode_insn(tail[i*16 : (i+1)*16]) for i in range(4)]
+              is_valid = (insns[0][1] == 0 and insns[1][1] == 0 and insns[2][1] == 0 and insns[3][1] == 1 and insns[0][0] != 0)
+              print(f"[FP_TEST] {name}: file={len(data)}B valid4={is_valid} ops={[hex(x[0]) for x in insns]}")
+              if is_valid and chosen_fp is None:
+                  chosen_fp = (name, tmp_out)
+
+          if not chosen_fp:
+              print("ERROR: No FP candidate produced a valid 4-instruction (64B) 2-texture NV40 shader!")
+              sys.exit(1)
+
+          print(f"[FP_SELECTED] {chosen_fp[0]} -> build/igi2_fp.fpo")
+          open("build/igi2_fp.fpo", "wb").write(open(chosen_fp[1], "rb").read())
+
+          # 3) Compile 2-Stage MODULATE2X Fragment Program (5-insn 80B ucode)
+          fp1x_len = os.path.getsize("build/igi2_fp.fpo")
+          fp2x_candidates = [
+              ("fp20_2tex_2x_5i", ["-f", "-a"],
+               "!!FP2.0\n#profile fp40\n#var float4 col : $vin.COLOR0 : COL0 : 0 : 1\n#var float2 uv0 : $vin.TEXCOORD0 : TEX0 : 1 : 1\n#var float2 uv1 : $vin.TEXCOORD1 : TEX1 : 2 : 1\n#var sampler2D tex0 : TEXUNIT0 : texunit 0 : 3 : 1\n#var sampler2D tex1 : TEXUNIT1 : texunit 1 : 4 : 1\n#var float4 main : $vout.COLOR : COL : -1 : 1\nTEX   R0, f[TEX0].xyxx, TEX0, 2D;\nTEX   R1, f[TEX1].xyxx, TEX1, 2D;\nMULR  R0, R0, R1;\nMULR  R0, R0, f[COL0];\nADDR  o[COLR], R0, R0;\nEND\n"),
+              ("arbfp_2tex_2x_nv2", ["-f", "-a"],
+               "!!ARBfp1.0\nOPTION NV_fragment_program2;\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL R0, R0, fragment.color.primary;\nADD result.color, R0, R0;\nEND\n"),
+              ("arbfp_2tex_2x_std", ["-f", "-a"],
+               "!!ARBfp1.0\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL R0, R0, fragment.color.primary;\nADD result.color, R0, R0;\nEND\n"),
+              ("arbfp_2tex_2x_rgb", ["-f", "-a"],
+               "!!ARBfp1.0\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL R0, R0, fragment.color.primary;\nADD R0.xyz, R0, R0;\nMOV result.color, R0;\nEND\n"),
+          ]
+          chosen_fp2x = None
+          for name, flags, src in fp2x_candidates:
+              tmp_src = f"build/test_{name}.fcg"
+              tmp_out = f"build/test_{name}.fpo"
+              open(tmp_src, "w").write(src)
+              r = subprocess.run([cgcomp] + flags + [tmp_src, tmp_out], capture_output=True, text=True)
+              if r.returncode != 0 or not os.path.exists(tmp_out):
+                  print(f"[FP2X_TEST] {name}: rc={r.returncode} err={r.stderr.strip()}")
+                  continue
+              data = open(tmp_out, "rb").read()
+              if len(data) < fp1x_len + 16:
+                  print(f"[FP2X_TEST] {name}: file={len(data)}B (need >= {fp1x_len + 16}B)")
+                  continue
+              last_op, last_end, _ = decode_insn(data[-16:])
+              is_valid = (last_end == 1 and last_op != 0)
+              print(f"[FP2X_TEST] {name}: file={len(data)}B valid={is_valid} last_op={hex(last_op)}")
+              if is_valid and chosen_fp2x is None:
+                  chosen_fp2x = (name, tmp_out)
+          if chosen_fp2x:
+              print(f"[FP2X_SELECTED] {chosen_fp2x[0]} -> build/igi2_fp2x.fpo")
+              open("build/igi2_fp2x.fpo", "wb").write(open(chosen_fp2x[1], "rb").read())
+          else:
+              print("[FP2X_FALLBACK] Using 1x FP as fallback")
+              open("build/igi2_fp2x.fpo", "wb").write(open("build/igi2_fp.fpo", "rb").read())
+
+          def dump_arr(name, path):
+              data = open(path, 'rb').read()
+              hex_bytes = ', '.join(f'0x{b:02X}' for b in data)
+              return f'static const unsigned char {name}[] __attribute__((aligned(16))) = {{ {hex_bytes} }};\n'
+          with open('runtime/include/igi2_shaders.h', 'w') as out:
+              out.write('#ifndef IGI2_SHADERS_H\n#define IGI2_SHADERS_H\n')
+              out.write(dump_arr('igi2_vp_vpo', 'build/igi2_vp.vpo'))
+              out.write(dump_arr('igi2_fp_fpo', 'build/igi2_fp.fpo'))
+              out.write(dump_arr('igi2_fp2x_fpo', 'build/igi2_fp2x.fpo'))
+              out.write('#endif\n')
+          EOF
+          ls -lh build/igi2_vp.vpo build/igi2_fp.fpo runtime/include/igi2_shaders.h
+
+      - name: Fetch minimp3.h (CC0 public-domain MP3 decoder for mission music)
+        run: |
+          set -e
+          python3 - << 'EOF'
+          import urllib.request
+          url = "https://raw.githubusercontent.com/lieff/minimp3/master/minimp3.h"
+          req = urllib.request.Request(url, headers={"User-Agent": "igi2-ps3-build"})
+          data = urllib.request.urlopen(req, timeout=30).read()
+          assert len(data) > 10000 and b"mp3dec_decode_frame" in data, "Invalid minimp3.h download"
+          open("shim/src/minimp3.h", "wb").write(data)
+          print(f"[MINIMP3] Saved shim/src/minimp3.h ({len(data)} bytes)")
+          EOF
+
+      - name: Configure and build igi2.elf
+        run: |
+          export PS3DEV=/opt/ps3dk-src/stage/ps3dev
+          export PS3DK=/opt/ps3dk-src/stage/ps3dev/ps3dk
+          export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$PATH"
+          cmake -S . -B build \
+            -DCMAKE_C_COMPILER="$PS3DEV/ppu/bin/ppu-gcc" \
+            -DCMAKE_SYSTEM_NAME=Generic \
+            -DPREBUILT_RECOMP_LIB="$PWD/recomp_cache/libigi2_recomp.a"
+          cmake --build build -j4
+          "$PS3DEV/ppu/bin/ppu-size" build/igi2.elf
+
+      - name: Build NPDRM EBOOT.BIN and IGI200000.pkg
+        run: |
+          export PS3DEV=/opt/ps3dk-src/stage/ps3dev
+          export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$PATH"
+          CONTENT_ID="UP0001-IGI200000_00-0000000000000000"
+          mkdir -p pkg_root/USRDIR
+          "$PS3DEV/ppu/bin/ppu-strip" --strip-unneeded build/igi2.elf
+          "$PS3DEV/bin/make_self_npdrm" build/igi2.elf pkg_root/USRDIR/EBOOT.BIN "$CONTENT_ID"
+          "$PS3DEV/bin/sfo" \
+            --title "I.G.I.-2: Covert Strike" \
+            --appid "IGI200000" \
+            -f /opt/ps3dk-src/cmake/templates/sfo.xml \
+            pkg_root/PARAM.SFO
+          "$PS3DEV/bin/pkg" --contentid "$CONTENT_ID" pkg_root IGI200000.pkg
+          ls -lh pkg_root/USRDIR/EBOOT.BIN IGI200000.pkg
+
+      - name: Upload standalone EBOOT.BIN (Fast FTP Update)
         uses: actions/upload-artifact@v4
         with:
-          name: IGI_PS3_pkg
-          path: IGI_PS3.pkg
+          name: IGI200000-EBOOT
+          path: pkg_root/USRDIR/EBOOT.BIN
 
-      - name: Upload EBOOT.BIN
-        if: success()
+      - name: Upload PS3 PKG
         uses: actions/upload-artifact@v4
         with:
-          name: EBOOT_BIN
-          path: pkg_build/USRDIR/EBOOT.BIN
+          name: IGI200000-PKG
+          path: IGI200000.pkg
