@@ -742,12 +742,19 @@ static inline uint16_t fast_le16(const uint8_t *p) {
     return v;
 #endif
 }
+typedef uint32_t __attribute__((may_alias)) d3d8_u32_a;
 static inline uint32_t fast_le32(const uint8_t *p) {
+#if defined(__lv2ppu__) || defined(__powerpc64__)
+    uint32_t v;
+    __asm__ ("lwbrx %0, 0, %1" : "=r"(v) : "r"(p), "m"(*(const d3d8_u32_a *)p));
+    return v;
+#elif defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
     uint32_t v;
     memcpy(&v, p, 4u);
-#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
     return __builtin_bswap32(v);
 #else
+    uint32_t v;
+    memcpy(&v, p, 4u);
     return v;
 #endif
 }
@@ -794,6 +801,109 @@ static int d3d8_unpack_verts_to(D3D8Vert *dst, uint32_t guest_vptr, uint32_t str
     uint8_t *page_ptr = g_guest_pages[pg_idx];
     if (page_ptr && total_bytes >= count && (pg_off + total_bytes) <= GUEST_PAGE_SIZE) {
         const uint8_t *src = page_ptr + pg_off;
+        uint8_t hn = (uint8_t)has_norm;
+        uint8_t hd = (uint8_t)has_diff;
+
+        /* v14 Fast Path A: 3D XYZ with 1 or 2 standard 2D UVs (90%+ of dynamic 3D draws) */
+        if (pos_type != 0u && pos_type != D3DFVF_XYZRHW && tc >= 1u && nf0 >= 2u && (tc == 1u || nf1 >= 2u)) {
+            if (tc == 1u) {
+                if (has_diff) {
+                    for (uint32_t i = 0; i < count; i++, src += stride) {
+                        D3D8Vert *v = &dst[i];
+                        v->px = fast_f32(src + 0u);
+                        v->py = fast_f32(src + 4u);
+                        v->pz = fast_f32(src + 8u);
+                        v->rhw = 1.0f;
+                        v->diffuse = fast_le32(src + off_diff);
+                        float u0 = fast_f32(src + off_uv0);
+                        float v0 = fast_f32(src + off_uv0 + 4u);
+                        v->u0 = u0; v->v0 = v0;
+                        v->u1 = u0; v->v1 = v0;
+                        v->tex_count = 1u;
+                        v->is_rhw = 0u;
+                        v->has_normal = hn;
+                        v->has_diffuse = 1u;
+                    }
+                } else {
+                    for (uint32_t i = 0; i < count; i++, src += stride) {
+                        D3D8Vert *v = &dst[i];
+                        v->px = fast_f32(src + 0u);
+                        v->py = fast_f32(src + 4u);
+                        v->pz = fast_f32(src + 8u);
+                        v->rhw = 1.0f;
+                        v->diffuse = 0xFFFFFFFFu;
+                        float u0 = fast_f32(src + off_uv0);
+                        float v0 = fast_f32(src + off_uv0 + 4u);
+                        v->u0 = u0; v->v0 = v0;
+                        v->u1 = u0; v->v1 = v0;
+                        v->tex_count = 1u;
+                        v->is_rhw = 0u;
+                        v->has_normal = hn;
+                        v->has_diffuse = 0u;
+                    }
+                }
+            } else {
+                if (has_diff) {
+                    for (uint32_t i = 0; i < count; i++, src += stride) {
+                        D3D8Vert *v = &dst[i];
+                        v->px = fast_f32(src + 0u);
+                        v->py = fast_f32(src + 4u);
+                        v->pz = fast_f32(src + 8u);
+                        v->rhw = 1.0f;
+                        v->diffuse = fast_le32(src + off_diff);
+                        v->u0 = fast_f32(src + off_uv0);
+                        v->v0 = fast_f32(src + off_uv0 + 4u);
+                        v->u1 = fast_f32(src + off_uv1);
+                        v->v1 = fast_f32(src + off_uv1 + 4u);
+                        v->tex_count = tc_clamp;
+                        v->is_rhw = 0u;
+                        v->has_normal = hn;
+                        v->has_diffuse = 1u;
+                    }
+                } else {
+                    for (uint32_t i = 0; i < count; i++, src += stride) {
+                        D3D8Vert *v = &dst[i];
+                        v->px = fast_f32(src + 0u);
+                        v->py = fast_f32(src + 4u);
+                        v->pz = fast_f32(src + 8u);
+                        v->rhw = 1.0f;
+                        v->diffuse = 0xFFFFFFFFu;
+                        v->u0 = fast_f32(src + off_uv0);
+                        v->v0 = fast_f32(src + off_uv0 + 4u);
+                        v->u1 = fast_f32(src + off_uv1);
+                        v->v1 = fast_f32(src + off_uv1 + 4u);
+                        v->tex_count = tc_clamp;
+                        v->is_rhw = 0u;
+                        v->has_normal = hn;
+                        v->has_diffuse = 0u;
+                    }
+                }
+            }
+            return 1;
+        }
+
+        /* v14 Fast Path B: 2D XYZRHW HUD/UI draws */
+        if (pos_type == D3DFVF_XYZRHW && tc <= 1u && (tc == 0u || nf0 >= 2u)) {
+            for (uint32_t i = 0; i < count; i++, src += stride) {
+                D3D8Vert *v = &dst[i];
+                v->px = fast_f32(src + 0u) * sx;
+                v->py = fast_f32(src + 4u) * sy;
+                v->pz = fast_f32(src + 8u);
+                v->rhw = fast_f32(src + 12u);
+                v->diffuse = has_diff ? fast_le32(src + off_diff) : 0xFFFFFFFFu;
+                float u0 = (tc == 1u) ? fast_f32(src + off_uv0) : 0.0f;
+                float v0 = (tc == 1u) ? fast_f32(src + off_uv0 + 4u) : 0.0f;
+                v->u0 = u0; v->v0 = v0;
+                v->u1 = u0; v->v1 = v0;
+                v->tex_count = tc_clamp;
+                v->is_rhw = 1u;
+                v->has_normal = hn;
+                v->has_diffuse = hd;
+            }
+            return 1;
+        }
+
+        /* General single-page fallback */
         for (uint32_t i = 0; i < count; i++, src += stride) {
             D3D8Vert *v = &dst[i];
             if (pos_type == D3DFVF_XYZRHW) {
@@ -813,7 +923,7 @@ static int d3d8_unpack_verts_to(D3D8Vert *dst, uint32_t guest_vptr, uint32_t str
                 v->rhw = 1.0f;
                 v->is_rhw = 0u;
             }
-            v->has_normal = (uint8_t)has_norm;
+            v->has_normal = hn;
             if (has_diff) {
                 v->diffuse = fast_le32(src + off_diff);
                 v->has_diffuse = 1u;
