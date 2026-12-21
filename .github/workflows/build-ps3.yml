@@ -14,14 +14,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Restore cached libigi2_recomp.a (v6 - Cell PPU + FastMem)
+      - name: Restore cached libigi2_recomp.a (v7 - Compact FastMem)
         uses: actions/cache/restore@v4
         id: recomp-cache
         with:
           path: recomp_cache
-          key: igi2-recomp-v6-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v7-${{ hashFiles('igi2.exe') }}
 
-      - name: Build libigi2_recomp.a (v6 Cell PPU + FastMem)
+      - name: Build libigi2_recomp.a (v7 Compact FastMem)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
         run: |
           set -e
@@ -154,8 +154,8 @@ jobs:
               __asm__ ("stwbrx %1, 0, %2" : "=m"(*(igi2_u32_a *)p) : "r"(v), "r"(p));
           }
 
-          static inline __attribute__((always_inline)) uint8_t  igi2_rd8 (uint32_t a) { return *igi2_gptr(a); }
-          static inline __attribute__((always_inline)) uint16_t igi2_rd16(uint32_t a) {
+          static inline uint8_t  igi2_rd8 (uint32_t a) { return *igi2_gptr(a); }
+          static inline uint16_t igi2_rd16(uint32_t a) {
               uint32_t off = a & GUEST_PAGE_MASK;
               if (__builtin_expect(off <= (GUEST_PAGE_MASK - 1u), 1)) {
                   uint32_t pg = (a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
@@ -165,7 +165,7 @@ jobs:
               }
               return (uint16_t)igi2_rd8(a) | ((uint16_t)igi2_rd8(a + 1u) << 8);
           }
-          static inline __attribute__((always_inline)) uint32_t igi2_rd32(uint32_t a) {
+          static inline uint32_t igi2_rd32(uint32_t a) {
               uint32_t off = a & GUEST_PAGE_MASK;
               if (__builtin_expect(off <= (GUEST_PAGE_MASK - 3u), 1)) {
                   uint32_t pg = (a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
@@ -185,8 +185,8 @@ jobs:
           static inline double igi2_rdf64(uint32_t a) {
               uint64_t u = igi2_rd64(a); double d; memcpy(&d, &u, 8); return d;
           }
-          static inline __attribute__((always_inline)) void igi2_wr8 (uint32_t a, uint8_t  v) { *igi2_gptr(a) = v; }
-          static inline __attribute__((always_inline)) void igi2_wr16(uint32_t a, uint16_t v) {
+          static inline void igi2_wr8 (uint32_t a, uint8_t  v) { *igi2_gptr(a) = v; }
+          static inline void igi2_wr16(uint32_t a, uint16_t v) {
               uint32_t off = a & GUEST_PAGE_MASK;
               if (__builtin_expect(off <= (GUEST_PAGE_MASK - 1u), 1)) {
                   uint32_t pg = (a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
@@ -196,7 +196,7 @@ jobs:
               }
               igi2_wr8(a, (uint8_t)v); igi2_wr8(a + 1u, (uint8_t)(v >> 8));
           }
-          static inline __attribute__((always_inline)) void igi2_wr32(uint32_t a, uint32_t v) {
+          static inline void igi2_wr32(uint32_t a, uint32_t v) {
               uint32_t off = a & GUEST_PAGE_MASK;
               if (__builtin_expect(off <= (GUEST_PAGE_MASK - 3u), 1)) {
                   uint32_t pg = (a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
@@ -335,21 +335,21 @@ jobs:
           EOF
 
           mkdir -p recomp_obj
-          find recomp_out -maxdepth 1 -name '*.c' | sort | xargs -P4 -I{} bash -c '
+          find recomp_out -maxdepth 1 -name '*.c' | sort | xargs -P"$(nproc)" -I{} bash -c '
             src="$1"
             base=$(basename "$src" .c)
-            "$PS3DEV/ppu/bin/ppu-gcc" -O2 -mcpu=cell -mtune=cell -fno-math-errno -fno-trapping-math -fno-strict-aliasing -std=c11 -Wno-unused-variable -Wno-unused-function -Wno-unused-label -I./recomp_cache/include -I./recomp_out -c "$src" -o "recomp_obj/${base}.o"
+            "$PS3DEV/ppu/bin/ppu-gcc" -O2 -fno-math-errno -fno-trapping-math -fno-strict-aliasing -std=c11 -Wno-unused-variable -Wno-unused-function -Wno-unused-label -I./recomp_cache/include -I./recomp_out -c "$src" -o "recomp_obj/${base}.o"
           ' _ {}
 
           "$PS3DEV/ppu/bin/ppu-ar" rcs recomp_cache/libigi2_recomp.a recomp_obj/*.o
           ls -lh recomp_cache/libigi2_recomp.a
 
-      - name: Save cached libigi2_recomp.a (v6 - Cell PPU + FastMem)
+      - name: Save cached libigi2_recomp.a (v7 - Compact FastMem)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: recomp_cache
-          key: igi2-recomp-v6-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v7-${{ hashFiles('igi2.exe') }}
 
       - name: Verify recomp_cache
         run: |
