@@ -14,14 +14,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Restore cached libigi2_recomp.a (v4 - 512MB virtual RAM)
+      - name: Restore cached libigi2_recomp.a (v6 - Cell PPU + FastMem)
         uses: actions/cache/restore@v4
         id: recomp-cache
         with:
           path: recomp_cache
-          key: igi2-recomp-v5-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v6-${{ hashFiles('igi2.exe') }}
 
-      - name: Build libigi2_recomp.a (v4 512MB sparse LE override)
+      - name: Build libigi2_recomp.a (v6 Cell PPU + FastMem)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
         run: |
           set -e
@@ -154,13 +154,25 @@ jobs:
               __asm__ ("stwbrx %1, 0, %2" : "=m"(*(igi2_u32_a *)p) : "r"(v), "r"(p));
           }
 
-          static inline uint8_t  igi2_rd8 (uint32_t a) { return *igi2_gptr(a); }
-          static inline uint16_t igi2_rd16(uint32_t a) {
-              if (__builtin_expect(((a & GUEST_PAGE_MASK) <= (GUEST_PAGE_MASK - 1u)), 1)) return igi2_ld16(igi2_gptr(a));
+          static inline __attribute__((always_inline)) uint8_t  igi2_rd8 (uint32_t a) { return *igi2_gptr(a); }
+          static inline __attribute__((always_inline)) uint16_t igi2_rd16(uint32_t a) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              if (__builtin_expect(off <= (GUEST_PAGE_MASK - 1u), 1)) {
+                  uint32_t pg = (a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
+                  uint8_t *b = g_guest_pages[pg];
+                  if (__builtin_expect(!b, 0)) b = guest_page_fault(pg);
+                  return igi2_ld16(b + off);
+              }
               return (uint16_t)igi2_rd8(a) | ((uint16_t)igi2_rd8(a + 1u) << 8);
           }
-          static inline uint32_t igi2_rd32(uint32_t a) {
-              if (__builtin_expect(((a & GUEST_PAGE_MASK) <= (GUEST_PAGE_MASK - 3u)), 1)) return igi2_ld32(igi2_gptr(a));
+          static inline __attribute__((always_inline)) uint32_t igi2_rd32(uint32_t a) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              if (__builtin_expect(off <= (GUEST_PAGE_MASK - 3u), 1)) {
+                  uint32_t pg = (a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
+                  uint8_t *b = g_guest_pages[pg];
+                  if (__builtin_expect(!b, 0)) b = guest_page_fault(pg);
+                  return igi2_ld32(b + off);
+              }
               return (uint32_t)igi2_rd8(a) | ((uint32_t)igi2_rd8(a + 1u) << 8)
                    | ((uint32_t)igi2_rd8(a + 2u) << 16) | ((uint32_t)igi2_rd8(a + 3u) << 24);
           }
@@ -173,13 +185,25 @@ jobs:
           static inline double igi2_rdf64(uint32_t a) {
               uint64_t u = igi2_rd64(a); double d; memcpy(&d, &u, 8); return d;
           }
-          static inline void igi2_wr8 (uint32_t a, uint8_t  v) { *igi2_gptr(a) = v; }
-          static inline void igi2_wr16(uint32_t a, uint16_t v) {
-              if (__builtin_expect(((a & GUEST_PAGE_MASK) <= (GUEST_PAGE_MASK - 1u)), 1)) { igi2_st16(igi2_gptr(a), v); return; }
+          static inline __attribute__((always_inline)) void igi2_wr8 (uint32_t a, uint8_t  v) { *igi2_gptr(a) = v; }
+          static inline __attribute__((always_inline)) void igi2_wr16(uint32_t a, uint16_t v) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              if (__builtin_expect(off <= (GUEST_PAGE_MASK - 1u), 1)) {
+                  uint32_t pg = (a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
+                  uint8_t *b = g_guest_pages[pg];
+                  if (__builtin_expect(!b, 0)) b = guest_page_fault(pg);
+                  igi2_st16(b + off, v); return;
+              }
               igi2_wr8(a, (uint8_t)v); igi2_wr8(a + 1u, (uint8_t)(v >> 8));
           }
-          static inline void igi2_wr32(uint32_t a, uint32_t v) {
-              if (__builtin_expect(((a & GUEST_PAGE_MASK) <= (GUEST_PAGE_MASK - 3u)), 1)) { igi2_st32(igi2_gptr(a), v); return; }
+          static inline __attribute__((always_inline)) void igi2_wr32(uint32_t a, uint32_t v) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              if (__builtin_expect(off <= (GUEST_PAGE_MASK - 3u), 1)) {
+                  uint32_t pg = (a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
+                  uint8_t *b = g_guest_pages[pg];
+                  if (__builtin_expect(!b, 0)) b = guest_page_fault(pg);
+                  igi2_st32(b + off, v); return;
+              }
               igi2_wr8(a, (uint8_t)v); igi2_wr8(a + 1u, (uint8_t)(v >> 8));
               igi2_wr8(a + 2u, (uint8_t)(v >> 16)); igi2_wr8(a + 3u, (uint8_t)(v >> 24));
           }
@@ -251,7 +275,7 @@ jobs:
               return r;
           }
 
-          #define IGI2_P2A(p)   ((uint32_t)((uintptr_t)(p) - (uintptr_t)g_mem))
+          #define IGI2_P2A(p)   ((uint32_t)(uintptr_t)(p))
 
           #undef GRD8
           #undef GRD16
@@ -314,18 +338,18 @@ jobs:
           find recomp_out -maxdepth 1 -name '*.c' | sort | xargs -P4 -I{} bash -c '
             src="$1"
             base=$(basename "$src" .c)
-            "$PS3DEV/ppu/bin/ppu-gcc" -O2 -std=c11 -Wno-unused-variable -Wno-unused-function -Wno-unused-label -I./recomp_cache/include -I./recomp_out -c "$src" -o "recomp_obj/${base}.o"
+            "$PS3DEV/ppu/bin/ppu-gcc" -O2 -mcpu=cell -mtune=cell -fno-math-errno -fno-trapping-math -fno-strict-aliasing -std=c11 -Wno-unused-variable -Wno-unused-function -Wno-unused-label -I./recomp_cache/include -I./recomp_out -c "$src" -o "recomp_obj/${base}.o"
           ' _ {}
 
           "$PS3DEV/ppu/bin/ppu-ar" rcs recomp_cache/libigi2_recomp.a recomp_obj/*.o
           ls -lh recomp_cache/libigi2_recomp.a
 
-      - name: Save cached libigi2_recomp.a (v4 - 512MB virtual RAM)
+      - name: Save cached libigi2_recomp.a (v6 - Cell PPU + FastMem)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: recomp_cache
-          key: igi2-recomp-v5-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v6-${{ hashFiles('igi2.exe') }}
 
       - name: Verify recomp_cache
         run: |
