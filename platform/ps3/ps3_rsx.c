@@ -632,7 +632,7 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
     }
 
     int is_dxt = (d3dfmt == D3DFMT_DXT1 || d3dfmt == D3DFMT_DXT3 || d3dfmt == D3DFMT_DXT5);
-    int use_16 = (!is_dxt && w > 0u && h > 0u && (w * h) >= 4096u && byte_size >= w * h * 4u);
+    int use_16 = (!is_dxt && w > 0u && h > 0u && (w * h) >= 65536u && byte_size >= w * h * 4u);
     u8 gcm_fmt = (u8)(0x85u | 0x20u);
     u32 pitch  = w * 4u;
     if (d3dfmt == D3DFMT_DXT1) {
