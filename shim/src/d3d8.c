@@ -170,13 +170,22 @@ void d3d8_register_backend(const D3D8BackendOps *ops) {
 
 /* ---- Resource Tables ---- */
 typedef struct {
-    int      used;
-    uint32_t guest_obj;
-    uint32_t length;
-    uint32_t usage;
-    uint32_t fvf;
-    uint32_t guest_data;
-    int      refcount;
+    int       used;
+    uint32_t  guest_obj;
+    uint32_t  length;
+    uint32_t  usage;
+    uint32_t  fvf;
+    uint32_t  guest_data;
+    int       refcount;
+    uint8_t   vb_dirty;
+    uint8_t   vb_dynamic;
+    uint32_t  vb_locks;
+    uint32_t  cache_fvf;
+    uint32_t  cache_stride;
+    uint32_t  cache_count;
+    uint32_t  cache_bb_w;
+    uint32_t  cache_bb_h;
+    D3D8Vert *cache_verts;
 } D3D8VB;
 
 typedef struct {
@@ -282,6 +291,22 @@ static D3D8VSDecl g_vs_decls[D3D8_MAX_VS];
 static float      g_vs_const[96][4];
 static uint32_t   g_vs_out_log_mask = 0u;
 uint64_t          g_d3d8_unp_us = 0;
+#define D3D8_VB_CACHE_MAX_BYTES (10u * 1024u * 1024u)
+static uint32_t   g_vb_cache_bytes = 0u;
+static uint32_t   g_vb_cache_hits  = 0u;
+static uint32_t   g_vb_cache_fills = 0u;
+static uint32_t   g_vb_cache_miss  = 0u;
+
+static void d3d8_vb_free_cache(D3D8VB *vb) {
+    if (vb && vb->cache_verts) {
+        uint32_t sz = vb->cache_count * (uint32_t)sizeof(D3D8Vert);
+        if (g_vb_cache_bytes >= sz) g_vb_cache_bytes -= sz;
+        else g_vb_cache_bytes = 0u;
+        free(vb->cache_verts);
+        vb->cache_verts = NULL;
+        vb->cache_count = 0u;
+    }
+}
 static inline uint64_t d3d8_now_us(void) {
 #if defined(__powerpc__) || defined(__powerpc64__) || defined(__PPU__)
     uint64_t tb;
@@ -730,17 +755,10 @@ static inline float fast_f32(const uint8_t *p) {
     return u32_to_f32(fast_le32(p));
 }
 
-static int d3d8_unpack_verts(uint32_t guest_vptr, uint32_t stride, uint32_t fvf, uint32_t count) {
-    if (count == 0) return 0;
+static int d3d8_unpack_verts_to(D3D8Vert *dst, uint32_t guest_vptr, uint32_t stride, uint32_t fvf, uint32_t count) {
+    if (!dst || count == 0) return 0;
     if (stride == 0) stride = d3d8_fvf_stride(fvf);
     if (stride == 0) return 0;
-
-    if (count > g_vert_cap) {
-        D3D8Vert *nb = (D3D8Vert *)realloc(g_vert_scratch, (size_t)count * sizeof(D3D8Vert));
-        if (!nb) return 0;
-        g_vert_scratch = nb;
-        g_vert_cap = count;
-    }
 
     uint32_t pos_type = fvf & D3DFVF_POSITION_MASK;
     uint32_t tc = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
@@ -777,7 +795,7 @@ static int d3d8_unpack_verts(uint32_t guest_vptr, uint32_t stride, uint32_t fvf,
     if (page_ptr && total_bytes >= count && (pg_off + total_bytes) <= GUEST_PAGE_SIZE) {
         const uint8_t *src = page_ptr + pg_off;
         for (uint32_t i = 0; i < count; i++, src += stride) {
-            D3D8Vert *v = &g_vert_scratch[i];
+            D3D8Vert *v = &dst[i];
             if (pos_type == D3DFVF_XYZRHW) {
                 v->px = fast_f32(src + 0u) * sx;
                 v->py = fast_f32(src + 4u) * sy;
@@ -823,7 +841,7 @@ static int d3d8_unpack_verts(uint32_t guest_vptr, uint32_t stride, uint32_t fvf,
     /* Cross-page fallback path */
     for (uint32_t i = 0; i < count; i++) {
         uint32_t p = guest_vptr + i * stride;
-        D3D8Vert *v = &g_vert_scratch[i];
+        D3D8Vert *v = &dst[i];
         v->rhw = 1.0f;
         v->diffuse = 0xFFFFFFFFu;
         v->specular = 0x00000000u;
@@ -860,6 +878,67 @@ static int d3d8_unpack_verts(uint32_t guest_vptr, uint32_t stride, uint32_t fvf,
         }
     }
     return 1;
+}
+
+static int d3d8_unpack_verts(uint32_t guest_vptr, uint32_t stride, uint32_t fvf, uint32_t count) {
+    if (count == 0) return 0;
+    if (stride == 0) stride = d3d8_fvf_stride(fvf);
+    if (stride == 0) return 0;
+    if (count > g_vert_cap) {
+        D3D8Vert *nb = (D3D8Vert *)realloc(g_vert_scratch, (size_t)count * sizeof(D3D8Vert));
+        if (!nb) return 0;
+        g_vert_scratch = nb;
+        g_vert_cap = count;
+    }
+    return d3d8_unpack_verts_to(g_vert_scratch, guest_vptr, stride, fvf, count);
+}
+
+static const D3D8Vert *d3d8_vb_get_verts(int32_t vbid, uint32_t vbase, uint32_t count,
+                                         uint32_t stride, uint32_t fvf) {
+    if (vbid < 0 || vbid >= D3D8_MAX_VBS || !g_vbs[vbid].used || count == 0u) return NULL;
+    D3D8VB *vb = &g_vbs[vbid];
+    if (stride == 0u) stride = d3d8_fvf_stride(fvf);
+    if (stride == 0u) return NULL;
+
+    if (!vb->vb_dynamic && vb->length >= stride) {
+        uint32_t total_v = vb->length / stride;
+        if (!vb->vb_dirty && vb->cache_verts &&
+            vb->cache_fvf == fvf && vb->cache_stride == stride &&
+            vb->cache_bb_w == g_st.backbuf_w && vb->cache_bb_h == g_st.backbuf_h &&
+            vbase <= vb->cache_count && count <= (vb->cache_count - vbase)) {
+            g_vb_cache_hits++;
+            return &vb->cache_verts[vbase];
+        }
+        if (total_v > 0u && total_v <= 65536u &&
+            vbase <= total_v && count <= (total_v - vbase)) {
+            uint32_t need = total_v * (uint32_t)sizeof(D3D8Vert);
+            uint32_t cur_sz = vb->cache_verts ? (vb->cache_count * (uint32_t)sizeof(D3D8Vert)) : 0u;
+            if ((g_vb_cache_bytes - cur_sz + need) <= D3D8_VB_CACHE_MAX_BYTES) {
+                d3d8_vb_free_cache(vb);
+                D3D8Vert *buf = (D3D8Vert *)malloc((size_t)need);
+                if (buf) {
+                    if (d3d8_unpack_verts_to(buf, vb->guest_data, stride, fvf, total_v)) {
+                        vb->cache_verts  = buf;
+                        vb->cache_count  = total_v;
+                        vb->cache_fvf    = fvf;
+                        vb->cache_stride = stride;
+                        vb->cache_bb_w   = g_st.backbuf_w;
+                        vb->cache_bb_h   = g_st.backbuf_h;
+                        vb->vb_dirty     = 0u;
+                        g_vb_cache_bytes += need;
+                        g_vb_cache_fills++;
+                        return &vb->cache_verts[vbase];
+                    }
+                    free(buf);
+                }
+            }
+        }
+    }
+    g_vb_cache_miss++;
+    if (d3d8_unpack_verts(vb->guest_data + vbase * stride, stride, fvf, count)) {
+        return g_vert_scratch;
+    }
+    return NULL;
 }
 
 static inline uint32_t vsd_dtype_bytes(uint32_t dtype) {
@@ -1732,10 +1811,12 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                           (unsigned)s_pres_n, (unsigned)g_st.backbuf_w,
                           (unsigned)g_st.backbuf_h, (int)g_st.bound_tex[0],
                           (unsigned)g_cur_fvf);
-                igi2_logf("D3D8_STAT", "dp=%u dip=%u dpup=%u dipup=%u vs=%u vb1=%u clip=%u stenc=%u offrt=%u",
+                igi2_logf("D3D8_STAT", "dp=%u dip=%u dpup=%u dipup=%u vs=%u vb1=%u clip=%u stenc=%u offrt=%u vbc_hit=%u fill=%u miss=%u kb=%u",
                           (unsigned)g_st_dp, (unsigned)g_st_dip, (unsigned)g_st_dpup, (unsigned)g_st_dipup,
                           (unsigned)g_st_vs, (unsigned)g_st_vb1,
-                          (unsigned)g_st_clip, (unsigned)g_st_stenc, (unsigned)g_st_offrt);
+                          (unsigned)g_st_clip, (unsigned)g_st_stenc, (unsigned)g_st_offrt,
+                          (unsigned)g_vb_cache_hits, (unsigned)g_vb_cache_fills, (unsigned)g_vb_cache_miss,
+                          (unsigned)(g_vb_cache_bytes >> 10));
                 {
                     uint32_t printed = 0u;
                     for (uint32_t vi = 0u; vi < D3D8_MAX_VS && printed < 2u; vi++) {
@@ -1760,6 +1841,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             win32_on_present(g_st_dp + g_st_dip + g_st_dpup + g_st_dipup);
             g_st_dp = g_st_dip = g_st_dpup = g_st_dipup = 0u;
             g_st_vs = g_st_vb1 = g_st_clip = g_st_stenc = g_st_offrt = 0u;
+            g_vb_cache_hits = g_vb_cache_fills = g_vb_cache_miss = 0u;
             g_offscreen_rt = 0;
             if (g_backend.on_present) g_backend.on_present();
             return D3D_OK;
@@ -1831,10 +1913,13 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             for (int32_t i = 0; i < D3D8_MAX_VBS; i++) if (!g_vbs[i].used) { id = i; break; }
             if (id < 0) { igi2_logf("D3D8", "OOVM: VBs full (%d)", D3D8_MAX_VBS); return D3DERR_OUTOFVIDEOMEMORY; }
             D3D8VB *vb = &g_vbs[id];
+            memset(vb, 0, sizeof(*vb));
             vb->used = 1; vb->refcount = 1;
             vb->guest_obj = alloc_com_obj_id(g_vtbl_vb, id);
             vb->length = a1 ? a1 : 64u; vb->usage = a2; vb->fvf = a3;
             vb->guest_data = igi2_heap_alloc(vb->length);
+            vb->vb_dirty = 1u;
+            vb->vb_dynamic = (a2 & 0x00000200u) ? 1u : 0u;
             if (a5) WR32(a5, vb->guest_obj);
             return D3D_OK;
         }
@@ -2240,19 +2325,22 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 uint32_t stride = g_stream_stride[0];
                 uint32_t fvf = g_cur_fvf ? g_cur_fvf : g_vbs[vbid].fvf;
                 uint64_t ut0 = d3d8_now_us();
-                int unp_ok = (g_cur_is_vs && g_cur_vs_idx >= 0 && g_cur_vs_idx < (int32_t)D3D8_MAX_VS && g_vs_decls[g_cur_vs_idx].valid && (g_vs_decls[g_cur_vs_idx].num_streams > 1u || g_vs_decls[g_cur_vs_idx].code_len > 1u))
-                    ? d3d8_unpack_verts_decl(&g_vs_decls[g_cur_vs_idx], a2, nv)
-                    : d3d8_unpack_verts(g_vbs[vbid].guest_data + a2 * stride, stride, fvf, nv);
+                const D3D8Vert *vptr = NULL;
+                if (g_cur_is_vs && g_cur_vs_idx >= 0 && g_cur_vs_idx < (int32_t)D3D8_MAX_VS && g_vs_decls[g_cur_vs_idx].valid && (g_vs_decls[g_cur_vs_idx].num_streams > 1u || g_vs_decls[g_cur_vs_idx].code_len > 1u)) {
+                    if (d3d8_unpack_verts_decl(&g_vs_decls[g_cur_vs_idx], a2, nv)) vptr = g_vert_scratch;
+                } else {
+                    vptr = d3d8_vb_get_verts(vbid, a2, nv, stride, fvf);
+                }
                 g_d3d8_unp_us += (d3d8_now_us() - ut0);
-                if (unp_ok) {
+                if (vptr) {
                     static int s_dp_logged = 0;
                     if (!s_dp_logged) {
                         s_dp_logged = 1;
                         igi2_logf("D3D8", "FIRST DrawPrimitive: type=%u nv=%u stride=%u fvf=0x%X tex0=%d",
                                   (unsigned)a1, (unsigned)nv, (unsigned)stride, (unsigned)fvf, (int)g_st.bound_tex[0]);
                     }
-                    if (g_vert_scratch[0].is_rhw == 0u) update_mvp();
-                    g_backend.on_draw(a1, g_vert_scratch, nv, NULL, 0u, &g_st);
+                    if (vptr[0].is_rhw == 0u) update_mvp();
+                    g_backend.on_draw(a1, vptr, nv, NULL, 0u, &g_st);
                 }
             }
             return D3D_OK;
@@ -2273,11 +2361,14 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 uint32_t fvf = g_cur_fvf ? g_cur_fvf : g_vbs[vbid].fvf;
                 uint32_t vbase = g_base_vidx + a2;
                 uint64_t ut0 = d3d8_now_us();
-                int unp_ok = (g_cur_is_vs && g_cur_vs_idx >= 0 && g_cur_vs_idx < (int32_t)D3D8_MAX_VS && g_vs_decls[g_cur_vs_idx].valid && (g_vs_decls[g_cur_vs_idx].num_streams > 1u || g_vs_decls[g_cur_vs_idx].code_len > 1u))
-                    ? d3d8_unpack_verts_decl(&g_vs_decls[g_cur_vs_idx], vbase, a3)
-                    : d3d8_unpack_verts(g_vbs[vbid].guest_data + vbase * stride, stride, fvf, a3);
+                const D3D8Vert *vptr = NULL;
+                if (g_cur_is_vs && g_cur_vs_idx >= 0 && g_cur_vs_idx < (int32_t)D3D8_MAX_VS && g_vs_decls[g_cur_vs_idx].valid && (g_vs_decls[g_cur_vs_idx].num_streams > 1u || g_vs_decls[g_cur_vs_idx].code_len > 1u)) {
+                    if (d3d8_unpack_verts_decl(&g_vs_decls[g_cur_vs_idx], vbase, a3)) vptr = g_vert_scratch;
+                } else {
+                    vptr = d3d8_vb_get_verts(vbid, vbase, a3, stride, fvf);
+                }
                 g_d3d8_unp_us += (d3d8_now_us() - ut0);
-                if (unp_ok) {
+                if (vptr) {
                     if (ni > g_idx_cap) {
                         uint16_t *nb = (uint16_t *)realloc(g_idx_scratch, (size_t)ni * sizeof(uint16_t));
                         if (!nb) return D3D_OK;
@@ -2328,8 +2419,8 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                                       (unsigned)a1, (unsigned)a3, (unsigned)ni, (unsigned)fvf, (int)g_st.bound_tex[0]);
                         }
                     }
-                    if (g_vert_scratch[0].is_rhw == 0u) update_mvp();
-                    g_backend.on_draw(a1, g_vert_scratch, a3, g_idx_scratch, ni, &g_st);
+                    if (vptr[0].is_rhw == 0u) update_mvp();
+                    g_backend.on_draw(a1, vptr, a3, g_idx_scratch, ni, &g_st);
                 }
             }
             return D3D_OK;
@@ -2587,6 +2678,7 @@ static uint32_t dispatch_vb(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
         case 1:  *out_pop = 4u;  return (id >= 0) ? (uint32_t)(++g_vbs[id].refcount) : 1u;
         case 2:  *out_pop = 4u;
             if (id >= 0 && --g_vbs[id].refcount <= 0) {
+                d3d8_vb_free_cache(&g_vbs[id]);
                 if (g_vbs[id].guest_data) { igi2_heap_free(g_vbs[id].guest_data); g_vbs[id].guest_data = 0u; }
                 if (g_vbs[id].guest_obj)  { igi2_heap_free(g_vbs[id].guest_obj);  g_vbs[id].guest_obj  = 0u; }
                 g_vbs[id].used = 0;
@@ -2598,6 +2690,17 @@ static uint32_t dispatch_vb(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
         case 11: /* Lock(offset, size, ppbData, flags) */
             *out_pop = 20u;
             if (id < 0 || !a3) return D3DERR_INVALIDCALL;
+            {
+                uint32_t lflags = RD32(esp + 20u);
+                if (!(lflags & 0x10u)) { /* not D3DLOCK_READONLY */
+                    g_vbs[id].vb_dirty = 1u;
+                    g_vbs[id].vb_locks++;
+                    if (g_vbs[id].vb_locks > 3u) {
+                        g_vbs[id].vb_dynamic = 1u;
+                        d3d8_vb_free_cache(&g_vbs[id]);
+                    }
+                }
+            }
             WR32(a3, g_vbs[id].guest_data + a1);
             return D3D_OK;
         case 12: *out_pop = 4u;  return D3D_OK;
