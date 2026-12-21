@@ -254,8 +254,8 @@ static uint32_t find_mp3_start_guest(uint32_t base, uint32_t len, int *out_found
         return (skip < len) ? skip : nz;
     }
 
-    /* Scan up to 64 bytes from first non-zero byte for 2 consecutive valid MPEG Layer III frames */
-    uint32_t scan_end = nz + 64u;
+    /* Scan up to 4096 bytes from first non-zero byte for 2 consecutive valid MPEG Layer III frames */
+    uint32_t scan_end = nz + 4096u;
     if (scan_end + 4u > len) scan_end = len - 4u;
     for (uint32_t i = nz; i <= scan_end; i++) {
         uint8_t b0 = RD8(base + i);
@@ -980,6 +980,12 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
                         idx = 0u;
                     } else {
                         v->status = MSS_SMP_DONE;
+                        if (v->byte_len >= 200000u) {
+                            igi2_logf("MSS_DONE", "va=0x%08X len=%u rate=%u fmt=%u host=%u loop=%d",
+                                      (unsigned)v->guest_addr, (unsigned)v->byte_len,
+                                      (unsigned)v->rate, (unsigned)v->fmt,
+                                      (unsigned)v->host_frames, v->loop_count);
+                        }
                         break;
                     }
                 }
@@ -1191,18 +1197,38 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         if (ulen) guest_mem_unpin_range(uva, ulen);
     } else if (!strcmp(name, "_AIL_set_sample_address@12")) {
         uint32_t uva = 0, ulen = 0;
+        uint32_t w0 = (a[1] && a[2] >= 4u)  ? RD32(a[1])       : 0u;
+        uint32_t w1 = (a[1] && a[2] >= 8u)  ? RD32(a[1] + 4u)  : 0u;
+        uint32_t w2 = (a[1] && a[2] >= 12u) ? RD32(a[1] + 8u)  : 0u;
+        uint32_t w3 = (a[1] && a[2] >= 16u) ? RD32(a[1] + 12u) : 0u;
+        int is_riff = (a[1] && a[2] >= 44u && w0 == 0x46464952u && w2 == 0x45564157u); /* RIFF..WAVE */
         int is_mp3 = 0;
-        uint32_t addr_mp3_skip = find_mp3_start_guest(a[1], a[2], &is_mp3);
+        uint32_t addr_mp3_skip = is_riff ? 0u : find_mp3_start_guest(a[1], a[2], &is_mp3);
         (void)addr_mp3_skip;
-        int zero_lead = (!is_mp3 && a[1] && a[2] >= 8u &&
-                         RD32(a[1]) == 0u && RD32(a[1] + 4u) == 0u);
+        int zero_lead = (!is_mp3 && !is_riff && a[1] && a[2] >= 8u && w0 == 0u && w1 == 0u);
+        MssVoice riff_tmp;
+        int riff_ok = 0;
+        if (is_riff) {
+            memset(&riff_tmp, 0, sizeof(riff_tmp));
+            riff_ok = load_guest_sample_file(&riff_tmp, a[1], a[2], NULL);
+        }
         mss_lock();
         MssVoice *v = get_2d(a[0]);
         if (v) {
             v->status = MSS_SMP_STOPPED;
             voice_unpin_locked(v, &uva, &ulen);
             voice_free_host_pcm(v);
-            if (is_mp3) {
+            if (riff_ok) {
+                v->guest_addr    = riff_tmp.guest_addr;
+                v->byte_len      = riff_tmp.byte_len;
+                v->fmt           = riff_tmp.fmt;
+                v->signed_pcm    = riff_tmp.signed_pcm;
+                v->rate          = riff_tmp.rate ? riff_tmp.rate : v->rate;
+                v->host_pcm      = riff_tmp.host_pcm;
+                v->host_frames   = riff_tmp.host_frames;
+                v->host_channels = riff_tmp.host_channels;
+                v->mp3_st        = riff_tmp.mp3_st;
+            } else if (is_mp3) {
 #ifdef IGI2_HAS_MINIMP3
                 uint32_t skip = (addr_mp3_skip < a[2]) ? addr_mp3_skip : 0u;
                 MssMp3State *st = mp3_state_create(skip, a[2]);
@@ -1230,22 +1256,25 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
                 }
             }
             v->pos_frames = 0.0;
+        } else if (riff_ok) {
+            voice_free_host_pcm(&riff_tmp);
         }
         mss_unlock();
         if (ulen) guest_mem_unpin_range(uva, ulen);
-        if (is_mp3 && g_diag_cfg < 12u) {
+        if (is_mp3 && (g_diag_cfg < 12u || a[2] >= 200000u)) {
             g_diag_cfg++;
 #ifdef IGI2_HAS_MINIMP3
-            igi2_logf("MSS", "MP3_ADDR_OK h=0x%X va=0x%08X len=%u (streaming minimp3)",
-                      (unsigned)a[0], (unsigned)a[1], (unsigned)a[2]);
+            igi2_logf("MSS", "MP3_ADDR_OK h=0x%X va=0x%08X len=%u skip=%u (streaming minimp3)",
+                      (unsigned)a[0], (unsigned)a[1], (unsigned)a[2], (unsigned)addr_mp3_skip);
 #else
             igi2_logf("MSS", "UNSUP_MP3_ADDR h=0x%X va=0x%08X len=%u (no minimp3)",
                       (unsigned)a[0], (unsigned)a[1], (unsigned)a[2]);
 #endif
-        } else if (g_diag_cfg < 8u) {
+        } else if (g_diag_cfg < 8u || is_riff || a[2] >= 200000u) {
             g_diag_cfg++;
-            igi2_logf("MSS", "SET_ADDR h=0x%X va=0x%08X len=%u zlead=%d",
-                      (unsigned)a[0], (unsigned)a[1], (unsigned)a[2], zero_lead);
+            igi2_logf("MSS", "SET_ADDR h=0x%X va=0x%08X len=%u zlead=%d riff=%d w=%08X %08X %08X %08X",
+                      (unsigned)a[0], (unsigned)a[1], (unsigned)a[2], zero_lead, riff_ok,
+                      (unsigned)w0, (unsigned)w1, (unsigned)w2, (unsigned)w3);
         }
     } else if (!strcmp(name, "_AIL_set_sample_type@12")) {
         int sgn = (a[2] & 1u) ? 1 : 0; /* DIG_PCM_SIGN = 0x0001 */
@@ -1336,6 +1365,9 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         if (v) v->pos_frames = ((double)a[1] * (double)v->rate) / 1000.0;
         mss_unlock();
     } else if (!strcmp(name, "_AIL_sample_ms_position@12")) {
+        uint32_t total_ms = 0u, cur_ms = 0u;
+        int ok = 0;
+        mss_lock();
         MssVoice *v = get_2d(a[0]);
         if (v) {
             uint32_t ch = v->host_pcm
@@ -1346,8 +1378,12 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
                                : ((v->fmt == MSS_DIG_MONO_16 || v->fmt == MSS_DIG_STEREO_16) ? 2u : 1u);
             uint32_t stride = ch * bps; if (stride == 0u) stride = 2u;
             uint32_t tframes = v->host_pcm ? v->host_frames : (v->byte_len / stride);
-            uint32_t total_ms = (v->rate) ? (uint32_t)(((uint64_t)tframes * 1000u) / v->rate) : 0u;
-            uint32_t cur_ms   = (v->rate) ? (uint32_t)((v->pos_frames * 1000.0) / (double)v->rate) : 0u;
+            total_ms = (v->rate) ? (uint32_t)(((uint64_t)tframes * 1000u) / v->rate) : 0u;
+            cur_ms   = (v->rate) ? (uint32_t)((v->pos_frames * 1000.0) / (double)v->rate) : 0u;
+            ok = 1;
+        }
+        mss_unlock();
+        if (ok) {
             if (a[1]) WR32(a[1], total_ms);
             if (a[2]) WR32(a[2], cur_ms);
         }
@@ -1719,9 +1755,16 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         MssStream *s = get_stream(a[0]);
         r = s ? s->status : MSS_SMP_DONE;
     } else {
+        static uint32_t s_unh_hashes[48];
         static uint32_t s_unhandled_log = 0u;
-        if (s_unhandled_log < 16u) {
-            s_unhandled_log++;
+        uint32_t fh = 2166136261u;
+        for (const char *p = name; *p; p++) fh = (fh ^ (uint8_t)*p) * 16777619u;
+        int seen = 0;
+        for (uint32_t k = 0u; k < s_unhandled_log; k++) {
+            if (s_unh_hashes[k] == fh) { seen = 1; break; }
+        }
+        if (!seen && s_unhandled_log < 48u) {
+            s_unh_hashes[s_unhandled_log++] = fh;
             igi2_logf("MSS", "UNHANDLED %s", name);
         }
         return 0;

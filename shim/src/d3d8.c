@@ -282,7 +282,17 @@ static D3D8VSDecl g_vs_decls[D3D8_MAX_VS];
 static float      g_vs_const[96][4];
 static uint32_t   g_vs_out_log_mask = 0u;
 uint64_t          g_d3d8_unp_us = 0;
-static inline uint64_t d3d8_now_us(void) { struct timeval tv; gettimeofday(&tv, NULL); return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec; }
+static inline uint64_t d3d8_now_us(void) {
+#if defined(__powerpc__) || defined(__powerpc64__) || defined(__PPU__)
+    uint64_t tb;
+    __asm__ __volatile__ ("mftb %0" : "=r"(tb));
+    return (tb * 10ULL) / 798ULL;
+#else
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+#endif
+}
 static int32_t    g_cur_vs_idx = -1;
 static int32_t  g_stream_vb[4] = {-1, -1, -1, -1};
 static uint32_t g_stream_stride[4] = {0, 0, 0, 0};
@@ -1127,6 +1137,8 @@ static void vs11_exec_vertex(const D3D8VSDecl *d, const float vreg[16][4], D3D8V
 
     outv->px = oPos[0]; outv->py = oPos[1]; outv->pz = oPos[2]; outv->rhw = oPos[3];
     outv->is_rhw = 2u;
+    outv->nx = 0.0f; outv->ny = 0.0f; outv->nz = 0.0f; outv->has_normal = 0u;
+    outv->specular = 0u;
     outv->u0 = oT0[0]; outv->v0 = oT0[1];
     outv->u1 = oT1[0]; outv->v1 = oT1[1];
     outv->tex_count = 2u;
@@ -1240,9 +1252,7 @@ static int d3d8_unpack_verts_decl(const D3D8VSDecl *d, uint32_t vbase, uint32_t 
                     vreg[ri][2] = (float)((c >> 16) & 0xFFu); vreg[ri][3] = (float)((c >> 24) & 0xFFu);
                 }
             }
-            D3D8Vert *v = &g_vert_scratch[i];
-            memset(v, 0, sizeof(*v));
-            vs11_exec_vertex(d, vreg, v);
+            vs11_exec_vertex(d, vreg, &g_vert_scratch[i]);
         }
         if (g_cur_vs_idx >= 0 && g_cur_vs_idx < 32 && !(g_vs_out_log_mask & (1u << g_cur_vs_idx))) {
             g_vs_out_log_mask |= (1u << g_cur_vs_idx);
@@ -1252,6 +1262,15 @@ static int d3d8_unpack_verts_decl(const D3D8VSDecl *d, uint32_t vbase, uint32_t 
                       (double)v0->px, (double)v0->py, (double)v0->pz, (double)v0->rhw,
                       (double)v0->u0, (double)v0->v0, (double)v0->u1, (double)v0->v1,
                       (unsigned)v0->diffuse, (int)g_st.bound_tex[0], (int)g_st.bound_tex[1]);
+            if (d->code_len > 1u && d->code_len <= 128u) {
+                char bc[320];
+                int bp = 0;
+                uint32_t lim = d->code_len < 32u ? d->code_len : 32u;
+                for (uint32_t ti = 1u; ti < lim && bp < 300; ti++) {
+                    bp += snprintf(bc + bp, (size_t)(sizeof(bc) - (size_t)bp), "%08X ", (unsigned)d->code[ti]);
+                }
+                igi2_logf("VS_BC", "id=%d n=%u: %s", (int)g_cur_vs_idx, (unsigned)d->code_len, bc);
+            }
         }
         return 1;
     }
@@ -2131,7 +2150,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                         igi2_logf("D3D8", "FIRST DrawPrimitive: type=%u nv=%u stride=%u fvf=0x%X tex0=%d",
                                   (unsigned)a1, (unsigned)nv, (unsigned)stride, (unsigned)fvf, (int)g_st.bound_tex[0]);
                     }
-                    update_mvp();
+                    if (g_vert_scratch[0].is_rhw == 0u) update_mvp();
                     g_backend.on_draw(a1, g_vert_scratch, nv, NULL, 0u, &g_st);
                 }
             }
@@ -2208,7 +2227,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                                       (unsigned)a1, (unsigned)a3, (unsigned)ni, (unsigned)fvf, (int)g_st.bound_tex[0]);
                         }
                     }
-                    update_mvp();
+                    if (g_vert_scratch[0].is_rhw == 0u) update_mvp();
                     g_backend.on_draw(a1, g_vert_scratch, a3, g_idx_scratch, ni, &g_st);
                 }
             }
@@ -2221,7 +2240,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             uint32_t nv = d3d8_prim_to_verts(a1, a2);
             if (a3 && nv > 0 && g_backend.on_draw) {
                 if (d3d8_unpack_verts(a3, a4, g_cur_fvf, nv)) {
-                    update_mvp();
+                    if (g_vert_scratch[0].is_rhw == 0u) update_mvp();
                     g_backend.on_draw(a1, g_vert_scratch, nv, NULL, 0u, &g_st);
                 }
             }
@@ -2245,7 +2264,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                         uint32_t rel = (raw >= a2) ? (raw - a2) : 0u;
                         g_idx_scratch[i] = (uint16_t)(rel < a3 ? rel : 0u);
                     }
-                    update_mvp();
+                    if (g_vert_scratch[0].is_rhw == 0u) update_mvp();
                     g_backend.on_draw(a1, g_vert_scratch, a3, g_idx_scratch, ni, &g_st);
                 }
             }
