@@ -14,14 +14,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Restore cached libigi2_recomp.a (v10 - Verified Hot-Inline FastMem)
+      - name: Restore cached libigi2_recomp.a (v11 - Per-Function Hot-Inline FastMem)
         uses: actions/cache/restore@v4
         id: recomp-cache
         with:
           path: recomp_cache
-          key: igi2-recomp-v10-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v11-${{ hashFiles('igi2.exe') }}
 
-      - name: Build libigi2_recomp.a (v10 Verified Hot-Inline FastMem)
+      - name: Build libigi2_recomp.a (v11 Per-Function Hot-Inline FastMem)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
         run: |
           set -e
@@ -289,6 +289,72 @@ jobs:
               return r;
           }
 
+
+          /* Per-function always_inline hot memory accessors (used ONLY in top 18 hot functions) */
+          #define IGI2_ALWAYS_INLINE static inline __attribute__((always_inline))
+          IGI2_ALWAYS_INLINE uint8_t igi2_rd8_h(uint32_t a) {
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL, 1)) return b[a & GUEST_PAGE_MASK];
+              return igi2_rd8_slow(a);
+          }
+          IGI2_ALWAYS_INLINE uint16_t igi2_rd16_h(uint32_t a) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 1u), 1)) return igi2_ld16(b + off);
+              return igi2_rd16_slow(a);
+          }
+          IGI2_ALWAYS_INLINE uint32_t igi2_rd32_h(uint32_t a) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 3u), 1)) return igi2_ld32(b + off);
+              return igi2_rd32_slow(a);
+          }
+          IGI2_ALWAYS_INLINE uint64_t igi2_rd64_h(uint32_t a) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 7u), 1)) {
+                  return (uint64_t)igi2_ld32(b + off) | ((uint64_t)igi2_ld32(b + off + 4u) << 32);
+              }
+              return igi2_rd64_slow(a);
+          }
+          IGI2_ALWAYS_INLINE float igi2_rdf32_h(uint32_t a) {
+              uint32_t u = igi2_rd32_h(a); float f; memcpy(&f, &u, 4); return f;
+          }
+          IGI2_ALWAYS_INLINE double igi2_rdf64_h(uint32_t a) {
+              uint64_t u = igi2_rd64_h(a); double d; memcpy(&d, &u, 8); return d;
+          }
+          IGI2_ALWAYS_INLINE void igi2_wr8_h(uint32_t a, uint8_t v) {
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL, 1)) { b[a & GUEST_PAGE_MASK] = v; return; }
+              igi2_wr8_slow(a, v);
+          }
+          IGI2_ALWAYS_INLINE void igi2_wr16_h(uint32_t a, uint16_t v) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 1u), 1)) { igi2_st16(b + off, v); return; }
+              igi2_wr16_slow(a, v);
+          }
+          IGI2_ALWAYS_INLINE void igi2_wr32_h(uint32_t a, uint32_t v) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 3u), 1)) { igi2_st32(b + off, v); return; }
+              igi2_wr32_slow(a, v);
+          }
+          IGI2_ALWAYS_INLINE void igi2_wr64_h(uint32_t a, uint64_t v) {
+              uint32_t off = a & GUEST_PAGE_MASK;
+              uint8_t *b = g_guest_pages[(a >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u)];
+              if (__builtin_expect(b != NULL && off <= (GUEST_PAGE_MASK - 7u), 1)) {
+                  igi2_st32(b + off, (uint32_t)v); igi2_st32(b + off + 4u, (uint32_t)(v >> 32)); return;
+              }
+              igi2_wr64_slow(a, v);
+          }
+          IGI2_ALWAYS_INLINE void igi2_wrf32_h(uint32_t a, float f) {
+              uint32_t u; memcpy(&u, &f, 4); igi2_wr32_h(a, u);
+          }
+          IGI2_ALWAYS_INLINE void igi2_wrf64_h(uint32_t a, double d) {
+              uint64_t u; memcpy(&u, &d, 8); igi2_wr64_h(a, u);
+          }
+
           #define IGI2_P2A(p)   ((uint32_t)(uintptr_t)(p))
 
           #undef GRD8
@@ -349,63 +415,133 @@ jobs:
           EOF
 
           mkdir -p recomp_obj
-          python3 - << 'PYHOT' > /tmp/hot_files.txt
+          python3 - << 'PYHOT'
           import glob, re, sys
-          # Top 18 hottest recompiled functions from real PS3 profiler (v8/v9 boot logs)
+          # Surgical per-function -O3 + always_inline FastMem ONLY on top 18 hot functions
+          # (zero EBOOT bloat -> keeps LV2 RAM headroom identical to v9!)
           hot_addrs = (
               "554740|5AB030|468D90|4C3540|5BC940|602000|484630|5351B0|"
               "5FDF50|550610|550420|52BF80|5FE0B0|5E21F0|5BF3E0|564B30|"
               "55A920|574660"
           )
-          # Match ONLY actual function definitions (any return type, any prefix, 1-line or 2-line brace)
           def_re = re.compile(
-              r'^[^\s#/][^\n;]*?\b([A-Za-z_][A-Za-z0-9_]*?(?:00)?(?:' + hot_addrs + r'))\s*\([^;\n]*\)\s*\{',
-              re.IGNORECASE | re.MULTILINE
+              r'^[^\s#/][^\n;]*?\b([A-Za-z_][A-Za-z0-9_]*?(?:00)?(?:' + hot_addrs + r'))\s*\([^;\n]*\)',
+              re.IGNORECASE
           )
-          matched = []
-          found_primary = False
+          HOT_BEGIN = (
+              '#pragma GCC push_options\n'
+              '#pragma GCC optimize ("O3")\n'
+              '#undef GRD8\n#undef GRD16\n#undef GRD32\n#undef GRD64\n#undef GRDF32\n#undef GRDF64\n'
+              '#undef GWR8\n#undef GWR16\n#undef GWR32\n#undef GWR64\n#undef GWRF32\n#undef GWRF64\n'
+              '#undef PRD8\n#undef PRD16\n#undef PRD32\n#undef PRD64\n#undef PRDF32\n#undef PRDF64\n'
+              '#undef PWR8\n#undef PWR16\n#undef PWR32\n#undef PWR64\n#undef PWRF32\n#undef PWRF64\n'
+              '#define GRD8(a)     igi2_rd8_h((uint32_t)(a))\n'
+              '#define GRD16(a)    igi2_rd16_h((uint32_t)(a))\n'
+              '#define GRD32(a)    igi2_rd32_h((uint32_t)(a))\n'
+              '#define GRD64(a)    igi2_rd64_h((uint32_t)(a))\n'
+              '#define GRDF32(a)   igi2_rdf32_h((uint32_t)(a))\n'
+              '#define GRDF64(a)   igi2_rdf64_h((uint32_t)(a))\n'
+              '#define GWR8(a,v)   igi2_wr8_h((uint32_t)(a), (uint8_t)(v))\n'
+              '#define GWR16(a,v)  igi2_wr16_h((uint32_t)(a), (uint16_t)(v))\n'
+              '#define GWR32(a,v)  igi2_wr32_h((uint32_t)(a), (uint32_t)(v))\n'
+              '#define GWR64(a,v)  igi2_wr64_h((uint32_t)(a), (uint64_t)(v))\n'
+              '#define GWRF32(a,v) igi2_wrf32_h((uint32_t)(a), (float)(v))\n'
+              '#define GWRF64(a,v) igi2_wrf64_h((uint32_t)(a), (double)(v))\n'
+              '#define PRD8(p)     igi2_rd8_h(IGI2_P2A(p))\n'
+              '#define PRD16(p)    igi2_rd16_h(IGI2_P2A(p))\n'
+              '#define PRD32(p)    igi2_rd32_h(IGI2_P2A(p))\n'
+              '#define PRD64(p)    igi2_rd64_h(IGI2_P2A(p))\n'
+              '#define PRDF32(p)   igi2_rdf32_h(IGI2_P2A(p))\n'
+              '#define PRDF64(p)   igi2_rdf64_h(IGI2_P2A(p))\n'
+              '#define PWR8(p,v)   igi2_wr8_h(IGI2_P2A(p), (uint8_t)(v))\n'
+              '#define PWR16(p,v)  igi2_wr16_h(IGI2_P2A(p), (uint16_t)(v))\n'
+              '#define PWR32(p,v)  igi2_wr32_h(IGI2_P2A(p), (uint32_t)(v))\n'
+              '#define PWR64(p,v)  igi2_wr64_h(IGI2_P2A(p), (uint64_t)(v))\n'
+              '#define PWRF32(p,v) igi2_wrf32_h(IGI2_P2A(p), (float)(v))\n'
+              '#define PWRF64(p,v) igi2_wrf64_h(IGI2_P2A(p), (double)(v))\n'
+          )
+          HOT_END = (
+              '#pragma GCC pop_options\n'
+              '#undef GRD8\n#undef GRD16\n#undef GRD32\n#undef GRD64\n#undef GRDF32\n#undef GRDF64\n'
+              '#undef GWR8\n#undef GWR16\n#undef GWR32\n#undef GWR64\n#undef GWRF32\n#undef GWRF64\n'
+              '#undef PRD8\n#undef PRD16\n#undef PRD32\n#undef PRD64\n#undef PRDF32\n#undef PRDF64\n'
+              '#undef PWR8\n#undef PWR16\n#undef PWR32\n#undef PWR64\n#undef PWRF32\n#undef PWRF64\n'
+              '#define GRD8(a)     igi2_rd8((uint32_t)(a))\n'
+              '#define GRD16(a)    igi2_rd16((uint32_t)(a))\n'
+              '#define GRD32(a)    igi2_rd32((uint32_t)(a))\n'
+              '#define GRD64(a)    igi2_rd64((uint32_t)(a))\n'
+              '#define GRDF32(a)   igi2_rdf32((uint32_t)(a))\n'
+              '#define GRDF64(a)   igi2_rdf64((uint32_t)(a))\n'
+              '#define GWR8(a,v)   igi2_wr8((uint32_t)(a), (uint8_t)(v))\n'
+              '#define GWR16(a,v)  igi2_wr16((uint32_t)(a), (uint16_t)(v))\n'
+              '#define GWR32(a,v)  igi2_wr32((uint32_t)(a), (uint32_t)(v))\n'
+              '#define GWR64(a,v)  igi2_wr64((uint32_t)(a), (uint64_t)(v))\n'
+              '#define GWRF32(a,v) igi2_wrf32((uint32_t)(a), (float)(v))\n'
+              '#define GWRF64(a,v) igi2_wrf64((uint32_t)(a), (double)(v))\n'
+              '#define PRD8(p)     igi2_rd8(IGI2_P2A(p))\n'
+              '#define PRD16(p)    igi2_rd16(IGI2_P2A(p))\n'
+              '#define PRD32(p)    igi2_rd32(IGI2_P2A(p))\n'
+              '#define PRD64(p)    igi2_rd64(IGI2_P2A(p))\n'
+              '#define PRDF32(p)   igi2_rdf32(IGI2_P2A(p))\n'
+              '#define PRDF64(p)   igi2_rdf64(IGI2_P2A(p))\n'
+              '#define PWR8(p,v)   igi2_wr8(IGI2_P2A(p), (uint8_t)(v))\n'
+              '#define PWR16(p,v)  igi2_wr16(IGI2_P2A(p), (uint16_t)(v))\n'
+              '#define PWR32(p,v)  igi2_wr32(IGI2_P2A(p), (uint32_t)(v))\n'
+              '#define PWR64(p,v)  igi2_wr64(IGI2_P2A(p), (uint64_t)(v))\n'
+              '#define PWRF32(p,v) igi2_wrf32(IGI2_P2A(p), (float)(v))\n'
+              '#define PWRF64(p,v) igi2_wrf64(IGI2_P2A(p), (double)(v))\n'
+          )
+          patched_fns = []
           for path in sorted(glob.glob("recomp_out/funcs_*.c")):
-              txt = open(path, errors="ignore").read()
-              hits = def_re.findall(txt)
-              if hits:
-                  matched.append(path)
-                  for h in hits:
-                      if h.upper().endswith("554740"):
-                          found_primary = True
-                  sys.stderr.write(f"[HOT_OPT] {path} -> {', '.join(hits)}\n")
-          sys.stderr.write(f"[HOT_OPT] Total hot files matched: {len(matched)}\n")
-          if not matched or not found_primary:
-              sys.stderr.write("[HOT_OPT] ERROR: Failed to locate 00554740! Lines mentioning 554740:\n")
-              for path in sorted(glob.glob("recomp_out/*.c")):
-                  for ln in open(path, errors="ignore"):
-                      if "554740" in ln.upper():
-                          sys.stderr.write(f"  {path}: {ln.strip()[:120]}\n")
+              lines = open(path, errors="ignore").read().splitlines(keepends=True)
+              out = []
+              in_hot = False
+              changed = False
+              for idx, ln in enumerate(lines):
+                  if not in_hot:
+                      m = def_re.match(ln)
+                      if m and (';' not in ln):
+                          # Confirm opening brace on this line or next line
+                          has_brace = ('{' in ln) or (idx + 1 < len(lines) and '{' in lines[idx + 1])
+                          if has_brace:
+                              out.append(HOT_BEGIN)
+                              out.append(ln)
+                              in_hot = True
+                              changed = True
+                              patched_fns.append((path, m.group(1)))
+                              continue
+                      out.append(ln)
+                  else:
+                      out.append(ln)
+                      if ln.startswith('}'):
+                          out.append(HOT_END)
+                          in_hot = False
+              if in_hot:
+                  out.append(HOT_END)
+              if changed:
+                  open(path, "w").write("".join(out))
+          for p, fn in patched_fns:
+              print(f"[HOT_OPT] Surgical -O3 + always_inline -> {p}: {fn}")
+          print(f"[HOT_OPT] Total surgical hot functions patched: {len(patched_fns)}")
+          if not any(fn.upper().endswith("554740") for _, fn in patched_fns):
+              print("[HOT_OPT] ERROR: Primary hot function 00554740 not patched!")
               sys.exit(1)
-          for p in matched[:18]:
-              print(p)
           PYHOT
-          HOT_LIST=$(cat /tmp/hot_files.txt)
-          echo "[HOT_OPT] Compiling $(echo "$HOT_LIST" | wc -l) hot files with -O3 -DIGI2_HOT_INLINE"
-          export HOT_LIST
           find recomp_out -maxdepth 1 -name '*.c' | sort | xargs -P"$(nproc)" -I{} bash -c '
             src="$1"
             base=$(basename "$src" .c)
-            FLAGS="-O2"
-            if echo "$HOT_LIST" | grep -qxF "$src"; then
-              FLAGS="-O3 -DIGI2_HOT_INLINE"
-            fi
-            "$PS3DEV/ppu/bin/ppu-gcc" $FLAGS -fno-math-errno -fno-trapping-math -fno-strict-aliasing -std=c11 -Wno-unused-variable -Wno-unused-function -Wno-unused-label -I./recomp_cache/include -I./recomp_out -c "$src" -o "recomp_obj/${base}.o"
+            "$PS3DEV/ppu/bin/ppu-gcc" -O2 -fno-math-errno -fno-trapping-math -fno-strict-aliasing -std=c11 -Wno-unused-variable -Wno-unused-function -Wno-unused-label -I./recomp_cache/include -I./recomp_out -c "$src" -o "recomp_obj/${base}.o"
           ' _ {}
 
           "$PS3DEV/ppu/bin/ppu-ar" rcs recomp_cache/libigi2_recomp.a recomp_obj/*.o
           ls -lh recomp_cache/libigi2_recomp.a
 
-      - name: Save cached libigi2_recomp.a (v10 - Verified Hot-Inline FastMem)
+      - name: Save cached libigi2_recomp.a (v11 - Per-Function Hot-Inline FastMem)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: recomp_cache
-          key: igi2-recomp-v10-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v11-${{ hashFiles('igi2.exe') }}
 
       - name: Verify recomp_cache
         run: |
