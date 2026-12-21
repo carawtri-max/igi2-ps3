@@ -357,14 +357,14 @@ jobs:
               "5FDF50|550610|550420|52BF80|5FE0B0|5E21F0|5BF3E0|564B30|"
               "55A920|574660"
           )
-          # Match ONLY actual function definitions (never call sites!) regardless of prefix
+          # Match ONLY actual function definitions (any return type, any prefix, 1-line or 2-line brace)
           def_re = re.compile(
-              r'^[ \t]*(?:static[ \t]+)?void[ \t]+([A-Za-z0-9_]*?(?:00)?(?:' + hot_addrs + r'))[ \t]*\(',
+              r'^[^\s#/][^\n;]*?\b([A-Za-z_][A-Za-z0-9_]*?(?:00)?(?:' + hot_addrs + r'))\s*\([^;\n]*\)\s*\{',
               re.IGNORECASE | re.MULTILINE
           )
           matched = []
           found_primary = False
-          for path in sorted(glob.glob("recomp_out/*.c")):
+          for path in sorted(glob.glob("recomp_out/funcs_*.c")):
               txt = open(path, errors="ignore").read()
               hits = def_re.findall(txt)
               if hits:
@@ -375,11 +375,11 @@ jobs:
                   sys.stderr.write(f"[HOT_OPT] {path} -> {', '.join(hits)}\n")
           sys.stderr.write(f"[HOT_OPT] Total hot files matched: {len(matched)}\n")
           if not matched or not found_primary:
-              sys.stderr.write("[HOT_OPT] ERROR: Failed to locate primary hot function 00554740! Sample defs:\n")
-              sample_re = re.compile(r'^[ \t]*(?:static[ \t]+)?void[ \t]+[A-Za-z0-9_]+[ \t]*\(', re.MULTILINE)
-              for path in sorted(glob.glob("recomp_out/*.c"))[:3]:
-                  for m in sample_re.findall(open(path, errors="ignore").read())[:4]:
-                      sys.stderr.write(f"  {path}: {m.strip()}\n")
+              sys.stderr.write("[HOT_OPT] ERROR: Failed to locate 00554740! Lines mentioning 554740:\n")
+              for path in sorted(glob.glob("recomp_out/*.c")):
+                  for ln in open(path, errors="ignore"):
+                      if "554740" in ln.upper():
+                          sys.stderr.write(f"  {path}: {ln.strip()[:120]}\n")
               sys.exit(1)
           for p in matched[:18]:
               print(p)
