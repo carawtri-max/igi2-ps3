@@ -156,13 +156,16 @@ static void               *g_vp_ucode = NULL;
 static rsxFragmentProgram *g_fp = NULL;
 static void               *g_fp_vram = NULL;
 static u32                 g_fp_offset = 0;
+static rsxFragmentProgram *g_fp2x = NULL;
+static void               *g_fp2x_vram = NULL;
+static u32                 g_fp2x_offset = 0;
+static int                 g_c_fp_mode = -1;
 static int                 g_shaders_ready = 0;
 
 static void               *g_vring_ptr = NULL;
 static u32                 g_vring_off = 0;
 static u32                 g_vring_cursor = 0;
-static RsxGpuVert         *g_xform_scratch = NULL;
-static uint32_t            g_xform_cap = 0u;
+
 static int                 g_st_cache_valid = 0;
 static u32                 g_c_zen, g_c_zwr, g_c_zfn, g_c_blen, g_c_sf, g_c_df, g_c_aten, g_c_afn, g_c_aref, g_c_cull_en, g_c_cull_face;
 static const gcmTexture   *g_c_tex0 = NULL;
@@ -232,7 +235,17 @@ extern uint64_t g_d3d8_unp_us;
 extern uint64_t g_mem_stall_us;
 extern uint32_t g_mem_vram_in_win;
 extern uint32_t g_mem_hdd_in_win;
-static inline uint64_t rsx_now_us(void) { struct timeval tv; gettimeofday(&tv, NULL); return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec; }
+static inline uint64_t rsx_now_us(void) {
+#if defined(__powerpc__) || defined(__powerpc64__) || defined(__PPU__)
+    uint64_t tb;
+    __asm__ __volatile__ ("mftb %0" : "=r"(tb));
+    return (tb * 10ULL) / 798ULL;
+#else
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+#endif
+}
 static uint32_t g_diag_tris = 0;
 static uint32_t g_diag_tex_uploads = 0;
 static uint32_t g_err_dark_tri = 0;
@@ -401,6 +414,7 @@ static void rsx_bind_render_target(u8 idx) {
     if (g_shaders_ready && g_vp && g_vp_ucode && g_fp) {
         rsxLoadVertexProgram(g_ctx, g_vp, g_vp_ucode);
         rsxLoadFragmentProgramLocation(g_ctx, g_fp, g_fp_offset, GCM_LOCATION_RSX);
+        g_c_fp_mode = 0;
     }
     rsxInvalidateVertexCache(g_ctx);
     g_st_cache_valid = 0;
@@ -462,8 +476,24 @@ static void rsx_init_shaders_and_ring(void) {
             u32 w5 = (fp_size >= 24u) ? fw[5] : 0u;
             u32 w6 = (fp_size >= 28u) ? fw[6] : 0u;
             u32 w7 = (fp_size >= 32u) ? fw[7] : 0u;
-            igi2_logf("RSX", "Shaders loaded OK (vp=%uB fp=%uB vring=8MB fp0=%08X %08X %08X %08X fp1=%08X %08X %08X %08X)",
-                      (unsigned)vp_size, (unsigned)fp_size,
+            u32 fp2x_size = 0;
+            void *fp2x_ucode = NULL;
+            g_fp2x = (rsxFragmentProgram *)(void *)igi2_fp2x_fpo;
+            rsxFragmentProgramGetUCode(g_fp2x, &fp2x_ucode, &fp2x_size);
+            if (fp2x_ucode && fp2x_size > 0u) {
+                g_fp2x_vram = rsxMemalign(64u, fp2x_size);
+                if (g_fp2x_vram) {
+                    memcpy(g_fp2x_vram, fp2x_ucode, fp2x_size);
+                    rsx_mem_barrier();
+                    rsxAddressToOffset(g_fp2x_vram, &g_fp2x_offset);
+                } else {
+                    g_fp2x = NULL;
+                }
+            } else {
+                g_fp2x = NULL;
+            }
+            igi2_logf("RSX", "Shaders loaded OK (vp=%uB fp=%uB fp2x=%uB vring=8MB fp0=%08X %08X %08X %08X fp1=%08X %08X %08X %08X)",
+                      (unsigned)vp_size, (unsigned)fp_size, (unsigned)(g_fp2x ? fp2x_size : 0u),
                       (unsigned)w0, (unsigned)w1, (unsigned)w2, (unsigned)w3,
                       (unsigned)w4, (unsigned)w5, (unsigned)w6, (unsigned)w7);
         }
@@ -523,9 +553,9 @@ static inline void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src,
         float ar = (float)((amb >> 16) & 0xFFu) * (1.0f / 255.0f);
         float ag = (float)((amb >>  8) & 0xFFu) * (1.0f / 255.0f);
         float ab = (float)(amb & 0xFFu)         * (1.0f / 255.0f);
-        dst->r = 0.32f + 0.68f * ar;
-        dst->g = 0.32f + 0.68f * ag;
-        dst->b = 0.32f + 0.68f * ab;
+        dst->r = 0.12f + 0.88f * ar;
+        dst->g = 0.12f + 0.88f * ag;
+        dst->b = 0.12f + 0.88f * ab;
         dst->a = 1.0f;
     } else {
         dst->r = 1.0f; dst->g = 1.0f; dst->b = 1.0f; dst->a = 1.0f;
@@ -795,7 +825,10 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     uint32_t draw_verts = indices ? num_indices : num_verts;
     if (draw_verts < 3u) return;
 
-    u32 need_bytes = draw_verts * (u32)sizeof(RsxGpuVert);
+    int use_indexed = (indices != NULL && num_verts < draw_verts && num_verts <= 65535u) ? 1 : 0;
+    u32 v_bytes = ((use_indexed ? num_verts : draw_verts) * (u32)sizeof(RsxGpuVert) + 15u) & ~15u;
+    u32 i_bytes = use_indexed ? ((draw_verts * (u32)sizeof(uint16_t) + 15u) & ~15u) : 0u;
+    u32 need_bytes = v_bytes + i_bytes;
     if (need_bytes >= RSX_VRING_SLICE) return;
     int ring_wrapped = 0;
     if (g_vring_cursor + need_bytes > RSX_VRING_SLICE) {
@@ -806,6 +839,8 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     u32 slice_off = (u32)g_cur_buf * RSX_VRING_SLICE;
     u32 base_off = g_vring_off + slice_off + g_vring_cursor;
     RsxGpuVert *out = (RsxGpuVert *)((uint8_t *)g_vring_ptr + slice_off + g_vring_cursor);
+    uint16_t *idx_out = use_indexed ? (uint16_t *)((uint8_t *)out + v_bytes) : NULL;
+    u32 idx_off = base_off + v_bytes;
     g_vring_cursor = (g_vring_cursor + need_bytes + 15u) & ~15u;
 
     /* Evaluate Stage 0 COLOROP/COLORARG1/COLORARG2/ALPHAOP + Stage 1 fallback */
@@ -852,37 +887,36 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     const gcmTexture *tex  = use_tex0 ? &g_rsx_texs[t0].gcm_tex : &g_white_tex.gcm_tex;
     const gcmTexture *tex1 = use_tex1 ? &g_rsx_texs[t1].gcm_tex : &g_white_tex.gcm_tex;
 
-    /* Transform unique vertices ONCE in L1-cached RAM, then stream to VRAM (4-6x faster!) */
-    if (indices && num_verts < draw_verts) {
-        if (num_verts > g_xform_cap) {
-            RsxGpuVert *nb = (RsxGpuVert *)realloc(g_xform_scratch, (size_t)num_verts * sizeof(RsxGpuVert));
-            if (nb) { g_xform_scratch = nb; g_xform_cap = num_verts; }
+    /* Native indexed path: pack unique vertices ONCE directly to VRAM + stream 16-bit index buffer */
+    if (use_indexed) {
+        for (uint32_t v = 0; v < num_verts; v++) {
+            pack_vertex(&out[v], &verts[v], st, color_mode);
         }
-        if (g_xform_scratch && num_verts <= g_xform_cap) {
-            for (uint32_t v = 0; v < num_verts; v++) {
-                pack_vertex(&g_xform_scratch[v], &verts[v], st, color_mode);
-            }
-            for (uint32_t i = 0; i < draw_verts; i++) {
-                uint16_t vi = indices[i];
-                if (vi >= num_verts) { vi = 0; g_f_oob_idx++; }
-                out[i] = g_xform_scratch[vi];
-            }
-        } else {
-            for (uint32_t i = 0; i < draw_verts; i++) {
-                uint16_t vi = indices[i];
-                if (vi >= num_verts) vi = 0;
-                pack_vertex(&out[i], &verts[vi], st, color_mode);
-            }
+        for (uint32_t i = 0; i < draw_verts; i++) {
+            uint16_t vi = indices[i];
+            if (vi >= num_verts) { vi = 0u; g_f_oob_idx++; }
+            idx_out[i] = vi;
         }
     } else if (indices) {
         for (uint32_t i = 0; i < draw_verts; i++) {
             uint16_t vi = indices[i];
-            if (vi >= num_verts) vi = 0;
+            if (vi >= num_verts) vi = 0u;
             pack_vertex(&out[i], &verts[vi], st, color_mode);
         }
     } else {
         for (uint32_t i = 0; i < draw_verts; i++) {
             pack_vertex(&out[i], &verts[i], st, color_mode);
+        }
+    }
+
+    /* Switch between 1x FP and MODULATE2X FP (fixes dark terrain/buildings on Stage 0/1 MODULATE2X) */
+    int want_2x = (g_fp2x && (cop0 == 5u || cop1 == 5u || cop0 == 6u || cop1 == 6u)) ? 1 : 0;
+    if (want_2x != g_c_fp_mode) {
+        g_c_fp_mode = want_2x;
+        if (want_2x) {
+            rsxLoadFragmentProgramLocation(g_ctx, g_fp2x, g_fp2x_offset, GCM_LOCATION_RSX);
+        } else {
+            rsxLoadFragmentProgramLocation(g_ctx, g_fp, g_fp_offset, GCM_LOCATION_RSX);
         }
     }
     if (tex != g_c_tex0) {
@@ -952,7 +986,11 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
 
     rsx_mem_barrier();
     if (ring_wrapped) rsxInvalidateVertexCache(g_ctx);
-    rsxDrawVertexArray(g_ctx, rsx_prim, 0u, draw_verts);
+    if (use_indexed) {
+        rsxDrawIndexArray(g_ctx, (u8)rsx_prim, idx_off, draw_verts, GCM_INDEX_TYPE_16B, GCM_LOCATION_RSX);
+    } else {
+        rsxDrawVertexArray(g_ctx, rsx_prim, 0u, draw_verts);
+    }
 
     /* Per-frame 3D vs 2D/RHW counters + 1-line [DIAG_3D] sample on first 3D frame & every 60 frames */
     uint32_t tri_add = (prim_type == 4u) ? (draw_verts / 3u) : ((draw_verts >= 2u) ? (draw_verts - 2u) : 0u);
