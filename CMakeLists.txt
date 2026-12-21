@@ -21,7 +21,7 @@ target_include_directories(igi2.elf PRIVATE
     "/opt/ps3dk-src/stage/ps3dev/ps3dk/ppu/include"
 )
 
-target_compile_options(igi2.elf PRIVATE -O2 -Wall -Wextra)
+target_compile_options(igi2.elf PRIVATE -O2 -mcpu=cell -mtune=cell -fno-math-errno -fno-trapping-math -Wall -Wextra)
 
 if(PREBUILT_RECOMP_LIB AND EXISTS "${PREBUILT_RECOMP_LIB}")
     message(STATUS "Linking prebuilt recompiled library: ${PREBUILT_RECOMP_LIB}")
