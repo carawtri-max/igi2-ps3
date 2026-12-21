@@ -1042,10 +1042,44 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
         }
     }
 
+    static uint32_t s_live_ticks = 0u;
+    static float    s_live_peak = 0.0f;
+    static int      s_mus_active = 0;
+    static uint32_t s_mus_len = 0u;
+    static float    s_mus_vol = 0.0f;
+    static int      s_mus_mp3 = 0;
+    static uint32_t s_mus_va = 0u;
+    for (int mi = 0; mi < MSS_MAX_2D; mi++) {
+        MssVoice *mv = &g_v2d[mi];
+        if (mv->used && mv->status == MSS_SMP_PLAYING && (mv->mp3_st != NULL || mv->byte_len >= 200000u)) {
+            s_mus_active = 1;
+            s_mus_len = mv->byte_len;
+            s_mus_vol = (mv->vol_l > mv->vol_r) ? mv->vol_l : mv->vol_r;
+            s_mus_mp3 = (mv->mp3_st != NULL) ? 1 : 0;
+            s_mus_va  = mv->guest_addr;
+            break;
+        }
+    }
     mss_unlock();
 
+    float blk_peak = 0.0f;
     for (uint32_t i = 0; i < frames * 2u; i++) {
-        out_lr[i] = soft_clip(out_lr[i]);
+        float s = soft_clip(out_lr[i]);
+        out_lr[i] = s;
+        float a_s = (s < 0.0f) ? -s : s;
+        if (a_s > blk_peak) blk_peak = a_s;
+    }
+    if (blk_peak > s_live_peak) s_live_peak = blk_peak;
+    s_live_ticks++;
+    if (s_live_ticks >= 375u) { /* ~2s at 48kHz / 256 samples */
+        if (s_mus_active) {
+            igi2_logf("MSS_LIVE", "playing va=0x%08X len=%u mp3=%d vol=%.2f out_peak=%.4f",
+                      (unsigned)s_mus_va, (unsigned)s_mus_len, s_mus_mp3,
+                      (double)s_mus_vol, (double)s_live_peak);
+        }
+        s_live_ticks = 0u;
+        s_live_peak = 0.0f;
+        s_mus_active = 0;
     }
 }
 
@@ -1179,6 +1213,8 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
                     v->fmt        = MSS_DIG_STEREO_16;
                     v->signed_pcm = 1;
                 } else {
+                    igi2_logf("MSS", "MP3_OOM va=0x%08X len=%u (mp3_state_create failed)",
+                              (unsigned)a[1], (unsigned)a[2]);
                     v->guest_addr = 0u;
                     v->byte_len   = 0u;
                 }
