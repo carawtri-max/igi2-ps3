@@ -36,6 +36,49 @@ extern uint32_t d3d8_Direct3DCreate8(uint32_t sdk_ver);
 extern uint32_t dinput8_DirectInput8Create(uint32_t hinst, uint32_t ver, uint32_t riid, uint32_t ppv, uint32_t unk);
 extern uint64_t ps3_get_qpf(void);
 extern uint64_t ps3_get_qpc(void);
+
+/* ---- Virtual Gameplay Clock Clamp (Breaks 7x Fixed-Timestep Spiral of Death) ----
+ * In 3D gameplay (draws >= 40), caps virtual QPC/GetTickCount/timeGetTime advance to
+ * at most 36 ms per rendered Present frame so IGI 2 runs 1 sim tick (~14ms) instead of
+ * 7-9 catch-up ticks (~100-125ms). Menus/intros/loading (draws < 40) stay 100% real-time. */
+static uint64_t g_vclk_real_last = 0u;
+static uint64_t g_vclk_virt_ns   = 0u;
+static uint64_t g_vclk_budget_ns = 36000000ULL;
+static int      g_vclk_clamp_on  = 0;
+
+void win32_on_present(uint32_t frame_draws) {
+    if (frame_draws >= 40u) {
+        g_vclk_clamp_on  = 1;
+        g_vclk_budget_ns = 36000000ULL; /* 36 ms max virtual advance per 3D frame */
+    } else {
+        g_vclk_clamp_on  = 0;
+        g_vclk_budget_ns = 36000000ULL;
+    }
+}
+
+static uint64_t win32_vclk_ns(void) {
+    uint64_t now = ps3_get_qpc();
+    if (g_vclk_real_last == 0u) {
+        g_vclk_real_last = now;
+        g_vclk_virt_ns   = now;
+        return g_vclk_virt_ns;
+    }
+    uint64_t dt = (now > g_vclk_real_last) ? (now - g_vclk_real_last) : 0u;
+    g_vclk_real_last = now;
+    if (!g_vclk_clamp_on) {
+        g_vclk_virt_ns += dt;
+    } else if (dt > 0u && g_vclk_budget_ns > 0u) {
+        uint64_t step = (dt < g_vclk_budget_ns) ? dt : g_vclk_budget_ns;
+        g_vclk_virt_ns   += step;
+        g_vclk_budget_ns -= step;
+    }
+    return g_vclk_virt_ns;
+}
+
+static uint32_t win32_vclk_ms(void) {
+    return (uint32_t)(win32_vclk_ns() / 1000000ULL);
+}
+
 extern void ps3_clean_exit(int code);
 static int g_d3d8_started = 0;
 extern uint32_t ps3_get_ticks_ms(void);
@@ -1136,10 +1179,10 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             *out_eax = 1u; *io_esp += 8u; return 1;
         }
         if (strcmp(name, "QueryPerformanceCounter") == 0) {
-            if (a1) wr_u64(a1, ps3_get_qpc());
+            if (a1) wr_u64(a1, win32_vclk_ns());
             *out_eax = 1u; *io_esp += 8u; return 1;
         }
-        if (strcmp(name, "GetTickCount") == 0)        { *out_eax = ps3_get_ticks_ms(); *io_esp += 4u; return 1; }
+        if (strcmp(name, "GetTickCount") == 0)        { *out_eax = win32_vclk_ms(); *io_esp += 4u; return 1; }
         if (strcmp(name, "GetLocalTime") == 0 || strcmp(name, "GetSystemTime") == 0) {
             if (a1) {
                 for (uint32_t i = 0; i < 16u; i += 2u) WR16(a1 + i, 0u);
@@ -1657,7 +1700,7 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
 
     /* ---- WINMM.dll ---- */
     if (ci_cmp(dll, "WINMM.dll") == 0) {
-        if (strcmp(name, "timeGetTime") == 0)         { *out_eax = ps3_get_ticks_ms(); *io_esp += 4u; return 1; }
+        if (strcmp(name, "timeGetTime") == 0)         { *out_eax = win32_vclk_ms(); *io_esp += 4u; return 1; }
         if (strcmp(name, "timeBeginPeriod") == 0 || strcmp(name, "timeEndPeriod") == 0) { *out_eax = 0u; *io_esp += 8u; return 1; }
         if (strcmp(name, "mciSendCommandA") == 0)     { *out_eax = 0u; *io_esp += 20u; return 1; }
         if (strcmp(name, "mixerSetControlDetails") == 0) { *out_eax = 0u; *io_esp += 16u; return 1; }

@@ -622,6 +622,15 @@ static void set_vol_pan_raw(MssVoice *v, uint32_t raw_vol, uint32_t raw_pan) {
     v->vol_r = g * (1.0f - (p < 0.5f ? (0.5f - p) * 2.0f : 0.0f));
 }
 
+/* Perceptual loudness curve for 2D music/ambience (matches Miles dB taper so
+ * low stealth volumes like 0.04 remain clearly audible on TV speakers while
+ * true 0.0 stays silent and 1.0 stays bounded). */
+static float mss_music_gain(float g) {
+    if (g <= 0.0005f) return 0.0f;
+    if (g >= 1.0f)    return 0.90f;
+    return sqrtf(g) * 0.90f;
+}
+
 /* Parse an in-memory RIFF/WAVE file image in guest RAM; handles PCM (1) and IMA ADPCM (0x11) */
 static int load_guest_sample_file(MssVoice *v, uint32_t base, uint32_t len, const char *suffix) {
     if (!v || !base || len < 16u) return 0;
@@ -922,10 +931,12 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
                     float g3 = v->vol_3d * att * (1.0f - v->occlusion * 0.5f);
                     gl = gr = g3;
                 }
+                float mg_l = (!v->is_3d) ? mss_music_gain(gl) : (gl * 0.70f);
+                float mg_r = (!v->is_3d) ? mss_music_gain(gr) : (gr * 0.70f);
                 mp3_mix_frames(v->mp3_st, NULL, 0u, v->guest_addr,
                                &v->loop_count, &v->status,
                                &v->pos_frames, &v->rate,
-                               gl * 0.70f, gr * 0.70f, out_lr, frames);
+                               mg_l, mg_r, out_lr, frames);
                 continue;
             }
 #endif
@@ -951,8 +962,13 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
                 float g3 = v->vol_3d * att * (1.0f - v->occlusion * 0.5f);
                 gl = gr = g3;
             }
-            gl *= 0.70f;
-            gr *= 0.70f;
+            if (!v->is_3d && v->byte_len >= 500000u) {
+                gl = mss_music_gain(gl);
+                gr = mss_music_gain(gr);
+            } else {
+                gl *= 0.70f;
+                gr *= 0.70f;
+            }
 
             double step = (double)(v->rate ? v->rate : 22050u) / (double)MSS_MIX_RATE;
             for (uint32_t f = 0; f < frames; f++) {
@@ -990,7 +1006,7 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
             mp3_mix_frames(s->mp3_st, s->fp, s->data_offset, 0u,
                            &s->loop_count, &s->status,
                            &s->pos_frames, &s->rate,
-                           s->vol_l * 0.70f, s->vol_r * 0.70f, out_lr, frames);
+                           mss_music_gain(s->vol_l), mss_music_gain(s->vol_r), out_lr, frames);
             continue;
         }
 #endif
@@ -1020,8 +1036,8 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
                 s->status = MSS_SMP_DONE;
                 break;
             }
-            out_lr[f * 2u]     += sl * s->vol_l * 0.70f;
-            out_lr[f * 2u + 1] += sr * s->vol_r * 0.70f;
+            out_lr[f * 2u]     += sl * mss_music_gain(s->vol_l);
+            out_lr[f * 2u + 1] += sr * mss_music_gain(s->vol_r);
             s->pos_frames += step;
         }
     }
@@ -1230,7 +1246,7 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         MssVoice *v = get_2d(a[0]);
         if (v) {
             set_vol_pan_raw(v, a[1], a[2]);
-            if (v->byte_len >= 200000u && g_diag_mus < 24u) {
+            if (v->byte_len >= 200000u && g_diag_mus < 64u) {
                 g_diag_mus++; log_m = 1; vl = v->vol_l; vr = v->vol_r; mlen = v->byte_len;
             }
         }
@@ -1244,7 +1260,7 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
             float g = decode_mss_01(a[1]);
             v->vol_l = g;
             v->vol_r = g;
-            if (v->byte_len >= 200000u && g_diag_mus < 24u) {
+            if (v->byte_len >= 200000u && g_diag_mus < 64u) {
                 g_diag_mus++; log_m = 1; vl = g; mlen = v->byte_len;
             }
         }
@@ -1257,7 +1273,7 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         if (v) {
             v->vol_l = decode_mss_01(a[1]);
             v->vol_r = decode_mss_01(a[2]);
-            if (v->byte_len >= 200000u && g_diag_mus < 24u) {
+            if (v->byte_len >= 200000u && g_diag_mus < 64u) {
                 g_diag_mus++; log_m = 1; vl = v->vol_l; vr = v->vol_r; mlen = v->byte_len;
             }
         }
@@ -1286,7 +1302,15 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
     } else if (!strcmp(name, "_AIL_sample_ms_position@12")) {
         MssVoice *v = get_2d(a[0]);
         if (v) {
-            uint32_t total_ms = (v->rate) ? (uint32_t)(((uint64_t)v->byte_len * 500u) / v->rate) : 0u;
+            uint32_t ch = v->host_pcm
+                              ? v->host_channels
+                              : ((v->fmt == MSS_DIG_STEREO_8 || v->fmt == MSS_DIG_STEREO_16) ? 2u : 1u);
+            uint32_t bps = v->host_pcm
+                               ? 2u
+                               : ((v->fmt == MSS_DIG_MONO_16 || v->fmt == MSS_DIG_STEREO_16) ? 2u : 1u);
+            uint32_t stride = ch * bps; if (stride == 0u) stride = 2u;
+            uint32_t tframes = v->host_pcm ? v->host_frames : (v->byte_len / stride);
+            uint32_t total_ms = (v->rate) ? (uint32_t)(((uint64_t)tframes * 1000u) / v->rate) : 0u;
             uint32_t cur_ms   = (v->rate) ? (uint32_t)((v->pos_frames * 1000.0) / (double)v->rate) : 0u;
             if (a[1]) WR32(a[1], total_ms);
             if (a[2]) WR32(a[2], cur_ms);
@@ -1318,7 +1342,7 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
                 if (v->mp3_st) mp3_state_rewind(v->mp3_st);
 #endif
             }
-            if (g_diag_plays < 8u || (pin_len >= 200000u && g_diag_mus < 24u)) {
+            if (g_diag_plays < 8u || (pin_len >= 200000u && g_diag_mus < 64u)) {
                 if (g_diag_plays < 8u) g_diag_plays++; else g_diag_mus++;
                 do_log = 1;
                 l_rate = v->rate;
