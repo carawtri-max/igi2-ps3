@@ -14,6 +14,130 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: X-Ray Hot Functions (00554740 + 005AB030)
+        run: |
+          set -e
+          if ! python3 -c "import capstone, pefile" 2>/dev/null; then
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-pip git
+            python3 -m pip install --break-system-packages capstone pefile || python3 -m pip install capstone pefile
+          fi
+          rm -rf /tmp/igi-recomp-xray /tmp/xray_out
+          git clone --depth 1 https://github.com/HenryKun55/igi-recomp.git /tmp/igi-recomp-xray
+          python3 - << 'PYPATCH'
+          ap = "/tmp/igi-recomp-xray/tools/recomp/analyze.py"
+          asrc = open(ap).read()
+          old_a = "return self.md.reg_name(a)[-2:] == self.md.reg_name(b)[-2:]"
+          new_a = "na, nb = self.md.reg_name(a), self.md.reg_name(b)\n        return bool(na and nb and na[-2:] == nb[-2:])"
+          if old_a in asrc:
+              open(ap, "w").write(asrc.replace(old_a, new_a, 1))
+          gp = "/tmp/igi-recomp-xray/tools/recomp/gen.py"
+          gsrc = open(gp).read()
+          for old_s, new_s in [
+              ("self.tick_mem, self.tick_imm, self.tick_slots = tick_rate.build(self.an)",
+               "self.tick_mem, self.tick_imm, self.tick_slots = {}, {}, {}"),
+              ("self.probes = ", "self.probes = set() # "),
+              ("self.hle = ", "self.hle = {} # "),
+          ]:
+              if old_s in gsrc:
+                  gsrc = gsrc.replace(old_s, new_s, 1)
+          open(gp, "w").write(gsrc)
+          PYPATCH
+          mkdir -p /tmp/xray_out
+          python3 /tmp/igi-recomp-xray/tools/recomp/gen.py igi2.exe /tmp/xray_out >/dev/null
+          python3 - << 'PYXRAY'
+          import collections, glob, re, pefile
+
+          TARGETS = ["554740", "5AB030", "468D90", "4C3540", "5BC940"]
+          any_def_re = re.compile(
+              r'^[^\s#/][^\n;]*?\b([A-Za-z_][A-Za-z0-9_]*?([0-9A-Fa-f]{6,8}))\s*\([^;\n]*\)'
+          )
+          call_re = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*?[0-9A-Fa-f]{6,8})\s*\(')
+          hex_re = re.compile(r'0x00([67][0-9A-Fa-f]{5})u?\b')
+
+          def norm6(hx):
+              hx = hx.upper()
+              return hx[2:] if (len(hx) == 8 and hx.startswith("00")) else hx[-6:]
+
+          # Load PE for string lookup
+          pe = pefile.PE("igi2.exe", fast_load=True)
+          img_base = pe.OPTIONAL_HEADER.ImageBase
+          def read_cstr(va):
+              rva = va - img_base
+              try:
+                  raw = pe.get_data(rva, 64)
+              except Exception:
+                  return None
+              nul = raw.find(b'\x00')
+              if nul < 3:
+                  return None
+              chunk = raw[:nul]
+              if all(32 <= b < 127 for b in chunk):
+                  return chunk.decode("ascii", errors="ignore")
+              return None
+
+          fn_lines = {}
+          addr_to_fn = {}
+          for path in sorted(glob.glob("/tmp/xray_out/funcs_*.c")):
+              lines = open(path, errors="ignore").read().splitlines()
+              cur = None
+              buf = []
+              for idx, ln in enumerate(lines):
+                  if cur is None:
+                      m = any_def_re.match(ln)
+                      if m and (';' not in ln):
+                          has_b = ('{' in ln) or (idx + 1 < len(lines) and '{' in lines[idx + 1])
+                          if has_b:
+                              cur = m.group(1)
+                              addr_to_fn.setdefault(norm6(m.group(2)), cur)
+                              buf = [ln]
+                  else:
+                      buf.append(ln)
+                      if ln.startswith('}'):
+                          fn_lines[cur] = buf
+                          cur = None
+                          buf = []
+              if cur is not None:
+                  fn_lines[cur] = buf
+
+          print("=== XRAY START ===")
+          for a6 in TARGETS:
+              fn = addr_to_fn.get(a6)
+              if not fn:
+                  print(f"[XRAY] {a6}: NOT FOUND")
+                  continue
+              lines = fn_lines[fn]
+              body = "\n".join(lines)
+              callees = collections.Counter(
+                  m.group(1) for m in call_re.finditer(body)
+                  if m.group(1) != fn and m.group(1) in fn_lines
+              )
+              mem_ops = len(re.findall(r'\b[GP](?:RD|WR)(?:8|16|32|64|F32|F64)\b', body))
+              flt_ops = len(re.findall(r'\b[GP](?:RD|WR)F(?:32|64)\b', body))
+              icalls = len(re.findall(r'\b(?:rt_icall|icall)\b', body))
+              strs = []
+              for hm in hex_re.finditer(body):
+                  st = read_cstr(int("00" + hm.group(1), 16))
+                  if st and st not in strs:
+                      strs.append(st)
+              cal_desc = ", ".join(f"{k}(x{v},{len(fn_lines[k])}L)" for k, v in callees.most_common(12))
+              print(f"[XRAY] {fn} lines={len(lines)} mem={mem_ops} flt={flt_ops} icall={icalls}")
+              print(f"  callees: {cal_desc}")
+              if strs:
+                  print(f"  strings: {strs[:8]}")
+
+          for a6, lim in [("554740", 140), ("5AB030", 100)]:
+              fn = addr_to_fn.get(a6)
+              if not fn:
+                  continue
+              lines = fn_lines[fn]
+              print(f"--- CODE {fn} (showing {min(len(lines), lim)}/{len(lines)} lines) ---")
+              for ln in lines[:lim]:
+                  print(ln)
+          print("=== XRAY END ===")
+          PYXRAY
+          rm -rf /tmp/igi-recomp-xray /tmp/xray_out
+
       - name: Restore cached libigi2_recomp.a (v12 - Call-Graph BFS Hot-Inline + Cell Tune)
         uses: actions/cache/restore@v4
         id: recomp-cache
