@@ -90,6 +90,7 @@ typedef struct {
     uint32_t host_frames;    /* number of frames in host_pcm */
     uint32_t host_channels;  /* 1 or 2 */
     MssMp3State *mp3_st;     /* optional streaming MP3 decoder (~20KB) */
+    FILE    *disk_fp;        /* optional disk MP3 file when guest RAM has stub */
     uint32_t rate;
     uint32_t fmt;
     int      signed_pcm;     /* 1 if signed PCM (DIG_PCM_SIGN or 16-bit), 0 if unsigned 8-bit */
@@ -182,6 +183,10 @@ static void voice_free_host_pcm(MssVoice *v) {
     if (v->mp3_st) {
         free(v->mp3_st);
         v->mp3_st = NULL;
+    }
+    if (v->disk_fp) {
+        fclose(v->disk_fp);
+        v->disk_fp = NULL;
     }
 }
 
@@ -593,11 +598,14 @@ static FILE *open_stream_ps3(const char *win_path, char *resolved, size_t max_le
         "/dev_hdd0/game/IGI200000/USRDIR/"
     };
     for (int b = 0; b < 2; b++) {
-        for (int low = 0; low < 2; low++) {
+        for (int cm = 0; cm < 3; cm++) {
             size_t n = (size_t)snprintf(resolved, max_len, "%s", bases[b]);
+            int seen_sep = 0;
             for (size_t i = 0; p[i] && n + 1 < max_len; i++) {
                 char c = (p[i] == '\\') ? '/' : p[i];
-                if (low) c = (char)tolower((unsigned char)c);
+                if (c == '/') seen_sep = 1;
+                if (cm == 1) c = (char)tolower((unsigned char)c);
+                else if (cm == 2) c = (!seen_sep) ? (char)toupper((unsigned char)c) : (char)tolower((unsigned char)c);
                 resolved[n++] = c;
             }
             resolved[n] = '\0';
@@ -634,9 +642,16 @@ static void set_vol_pan_raw(MssVoice *v, uint32_t raw_vol, uint32_t raw_pan) {
  * true 0.0 stays silent and 1.0 stays bounded). */
 static float mss_music_gain(float g) {
     if (g <= 0.0005f) return 0.0f;
-    if (g >= 1.0f)    return 1.00f;
-    return sqrtf(g);
+    if (g >= 1.0f)    return 2.20f;
+    return 2.20f * sqrtf(g);
 }
+#ifdef IGI2_HAS_MINIMP3
+static float mss_voice_mp3_gain(float g) {
+    if (g <= 0.0005f) return 0.0f;
+    if (g >= 1.0f)    return 1.15f;
+    return 1.15f * sqrtf(g);
+}
+#endif
 
 /* Parse an in-memory RIFF/WAVE file image in guest RAM; handles PCM (1) and IMA ADPCM (0x11) */
 static int load_guest_sample_file(MssVoice *v, uint32_t base, uint32_t len, const char *suffix) {
@@ -730,6 +745,33 @@ static int load_guest_sample_file(MssVoice *v, uint32_t base, uint32_t len, cons
     (void)mp3_skip;
     if (mp3_hit || suffix_is_mp3(suffix)) {
 #ifdef IGI2_HAS_MINIMP3
+        if (suffix && suffix_is_mp3(suffix)) {
+            char disk_path[256];
+            FILE *dfp = open_stream_ps3(suffix, disk_path, sizeof(disk_path));
+            uint32_t dlen = 0u;
+            if (dfp) {
+                fseek(dfp, 0, SEEK_END);
+                long ft = ftell(dfp);
+                if (ft > 0) dlen = (uint32_t)ft;
+                fseek(dfp, 0, SEEK_SET);
+            }
+            igi2_logf("MSS", "MP3_DISK_CHK suf='%s' mem_len=%u disk_len=%u path='%s'",
+                      suffix, (unsigned)len, (unsigned)dlen, dfp ? disk_path : "NONE");
+            if (dfp && dlen > len) {
+                uint32_t dskip = mp3_id3v2_skip_file(dfp, 0u, dlen);
+                MssMp3State *dst = mp3_state_create(dskip, dlen);
+                if (dst) {
+                    v->mp3_st     = dst;
+                    v->disk_fp    = dfp;
+                    v->guest_addr = 0u;
+                    v->byte_len   = dlen;
+                    v->fmt        = MSS_DIG_STEREO_16;
+                    v->signed_pcm = 1;
+                    return 1;
+                }
+            }
+            if (dfp) fclose(dfp);
+        }
         uint32_t skip = mp3_skip;
         if (skip >= len) skip = 0u;
         MssMp3State *st = mp3_state_create(skip, len);
@@ -925,7 +967,7 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
         for (int i = 0; i < count; i++) {
             MssVoice *v = &arr[i];
             if (!v->used || v->status != MSS_SMP_PLAYING) continue;
-            if (!v->host_pcm && (!v->guest_addr || !v->byte_len)) continue;
+            if (!v->host_pcm && !v->disk_fp && (!v->guest_addr || !v->byte_len)) continue;
 
 #ifdef IGI2_HAS_MINIMP3
             if (v->mp3_st) {
@@ -940,9 +982,10 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
                     float g3 = v->vol_3d * att * (1.0f - v->occlusion * 0.5f);
                     gl = gr = g3;
                 }
-                float mg_l = (!v->is_3d) ? mss_music_gain(gl) : (gl * 0.70f);
-                float mg_r = (!v->is_3d) ? mss_music_gain(gr) : (gr * 0.70f);
-                float vp = mp3_mix_frames(v->mp3_st, NULL, 0u, v->guest_addr,
+                int is_long_mus = (!v->is_3d && v->byte_len >= 200000u);
+                float mg_l = is_long_mus ? mss_music_gain(gl) : (!v->is_3d ? mss_voice_mp3_gain(gl) : (gl * 0.55f));
+                float mg_r = is_long_mus ? mss_music_gain(gr) : (!v->is_3d ? mss_voice_mp3_gain(gr) : (gr * 0.55f));
+                float vp = mp3_mix_frames(v->mp3_st, v->disk_fp, 0u, v->disk_fp ? 0u : v->guest_addr,
                                           &v->loop_count, &v->status,
                                           &v->pos_frames, &v->rate,
                                           mg_l, mg_r, out_lr, frames);
@@ -972,12 +1015,12 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
                 float g3 = v->vol_3d * att * (1.0f - v->occlusion * 0.5f);
                 gl = gr = g3;
             }
-            if (!v->is_3d && v->byte_len >= 500000u) {
+            if (!v->is_3d && v->byte_len >= 200000u) {
                 gl = mss_music_gain(gl);
                 gr = mss_music_gain(gr);
             } else {
-                gl *= 0.70f;
-                gr *= 0.70f;
+                gl *= 0.55f;
+                gr *= 0.55f;
             }
 
             double step = (double)(v->rate ? v->rate : 22050u) / (double)MSS_MIX_RATE;
@@ -1515,6 +1558,7 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
             v->host_frames   = tmp.host_frames;
             v->host_channels = tmp.host_channels;
             v->mp3_st        = tmp.mp3_st;
+            v->disk_fp       = tmp.disk_fp;
             v->rate          = tmp.rate ? tmp.rate : v->rate;
             v->fmt           = tmp.fmt;
             v->signed_pcm    = tmp.signed_pcm;
