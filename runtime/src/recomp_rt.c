@@ -1171,7 +1171,55 @@ uint64_t rt_call_indirect(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx, u
     return rt_call_indirect_ic(c, target, esp, ecx, eax, NULL);
 }
 
+typedef struct IcallCacheEnt {
+    uint32_t    addr;
+    GuestFn     fn;
+    GuestFastFn fast;
+} IcallCacheEnt;
+static IcallCacheEnt g_icall_cache[128];
+
 void rt_icall(Ctx *c, uint32_t target) {
+    if (__builtin_expect(g_seen_begin_scene && target < IAT_THUNK_BASE && target != 0x00659914u, 1)) {
+        uint32_t idx = ((target >> 4) ^ (target >> 11)) & 127u;
+        IcallCacheEnt *ent = &g_icall_cache[idx];
+        if (__builtin_expect(ent->addr != target, 0)) {
+            const GuestFunc *gf = lookup_guest_func(target);
+            if (gf && (gf->fn || gf->fast)) {
+                ent->addr = target;
+                ent->fn   = gf->fn;
+                ent->fast = gf->fast;
+            } else {
+                goto slow_dispatch;
+            }
+        }
+        if (__builtin_expect(!g_prof_active, 1)) {
+            if (ent->fn) {
+                ent->fn(c);
+            } else {
+                uint64_t res = ent->fast(c, c->r[4], c->r[1], c->r[0]);
+                c->r[0] = (uint32_t)(res & 0xFFFFFFFFu);
+                c->r[4] = (uint32_t)(res >> 32);
+            }
+            return;
+        }
+        int psp = prof_push(target, NULL);
+        if (ent->fn) {
+            ent->fn(c);
+        } else {
+            uint64_t res = ent->fast(c, c->r[4], c->r[1], c->r[0]);
+            c->r[0] = (uint32_t)(res & 0xFFFFFFFFu);
+            c->r[4] = (uint32_t)(res >> 32);
+        }
+        prof_pop(psp);
+        return;
+    }
+slow_dispatch:
+    if (__builtin_expect(g_prof_active && ((target & 0xFFF0FFFCu) != 0x7F10203Cu), 0)) {
+        int psp = prof_push(target, NULL);
+        rt_dispatch(c, target);
+        prof_pop(psp);
+        return;
+    }
     rt_dispatch(c, target);
 }
 
