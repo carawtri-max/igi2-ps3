@@ -24,6 +24,7 @@ extern uint32_t guest_virt_alloc(uint32_t size);
 extern uint32_t igi2_heap_alloc(uint32_t size);
 extern void     igi2_heap_free(uint32_t addr);
 extern void     igi2_logf(const char *tag, const char *fmt, ...);
+extern void     win32_on_present(uint32_t frame_draws);
 extern uint32_t ps3_get_ticks_ms(void);
 
 /* ---- Synthetic COM Thunk VA Range (0x7F100000 .. 0x7F1FFFFF) ---- */
@@ -1152,11 +1153,19 @@ static int d3d8_unpack_verts_decl(const D3D8VSDecl *d, uint32_t vbase, uint32_t 
     }
     uint32_t sbase[4] = {0, 0, 0, 0};
     uint32_t sstr[4]  = {0, 0, 0, 0};
+    const uint8_t *sptr[4] = {NULL, NULL, NULL, NULL};
     for (uint32_t st = 0u; st < 4u; st++) {
         int32_t vbid = g_stream_vb[st];
         if (vbid >= 0 && vbid < D3D8_MAX_VBS && g_vbs[vbid].used) {
             sstr[st]  = g_stream_stride[st];
             sbase[st] = g_vbs[vbid].guest_data + vbase * sstr[st];
+            uint32_t tot = count * sstr[st];
+            uint32_t pg  = (sbase[st] >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
+            uint32_t off = sbase[st] & GUEST_PAGE_MASK;
+            uint8_t *p   = g_guest_pages[pg];
+            if (p && tot >= count && (off + tot) <= GUEST_PAGE_SIZE) {
+                sptr[st] = p + off;
+            }
         }
     }
     float sx = (g_st.backbuf_w > 0) ? (1280.0f / (float)g_st.backbuf_w) : 1.0f;
@@ -1176,9 +1185,36 @@ static int d3d8_unpack_verts_decl(const D3D8VSDecl *d, uint32_t vbase, uint32_t 
                     vreg[ri][0] = 0.0f; vreg[ri][1] = 0.0f; vreg[ri][2] = 0.0f; vreg[ri][3] = 1.0f;
                     continue;
                 }
+                const uint8_t *fp = sptr[st] ? (sptr[st] + i * sstr[st] + d->regs[ri].off) : NULL;
                 uint32_t p = sbase[st] + i * sstr[st] + d->regs[ri].off;
                 uint8_t dt = d->regs[ri].dtype;
-                if (dt == 0u) {
+                if (fp) {
+                    if (dt == 0u) {
+                        vreg[ri][0] = fast_f32(fp); vreg[ri][1] = 0.0f; vreg[ri][2] = 0.0f; vreg[ri][3] = 1.0f;
+                    } else if (dt == 1u) {
+                        vreg[ri][0] = fast_f32(fp); vreg[ri][1] = fast_f32(fp + 4u); vreg[ri][2] = 0.0f; vreg[ri][3] = 1.0f;
+                    } else if (dt == 2u) {
+                        vreg[ri][0] = fast_f32(fp); vreg[ri][1] = fast_f32(fp + 4u); vreg[ri][2] = fast_f32(fp + 8u); vreg[ri][3] = 1.0f;
+                    } else if (dt == 3u) {
+                        vreg[ri][0] = fast_f32(fp); vreg[ri][1] = fast_f32(fp + 4u); vreg[ri][2] = fast_f32(fp + 8u); vreg[ri][3] = fast_f32(fp + 12u);
+                    } else if (dt == 4u) {
+                        uint32_t c = fast_le32(fp);
+                        vreg[ri][0] = (float)((c >> 16) & 0xFFu) * (1.0f / 255.0f);
+                        vreg[ri][1] = (float)((c >>  8) & 0xFFu) * (1.0f / 255.0f);
+                        vreg[ri][2] = (float)(c & 0xFFu)         * (1.0f / 255.0f);
+                        vreg[ri][3] = (float)((c >> 24) & 0xFFu) * (1.0f / 255.0f);
+                    } else if (dt == 6u) {
+                        vreg[ri][0] = (float)(int16_t)fast_le16(fp); vreg[ri][1] = (float)(int16_t)fast_le16(fp + 2u);
+                        vreg[ri][2] = 0.0f; vreg[ri][3] = 1.0f;
+                    } else if (dt == 7u) {
+                        vreg[ri][0] = (float)(int16_t)fast_le16(fp); vreg[ri][1] = (float)(int16_t)fast_le16(fp + 2u);
+                        vreg[ri][2] = (float)(int16_t)fast_le16(fp + 4u); vreg[ri][3] = (float)(int16_t)fast_le16(fp + 6u);
+                    } else {
+                        uint32_t c = fast_le32(fp);
+                        vreg[ri][0] = (float)(c & 0xFFu); vreg[ri][1] = (float)((c >> 8) & 0xFFu);
+                        vreg[ri][2] = (float)((c >> 16) & 0xFFu); vreg[ri][3] = (float)((c >> 24) & 0xFFu);
+                    }
+                } else if (dt == 0u) {
                     vreg[ri][0] = rd_f32(p); vreg[ri][1] = 0.0f; vreg[ri][2] = 0.0f; vreg[ri][3] = 1.0f;
                 } else if (dt == 1u) {
                     vreg[ri][0] = rd_f32(p); vreg[ri][1] = rd_f32(p + 4u); vreg[ri][2] = 0.0f; vreg[ri][3] = 1.0f;
@@ -1601,6 +1637,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                     }
                 }
             }
+            win32_on_present(g_st_dp + g_st_dip + g_st_dpup + g_st_dipup);
             g_st_dp = g_st_dip = g_st_dpup = g_st_dipup = 0u;
             g_st_vs = g_st_vb1 = g_st_clip = g_st_stenc = g_st_offrt = 0u;
             g_offscreen_rt = 0;
