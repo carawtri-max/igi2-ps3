@@ -723,11 +723,21 @@ void guest_mem_pin_range(uint32_t va, uint32_t len) {
     if (end_va < va) end_va = 0x1FFFFFFFu;
     uint32_t p_last  = (end_va >> GUEST_PAGE_SHIFT) & IGI2_VM_PAGE_MASK;
     if (p_last < p_first) return;
+    uint32_t failed = 0u;
     for (uint32_t idx = p_first; idx <= p_last && idx < IGI2_VM_PAGES; idx++) {
-        if (!g_guest_pages[idx]) {
-            guest_page_fault(idx);
+        uint8_t *pg = g_guest_pages[idx];
+        if (!pg) {
+            pg = guest_page_fault(idx);
         }
-        if (g_page_pinned[idx] < 65535u) g_page_pinned[idx]++;
+        if (pg) {
+            if (g_page_pinned[idx] < 65535u) g_page_pinned[idx]++;
+        } else {
+            failed++;
+        }
+    }
+    if (failed) {
+        igi2_logf("MEM", "PIN_FAIL va=0x%08X len=%u failed_pages=%u",
+                  (unsigned)va, (unsigned)len, (unsigned)failed);
     }
 }
 
@@ -1141,7 +1151,7 @@ uint32_t igi2_rd32(uint32_t addr) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     uint8_t *p = g_guest_pages[idx];
     if (__builtin_expect(p != NULL && off <= GUEST_PAGE_SIZE - 4u, 1)) {
-        g_page_ref[idx] = 1u;
+        if (!g_page_ref[idx]) g_page_ref[idx] = 1u;
         return gm_le32_rd(p + off);
     }
     return igi2_rd32_slow(addr);
@@ -1182,7 +1192,7 @@ void igi2_wr32(uint32_t addr, uint32_t val) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     uint8_t *p = g_guest_pages[idx];
     if (__builtin_expect(p != NULL && off <= GUEST_PAGE_SIZE - 4u, 1)) {
-        g_page_ref[idx] = 1u;
+        if (!g_page_ref[idx]) g_page_ref[idx] = 1u;
         gm_le32_wr(p + off, val);
         return;
     }
