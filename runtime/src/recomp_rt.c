@@ -961,9 +961,8 @@ static uint32_t log_esp_low(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx,
     return id;
 }
 
-/* v18c one-shot static x86 hex dump (from hle_00579490) + live ENTRY reg logger for top-4 Mission 1 hotspots */
-static uint32_t g_v18_entry_mask = 0u;
-static void v18_dump_bytes(const char *tag, uint32_t va, uint32_t len) {
+/* v19 one-shot static x86 hex dump (called once from hle_00579490 on first gameplay hit) */
+static void v19_dump_bytes(const char *tag, uint32_t va, uint32_t len) {
     igi2_logf(tag, "BYTES va=0x%08X len=%u", (unsigned)va, (unsigned)len);
     static const char hx[] = "0123456789ABCDEF";
     char line[80];
@@ -980,47 +979,44 @@ static void v18_dump_bytes(const char *tag, uint32_t va, uint32_t len) {
     }
 }
 
-static void v18_dump_entry(const char *tag, uint32_t va, const Ctx *c,
-                           uint32_t esp, uint32_t ecx, uint32_t eax) {
-    igi2_logf(tag, "ENTRY va=0x%08X eax=0x%08X ecx=0x%08X edx=0x%08X ebx=0x%08X esp=0x%08X ebp=0x%08X esi=0x%08X edi=0x%08X stk0=0x%08X stk1=0x%08X",
-              (unsigned)va,
-              (unsigned)eax, (unsigned)ecx, (unsigned)c->r[2], (unsigned)c->r[3],
-              (unsigned)esp, (unsigned)c->r[5], (unsigned)c->r[6], (unsigned)c->r[7],
-              (unsigned)igi2_rd32(esp + 4u), (unsigned)igi2_rd32(esp + 8u));
+static inline float hle_rd_f32(uint32_t va) {
+    uint32_t u = igi2_rd32(va);
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
 }
 
-static inline void v18_maybe_dump_ex(const Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx, uint32_t eax) {
-    if (__builtin_expect(g_v18_entry_mask == 15u || !g_seen_begin_scene, 1)) return;
-    if (target == 0x00588050u && !(g_v18_entry_mask & 1u)) {
-        g_v18_entry_mask |= 1u;
-        v18_dump_entry("DUMP_588050", 0x00588050u, c, esp, ecx, eax);
-    } else if (target == 0x005BC940u && !(g_v18_entry_mask & 2u)) {
-        g_v18_entry_mask |= 2u;
-        v18_dump_entry("DUMP_5BC940", 0x005BC940u, c, esp, ecx, eax);
-    } else if (target == 0x0058E5B0u && !(g_v18_entry_mask & 4u)) {
-        g_v18_entry_mask |= 4u;
-        v18_dump_entry("DUMP_58E5B0", 0x0058E5B0u, c, esp, ecx, eax);
-    } else if (target == 0x005BAD60u && !(g_v18_entry_mask & 8u)) {
-        g_v18_entry_mask |= 8u;
-        v18_dump_entry("DUMP_5BAD60", 0x005BAD60u, c, esp, ecx, eax);
-    }
+static inline void hle_wr_f32(uint32_t va, float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    igi2_wr32(va, u);
+}
+
+static inline double hle_rd_f64(uint32_t va) {
+    uint64_t lo = (uint64_t)igi2_rd32(va);
+    uint64_t hi = (uint64_t)igi2_rd32(va + 4u);
+    uint64_t u = lo | (hi << 32);
+    double d;
+    memcpy(&d, &u, sizeof(d));
+    return d;
 }
 
 static void hle_00579490(Ctx *c);
 static void hle_0057A660_inner(Ctx *c, uint32_t edi);
 static void hle_005AB030(Ctx *c);
+static void hle_005BAD60(Ctx *c);
 
 uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx, uint32_t eax,
                              const GuestFunc **ic) {
     /* Ultra-fast gameplay hot path (post-BeginScene): zero boot-debug branches */
     if (__builtin_expect(g_seen_begin_scene, 1)) {
-        v18_maybe_dump_ex(c, target, esp, ecx, eax);
-        if (__builtin_expect(target == 0x00579490u || target == 0x0057A660u || target == 0x005AB030u, 0)) {
+        if (__builtin_expect(target == 0x00579490u || target == 0x0057A660u || target == 0x005AB030u || target == 0x005BAD60u, 0)) {
             c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax;
             int psp = g_prof_active ? prof_push(target, NULL) : -1;
             if (target == 0x00579490u)      hle_00579490(c);
             else if (target == 0x0057A660u) { hle_0057A660_inner(c, c->r[7]); c->r[4] += 4u; }
-            else                            hle_005AB030(c);
+            else if (target == 0x005AB030u) hle_005AB030(c);
+            else                            hle_005BAD60(c);
             if (psp >= 0) prof_pop(psp);
             return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
         }
@@ -1320,7 +1316,6 @@ static inline double rt_fast_rdf64(uint32_t addr) {
 }
 
 static inline void hle_call_guest(Ctx *c, uint32_t target) {
-    v18_maybe_dump_ex(c, target, c->r[4], c->r[1], c->r[0]);
     if (__builtin_expect(target == 0x005AB030u, 0)) {
         /* Forward declaration handled below via rt_icall */
         rt_icall(c, target);
@@ -1679,11 +1674,11 @@ static void hle_00579490(Ctx *c) {
     }
 
     if (g_hle_579490_hits == 0u) {
-        igi2_logf("HLE", "0x00579490 native C scene pass loop active! (v18c)");
-        v18_dump_bytes("DUMP_588050", 0x00588050u, 1024u);
-        v18_dump_bytes("DUMP_5BC940", 0x005BC940u, 1024u);
-        v18_dump_bytes("DUMP_58E5B0", 0x0058E5B0u, 1024u);
-        v18_dump_bytes("DUMP_5BAD60", 0x005BAD60u, 1024u);
+        igi2_logf("HLE", "0x00579490 native C scene pass loop active! (v19)");
+        v19_dump_bytes("DUMP_588450", 0x00588450u, 512u);
+        v19_dump_bytes("DUMP_585D10", 0x00585D10u, 1024u);
+        v19_dump_bytes("DUMP_5BC690", 0x005BC690u, 704u);
+        v19_dump_bytes("DUMP_5BA0A0", 0x005BA0A0u, 1024u);
     }
     g_hle_579490_hits++;
 
@@ -1752,24 +1747,131 @@ uint64_t igi2_hle_fast_005AB030(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax
     return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
 }
 
-/* Keep all 6 HLE trampolines strongly referenced so linker never strips them */
-void * const g_igi2_hle_trampolines[6] = {
+/* v19: Native C HLE for 0x005BAD60 (bounding-box gather + 0x005BA0A0 quadtree traversal dispatch) */
+static uint32_t g_hle_5BAD60_hits = 0u;
+
+static void hle_005BAD60(Ctx *c) {
+    uint32_t orig_esp = c->r[4];
+    uint32_t obj = igi2_rd32(orig_esp + 4u);
+    int32_t count_flag = (int32_t)igi2_rd32(obj + 0x5F8u);
+    if (count_flag <= 0) {
+        c->r[0] = (uint32_t)count_flag;
+        c->r[4] = orig_esp + 4u;
+        return;
+    }
+
+    uint32_t saved_ebx = c->r[3];
+    uint32_t saved_ebp = c->r[5];
+    uint32_t saved_esi = c->r[6];
+    uint32_t saved_edi = c->r[7];
+
+    uint32_t arr = igi2_rd32(orig_esp + 8u);
+    double base_x = hle_rd_f64(obj + 0x290u);
+    double base_y = hle_rd_f64(obj + 0x298u);
+
+    uint32_t p0 = igi2_rd32(arr);
+    float min_x = (float)(hle_rd_f64(p0) - base_x);
+    float max_x = min_x;
+    float min_y = (float)(hle_rd_f64(p0 + 8u) - base_y);
+    float max_y = min_y;
+
+    uint16_t frame_tag = igi2_rd16(0x006B0A30u);
+    igi2_wr16(obj + 0x164u, frame_tag);
+
+    int32_t n = (int32_t)igi2_rd32(arr + 8u);
+    if (n > 0) {
+        uint32_t p1 = igi2_rd32(arr + 4u);
+        for (int32_t i = 0; i < n; i++) {
+            float x0 = (float)(hle_rd_f64(p0) - base_x);
+            float y0 = (float)(hle_rd_f64(p0 + 8u) - base_y);
+            float x1 = (float)(hle_rd_f64(p1) - base_x);
+            float y1 = (float)(hle_rd_f64(p1 + 8u) - base_y);
+            if (x0 > max_x) max_x = x0;
+            if (x0 < min_x) min_x = x0;
+            if (y0 > max_y) max_y = y0;
+            if (y0 < min_y) min_y = y0;
+            if (x1 > max_x) max_x = x1;
+            if (x1 < min_x) min_x = x1;
+            if (y1 > max_y) max_y = y1;
+            if (y1 < min_y) min_y = y1;
+            p0 += 0x18u;
+            p1 += 0x18u;
+        }
+    }
+
+    float scale = hle_rd_f32(obj + 0x5C0u);
+    float f_hi = scale * hle_rd_f32(0x006A6C68u);
+    float f_lo = scale * hle_rd_f32(0x006A7204u);
+
+    uint32_t box_va = (orig_esp - 32u) & ~7u;
+    igi2_wr32(box_va + 0u, arr);
+    hle_wr_f32(box_va + 4u, min_x);
+    hle_wr_f32(box_va + 8u, min_y);
+    hle_wr_f32(box_va + 12u, max_x);
+    hle_wr_f32(box_va + 16u, max_y);
+
+    uint32_t sp = box_va - 32u;
+    igi2_wr32(sp + 0u, 0x005BAEFBu);
+    igi2_wr32(sp + 4u, obj);
+    igi2_wr32(sp + 8u, 0u);
+    hle_wr_f32(sp + 12u, f_lo);
+    hle_wr_f32(sp + 16u, f_lo);
+    hle_wr_f32(sp + 20u, f_hi);
+    hle_wr_f32(sp + 24u, f_hi);
+    igi2_wr32(sp + 28u, box_va);
+
+    c->r[1] = igi2_rd32(obj + 0x280u); /* ecx */
+    c->r[4] = sp;
+    hle_call_guest(c, 0x005BA0A0u);
+
+    if (g_hle_5BAD60_hits == 0u) {
+        igi2_logf("HLE", "0x005BAD60 native C bbox+dispatch active! (v19, n=%d)", (int)n);
+    }
+    g_hle_5BAD60_hits++;
+
+    c->r[3] = saved_ebx;
+    c->r[5] = saved_ebp;
+    c->r[6] = saved_esi;
+    c->r[7] = saved_edi;
+    c->r[4] = orig_esp + 4u;
+}
+
+__attribute__((used, noinline))
+void igi2_hle_fn_005BAD60(Ctx *c) {
+    int psp = g_prof_active ? prof_push(0x005BAD60u, NULL) : -1;
+    hle_005BAD60(c);
+    if (psp >= 0) prof_pop(psp);
+}
+
+__attribute__((used, noinline))
+uint64_t igi2_hle_fast_005BAD60(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax) {
+    c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax;
+    int psp = g_prof_active ? prof_push(0x005BAD60u, NULL) : -1;
+    hle_005BAD60(c);
+    if (psp >= 0) prof_pop(psp);
+    return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+}
+
+/* Keep all 8 HLE trampolines strongly referenced so linker never strips them */
+void * const g_igi2_hle_trampolines[8] = {
     (void *)(uintptr_t)igi2_hle_fn_00579490,
     (void *)(uintptr_t)igi2_hle_fast_00579490,
     (void *)(uintptr_t)igi2_hle_fn_0057A660,
     (void *)(uintptr_t)igi2_hle_fast_0057A660,
     (void *)(uintptr_t)igi2_hle_fn_005AB030,
-    (void *)(uintptr_t)igi2_hle_fast_005AB030
+    (void *)(uintptr_t)igi2_hle_fast_005AB030,
+    (void *)(uintptr_t)igi2_hle_fn_005BAD60,
+    (void *)(uintptr_t)igi2_hle_fast_005BAD60
 };
 
 
 void rt_icall(Ctx *c, uint32_t target) {
-    v18_maybe_dump_ex(c, target, c->r[4], c->r[1], c->r[0]);
-    if (__builtin_expect(g_seen_begin_scene && (target == 0x00579490u || target == 0x0057A660u || target == 0x005AB030u), 0)) {
+    if (__builtin_expect(g_seen_begin_scene && (target == 0x00579490u || target == 0x0057A660u || target == 0x005AB030u || target == 0x005BAD60u), 0)) {
         int psp = g_prof_active ? prof_push(target, NULL) : -1;
         if (target == 0x00579490u)      hle_00579490(c);
         else if (target == 0x0057A660u) { hle_0057A660_inner(c, c->r[7]); c->r[4] += 4u; }
-        else                            hle_005AB030(c);
+        else if (target == 0x005AB030u) hle_005AB030(c);
+        else                            hle_005BAD60(c);
         if (psp >= 0) prof_pop(psp);
         return;
     }
