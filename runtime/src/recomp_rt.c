@@ -1636,10 +1636,80 @@ static void hle_00579490(Ctx *c) {
     }
     g_hle_579490_hits++;
 
+    c->r[3] = ebx;
     c->r[6] = saved_esi;
     c->r[7] = saved_edi;
     c->r[4] = orig_esp + 4u; /* ret */
 }
+
+/* v17: Exported HLE trampolines for link-time ELF64 direct-call patching (GuestFn & GuestFastFn ABIs) */
+__attribute__((used, noinline))
+void igi2_hle_fn_00579490(Ctx *c) {
+    int psp = g_prof_active ? prof_push(0x00579490u, NULL) : -1;
+    hle_00579490(c);
+    if (psp >= 0) prof_pop(psp);
+}
+
+__attribute__((used, noinline))
+uint64_t igi2_hle_fast_00579490(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax) {
+    c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax;
+    int psp = g_prof_active ? prof_push(0x00579490u, NULL) : -1;
+    hle_00579490(c);
+    if (psp >= 0) prof_pop(psp);
+    return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+}
+
+__attribute__((used, noinline))
+void igi2_hle_fn_0057A660(Ctx *c) {
+    int psp = g_prof_active ? prof_push(0x0057A660u, NULL) : -1;
+    uint32_t saved_esi = c->r[6];
+    uint32_t saved_edi = c->r[7];
+    hle_0057A660_inner(c, saved_edi);
+    c->r[6] = saved_esi;
+    c->r[7] = saved_edi;
+    c->r[4] += 4u;
+    if (psp >= 0) prof_pop(psp);
+}
+
+__attribute__((used, noinline))
+uint64_t igi2_hle_fast_0057A660(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax) {
+    c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax;
+    int psp = g_prof_active ? prof_push(0x0057A660u, NULL) : -1;
+    uint32_t saved_esi = c->r[6];
+    uint32_t saved_edi = c->r[7];
+    hle_0057A660_inner(c, saved_edi);
+    c->r[6] = saved_esi;
+    c->r[7] = saved_edi;
+    c->r[4] += 4u;
+    if (psp >= 0) prof_pop(psp);
+    return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+}
+
+__attribute__((used, noinline))
+void igi2_hle_fn_005AB030(Ctx *c) {
+    int psp = g_prof_active ? prof_push(0x005AB030u, NULL) : -1;
+    hle_005AB030(c);
+    if (psp >= 0) prof_pop(psp);
+}
+
+__attribute__((used, noinline))
+uint64_t igi2_hle_fast_005AB030(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax) {
+    c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax;
+    int psp = g_prof_active ? prof_push(0x005AB030u, NULL) : -1;
+    hle_005AB030(c);
+    if (psp >= 0) prof_pop(psp);
+    return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+}
+
+/* Keep all 6 HLE trampolines strongly referenced so linker never strips them */
+void * const g_igi2_hle_trampolines[6] = {
+    (void *)(uintptr_t)igi2_hle_fn_00579490,
+    (void *)(uintptr_t)igi2_hle_fast_00579490,
+    (void *)(uintptr_t)igi2_hle_fn_0057A660,
+    (void *)(uintptr_t)igi2_hle_fast_0057A660,
+    (void *)(uintptr_t)igi2_hle_fn_005AB030,
+    (void *)(uintptr_t)igi2_hle_fast_005AB030
+};
 
 
 void rt_icall(Ctx *c, uint32_t target) {

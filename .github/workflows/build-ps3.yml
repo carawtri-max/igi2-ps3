@@ -899,6 +899,119 @@ jobs:
             -DPREBUILT_RECOMP_LIB="$PWD/recomp_cache/libigi2_recomp.a"
           cmake --build build -j4
           "$PS3DEV/ppu/bin/ppu-size" build/igi2.elf
+          python3 - << 'PYHLE'
+          import os, re, struct, subprocess, sys
+
+          elf_path = "build/igi2.elf"
+          nm_bin = os.path.join(os.environ["PS3DEV"], "ppu", "bin", "ppu-nm")
+          nm_out = subprocess.check_output([nm_bin, "-n", elf_path], text=True)
+
+          syms = {}
+          for line in nm_out.splitlines():
+              parts = line.split()
+              if len(parts) >= 3:
+                  try:
+                      addr = int(parts[0], 16)
+                  except ValueError:
+                      continue
+                  syms[parts[2]] = (addr, parts[1])
+
+          elf = bytearray(open(elf_path, "rb").read())
+          assert elf[:4] == b"\x7fELF" and elf[4] == 2 and elf[5] == 2, "Expected ELF64 big-endian PPC64"
+          e_phoff = struct.unpack_from(">Q", elf, 32)[0]
+          e_phentsize, e_phnum = struct.unpack_from(">HH", elf, 54)
+          e_shoff = struct.unpack_from(">Q", elf, 40)[0]
+          e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(">HHH", elf, 58)
+
+          # Map PT_LOAD segments (vaddr -> file_offset)
+          segs = []
+          for i in range(e_phnum):
+              off = e_phoff + i * e_phentsize
+              p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz = struct.unpack_from(">IIQQQQQ", elf, off)
+              if p_type == 1 and p_filesz > 0:
+                  segs.append((p_vaddr, p_vaddr + p_filesz, p_offset))
+
+          def vaddr_to_foff(va):
+              for vs, ve, fo in segs:
+                  if vs <= va < ve:
+                      return fo + (va - vs)
+              raise RuntimeError(f"vaddr 0x{va:016X} not in any PT_LOAD segment")
+
+          # Find .opd section range (ELFv1 PPC64 function descriptors)
+          opd_range = None
+          shstr_off = struct.unpack_from(">Q", elf, e_shoff + e_shstrndx * e_shentsize + 24)[0]
+          for i in range(e_shnum):
+              off = e_shoff + i * e_shentsize
+              sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size = struct.unpack_from(">IIQQQQ", elf, off)
+              end = elf.find(b"\x00", shstr_off + sh_name)
+              sname = elf[shstr_off + sh_name:end].decode("ascii", errors="ignore")
+              if sname == ".opd":
+                  opd_range = (sh_addr, sh_addr + sh_size)
+                  break
+
+          def resolve_fn(name):
+              base = name[1:] if name.startswith(".") else name
+              dot = "." + base
+              toc = None
+              code = None
+              if base in syms:
+                  va = syms[base][0]
+                  if opd_range and opd_range[0] <= va < opd_range[1]:
+                      fo = vaddr_to_foff(va)
+                      code, toc = struct.unpack_from(">QQ", elf, fo)
+                  else:
+                      code = va
+              if dot in syms:
+                  dot_va = syms[dot][0]
+                  if code is None:
+                      code = dot_va
+                  else:
+                      assert code == dot_va, f"OPD/dot mismatch for {base}: 0x{code:X} vs 0x{dot_va:X}"
+              if code is None:
+                  raise RuntimeError(f"Symbol not found: {name}")
+              return code, toc
+
+          # Discover all recompiled symbols for 00579490, 0057A660, 005AB030
+          pat = re.compile(r'^\.?(?:fn|func|sub)_0*(579490|57A660|5AB030)(_fast)?$', re.IGNORECASE)
+          targets = {}
+          for sname in syms:
+              if "igi2_hle_" in sname:
+                  continue
+              m = pat.match(sname)
+              if m:
+                  base = sname[1:] if sname.startswith(".") else sname
+                  addr6 = m.group(1).upper()
+                  is_fast = bool(m.group(2))
+                  targets[base] = (addr6, is_fast)
+
+          if not targets:
+              print("[HLE_PATCH] ERROR: No matching symbols found! Candidates:")
+              for s in sorted(syms):
+                  if any(a in s.upper() for a in ("579490", "57A660", "5AB030")):
+                      print("  ", s, hex(syms[s][0]))
+              sys.exit(1)
+
+          patched_addrs = set()
+          for base, (addr6, is_fast) in sorted(targets.items()):
+              tramp = f"igi2_hle_{'fast' if is_fast else 'fn'}_00{addr6}"
+              src_code, src_toc = resolve_fn(base)
+              dst_code, dst_toc = resolve_fn(tramp)
+              if src_toc is not None and dst_toc is not None:
+                  assert src_toc == dst_toc, f"TOC mismatch for {base}: 0x{src_toc:X} vs 0x{dst_toc:X}"
+              delta = dst_code - src_code
+              assert (delta & 3) == 0, f"Unaligned branch delta {delta}"
+              assert -0x02000000 <= delta <= 0x01FFFFFC, f"Branch out of +-32MB range: {delta}"
+              insn = 0x48000000 | (delta & 0x03FFFFFC)
+              fo = vaddr_to_foff(src_code)
+              orig_insn = struct.unpack_from(">I", elf, fo)[0]
+              struct.pack_into(">I", elf, fo, insn)
+              patched_addrs.add(addr6)
+              print(f"[HLE_PATCH] {base} (0x{src_code:08X}, orig=0x{orig_insn:08X}) -> {tramp} (0x{dst_code:08X}, delta={delta:+d}, b=0x{insn:08X})")
+
+          assert "579490" in patched_addrs and "57A660" in patched_addrs, f"Missing required HLE patches: {patched_addrs}"
+          open(elf_path, "wb").write(elf)
+          print(f"[HLE_PATCH] Successfully patched {len(targets)} direct-call entrypoints in {elf_path}")
+          PYHLE
 
       - name: Build NPDRM EBOOT.BIN and IGI200000.pkg
         run: |
