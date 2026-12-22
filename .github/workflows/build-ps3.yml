@@ -917,32 +917,51 @@ jobs:
                   syms[parts[2]] = (addr, parts[1])
 
           elf = bytearray(open(elf_path, "rb").read())
-          assert elf[:4] == b"\x7fELF" and elf[4] == 2 and elf[5] == 2, "Expected ELF64 big-endian PPC64"
-          e_phoff = struct.unpack_from(">Q", elf, 32)[0]
-          e_phentsize, e_phnum = struct.unpack_from(">HH", elf, 54)
-          e_shoff = struct.unpack_from(">Q", elf, 40)[0]
-          e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(">HHH", elf, 58)
+          assert elf[:4] == b"\x7fELF" and elf[5] == 2, "Expected big-endian PPC ELF"
+          is64 = (elf[4] == 2)
+          if is64:
+              e_phoff = struct.unpack_from(">Q", elf, 32)[0]
+              e_shoff = struct.unpack_from(">Q", elf, 40)[0]
+              e_phentsize, e_phnum = struct.unpack_from(">HH", elf, 54)
+              e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(">HHH", elf, 58)
+          else:
+              e_phoff = struct.unpack_from(">I", elf, 28)[0]
+              e_shoff = struct.unpack_from(">I", elf, 32)[0]
+              e_phentsize, e_phnum = struct.unpack_from(">HH", elf, 42)
+              e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(">HHH", elf, 46)
 
           # Map PT_LOAD segments (vaddr -> file_offset)
           segs = []
           for i in range(e_phnum):
               off = e_phoff + i * e_phentsize
-              p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz = struct.unpack_from(">IIQQQQQ", elf, off)
+              if is64:
+                  p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz = struct.unpack_from(">IIQQQQQ", elf, off)
+              else:
+                  p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags = struct.unpack_from(">IIIIIII", elf, off)
               if p_type == 1 and p_filesz > 0:
-                  segs.append((p_vaddr, p_vaddr + p_filesz, p_offset))
+                  segs.append((p_vaddr, p_vaddr + p_filesz, p_offset, p_flags))
 
           def vaddr_to_foff(va):
-              for vs, ve, fo in segs:
+              for vs, ve, fo, _ in segs:
                   if vs <= va < ve:
                       return fo + (va - vs)
               raise RuntimeError(f"vaddr 0x{va:016X} not in any PT_LOAD segment")
 
-          # Find .opd section range (ELFv1 PPC64 function descriptors)
+          def is_exec_vaddr(va):
+              for vs, ve, _, fl in segs:
+                  if vs <= va < ve:
+                      return (fl & 1) != 0
+              return False
+
+          # Find .opd section range (PS3 PPU uses 8-byte {u32 code, u32 toc} OPD descriptors)
           opd_range = None
-          shstr_off = struct.unpack_from(">Q", elf, e_shoff + e_shstrndx * e_shentsize + 24)[0]
+          shstr_off = struct.unpack_from(">Q" if is64 else ">I", elf, e_shoff + e_shstrndx * e_shentsize + (24 if is64 else 16))[0]
           for i in range(e_shnum):
               off = e_shoff + i * e_shentsize
-              sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size = struct.unpack_from(">IIQQQQ", elf, off)
+              if is64:
+                  sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size = struct.unpack_from(">IIQQQQ", elf, off)
+              else:
+                  sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size = struct.unpack_from(">IIIIII", elf, off)
               end = elf.find(b"\x00", shstr_off + sh_name)
               sname = elf[shstr_off + sh_name:end].decode("ascii", errors="ignore")
               if sname == ".opd":
@@ -958,7 +977,11 @@ jobs:
                   va = syms[base][0]
                   if opd_range and opd_range[0] <= va < opd_range[1]:
                       fo = vaddr_to_foff(va)
-                      code, toc = struct.unpack_from(">QQ", elf, fo)
+                      w0, w1 = struct.unpack_from(">II", elf, fo)
+                      if w0 != 0:
+                          code, toc = w0, w1
+                      else:
+                          code, toc = struct.unpack_from(">QQ", elf, fo)
                   else:
                       code = va
               if dot in syms:
@@ -969,26 +992,22 @@ jobs:
                       assert code == dot_va, f"OPD/dot mismatch for {base}: 0x{code:X} vs 0x{dot_va:X}"
               if code is None:
                   raise RuntimeError(f"Symbol not found: {name}")
+              assert is_exec_vaddr(code), f"Resolved code 0x{code:X} for {base} is not in executable segment!"
               return code, toc
 
-          # Discover all recompiled symbols for 00579490, 0057A660, 005AB030
-          pat = re.compile(r'^\.?(?:fn|func|sub)_0*(579490|57A660|5AB030)(_fast)?$', re.IGNORECASE)
+          # Match HenryKun55/igi-recomp symbols: f_00579490 (GuestFastFn) and w_00579490 (GuestFn wrapper)
+          pat = re.compile(r'^\.?(f|w)_0*(579490|57A660|5AB030)$', re.IGNORECASE)
           targets = {}
           for sname in syms:
-              if "igi2_hle_" in sname:
-                  continue
               m = pat.match(sname)
               if m:
                   base = sname[1:] if sname.startswith(".") else sname
-                  addr6 = m.group(1).upper()
-                  is_fast = bool(m.group(2))
-                  targets[base] = (addr6, is_fast)
+                  kind = m.group(1).lower()
+                  addr6 = m.group(2).upper()
+                  targets[base] = (addr6, kind == "f")
 
           if not targets:
-              print("[HLE_PATCH] ERROR: No matching symbols found! Candidates:")
-              for s in sorted(syms):
-                  if any(a in s.upper() for a in ("579490", "57A660", "5AB030")):
-                      print("  ", s, hex(syms[s][0]))
+              print("[HLE_PATCH] ERROR: No matching f_/w_ symbols found!")
               sys.exit(1)
 
           patched_addrs = set()
@@ -998,15 +1017,27 @@ jobs:
               dst_code, dst_toc = resolve_fn(tramp)
               if src_toc is not None and dst_toc is not None:
                   assert src_toc == dst_toc, f"TOC mismatch for {base}: 0x{src_toc:X} vs 0x{dst_toc:X}"
-              delta = dst_code - src_code
-              assert (delta & 3) == 0, f"Unaligned branch delta {delta}"
-              assert -0x02000000 <= delta <= 0x01FFFFFC, f"Branch out of +-32MB range: {delta}"
-              insn = 0x48000000 | (delta & 0x03FFFFFC)
               fo = vaddr_to_foff(src_code)
               orig_insn = struct.unpack_from(">I", elf, fo)[0]
-              struct.pack_into(">I", elf, fo, insn)
+              delta = dst_code - src_code
+              assert (delta & 3) == 0, f"Unaligned branch delta {delta}"
+              if -0x02000000 <= delta <= 0x01FFFFFC:
+                  insn = 0x48000000 | (delta & 0x03FFFFFC)
+                  struct.pack_into(">I", elf, fo, insn)
+                  mode = f"b=0x{insn:08X} (delta={delta:+d})"
+              else:
+                  assert dst_code < 0x100000000, f"dst_code > 32-bit: 0x{dst_code:X}"
+                  # 4-insn PPC long tail-jump using volatile r12+CTR (preserves LR, r1, r2, r3..r6)
+                  insns = [
+                      0x3D800000 | ((dst_code >> 16) & 0xFFFF), # lis r12, hi
+                      0x618C0000 | (dst_code & 0xFFFF),         # ori r12, r12, lo
+                      0x7D8903A6,                               # mtctr r12
+                      0x4E800420,                               # bctr
+                  ]
+                  struct.pack_into(">4I", elf, fo, *insns)
+                  mode = f"long-bctr (delta={delta:+d})"
               patched_addrs.add(addr6)
-              print(f"[HLE_PATCH] {base} (0x{src_code:08X}, orig=0x{orig_insn:08X}) -> {tramp} (0x{dst_code:08X}, delta={delta:+d}, b=0x{insn:08X})")
+              print(f"[HLE_PATCH] {base} (0x{src_code:08X}, orig=0x{orig_insn:08X}) -> {tramp} (0x{dst_code:08X}, {mode})")
 
           assert "579490" in patched_addrs and "57A660" in patched_addrs, f"Missing required HLE patches: {patched_addrs}"
           open(elf_path, "wb").write(elf)
