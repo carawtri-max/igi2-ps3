@@ -1692,9 +1692,8 @@ static void hle_00579490(Ctx *c) {
     if (g_hle_579490_hits == 0u) {
         igi2_logf("HLE", "0x00579490 native C scene pass loop active! (v21)");
         FILE *dfp = fopen("/dev_hdd0/game/IGI200000/USRDIR/igi2_dumps.txt", "w");
-        v21_dump_bytes(dfp, "DUMP_5F9950", 0x005F9950u, 1536u);
-        v21_dump_bytes(dfp, "DUMP_58E5B0", 0x0058E5B0u, 2048u);
-        v21_dump_bytes(dfp, "DUMP_5BAFC0", 0x005BAFC0u, 768u);
+        v21_dump_bytes(dfp, "DUMP_5BB2C0", 0x005BB2C0u, 1616u);
+        v21_dump_bytes(dfp, "DUMP_5921F0", 0x005921F0u, 1536u);
         if (dfp) fclose(dfp);
     }
     g_hle_579490_hits++;
