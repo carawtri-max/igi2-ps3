@@ -76,7 +76,7 @@ jobs:
         id: recomp-cache
         with:
           path: recomp_cache
-          key: igi2-recomp-v14-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v24-${{ hashFiles('igi2.exe') }}
 
       - name: Build libigi2_recomp.a (v11 Per-Function Hot-Inline FastMem)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
@@ -490,13 +490,15 @@ jobs:
           # up to depth 3 (capped at 160 / 8846 = 1.8% of functions -> tiny EBOOT,
           # full LV2 RAM safety, while accelerating 0x00554740's inner helper tree!).
           SEED_ADDRS = [
+              "5F9950", "58E5B0", "5BAFC0", "5E6FE0", "509850",
+              "5F8600", "5F95F0", "5F9860", "5F61D0", "5F71E0", "5F70D0", "58E380",
               "554740", "5AB030", "468D90", "4C3540", "5BC940", "602000",
               "484630", "5351B0", "5FDF50", "550610", "550420", "52BF80",
               "5FE0B0", "5E21F0", "5BF3E0", "564B30", "55A920", "574660",
               "5E0530", "49B770", "544530",
           ]
           MAX_DEPTH = 3
-          MAX_HOT_FNS = 160
+          MAX_HOT_FNS = 200
 
           any_def_re = re.compile(
               r'^[^\s#/][^\n;]*?\b([A-Za-z_][A-Za-z0-9_]*?([0-9A-Fa-f]{6,8}))\s*\([^;\n]*\)'
@@ -735,7 +737,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: recomp_cache
-          key: igi2-recomp-v14-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v24-${{ hashFiles('igi2.exe') }}
 
       - name: Verify recomp_cache
         run: |
