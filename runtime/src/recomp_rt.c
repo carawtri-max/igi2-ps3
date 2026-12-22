@@ -961,14 +961,10 @@ static uint32_t log_esp_low(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx,
     return id;
 }
 
-/* v18b one-shot x86 hex dump for top-3 Mission 1 hotspots (rt_call_indirect_ic + rt_icall) */
-static uint32_t g_v18_dump_mask = 0u;
-static void v18_dump_func(const char *tag, uint32_t va, uint32_t len, const Ctx *c,
-                          uint32_t esp, uint32_t ecx, uint32_t eax) {
-    igi2_logf(tag, "ENTRY va=0x%08X len=%u eax=0x%08X ecx=0x%08X edx=0x%08X ebx=0x%08X esp=0x%08X ebp=0x%08X esi=0x%08X edi=0x%08X",
-              (unsigned)va, (unsigned)len,
-              (unsigned)eax, (unsigned)ecx, (unsigned)c->r[2], (unsigned)c->r[3],
-              (unsigned)esp, (unsigned)c->r[5], (unsigned)c->r[6], (unsigned)c->r[7]);
+/* v18c one-shot static x86 hex dump (from hle_00579490) + live ENTRY reg logger for top-4 Mission 1 hotspots */
+static uint32_t g_v18_entry_mask = 0u;
+static void v18_dump_bytes(const char *tag, uint32_t va, uint32_t len) {
+    igi2_logf(tag, "BYTES va=0x%08X len=%u", (unsigned)va, (unsigned)len);
     static const char hx[] = "0123456789ABCDEF";
     char line[80];
     for (uint32_t off = 0u; off < len; off += 32u) {
@@ -984,17 +980,29 @@ static void v18_dump_func(const char *tag, uint32_t va, uint32_t len, const Ctx 
     }
 }
 
+static void v18_dump_entry(const char *tag, uint32_t va, const Ctx *c,
+                           uint32_t esp, uint32_t ecx, uint32_t eax) {
+    igi2_logf(tag, "ENTRY va=0x%08X eax=0x%08X ecx=0x%08X edx=0x%08X ebx=0x%08X esp=0x%08X ebp=0x%08X esi=0x%08X edi=0x%08X stk0=0x%08X stk1=0x%08X",
+              (unsigned)va,
+              (unsigned)eax, (unsigned)ecx, (unsigned)c->r[2], (unsigned)c->r[3],
+              (unsigned)esp, (unsigned)c->r[5], (unsigned)c->r[6], (unsigned)c->r[7],
+              (unsigned)igi2_rd32(esp + 4u), (unsigned)igi2_rd32(esp + 8u));
+}
+
 static inline void v18_maybe_dump_ex(const Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx, uint32_t eax) {
-    if (__builtin_expect(g_v18_dump_mask == 7u || !g_seen_begin_scene, 1)) return;
-    if (target == 0x00588050u && !(g_v18_dump_mask & 1u)) {
-        g_v18_dump_mask |= 1u;
-        v18_dump_func("DUMP_588050", 0x00588050u, 1024u, c, esp, ecx, eax);
-    } else if (target == 0x005BC940u && !(g_v18_dump_mask & 2u)) {
-        g_v18_dump_mask |= 2u;
-        v18_dump_func("DUMP_5BC940", 0x005BC940u, 1024u, c, esp, ecx, eax);
-    } else if (target == 0x0058E5B0u && !(g_v18_dump_mask & 4u)) {
-        g_v18_dump_mask |= 4u;
-        v18_dump_func("DUMP_58E5B0", 0x0058E5B0u, 1024u, c, esp, ecx, eax);
+    if (__builtin_expect(g_v18_entry_mask == 15u || !g_seen_begin_scene, 1)) return;
+    if (target == 0x00588050u && !(g_v18_entry_mask & 1u)) {
+        g_v18_entry_mask |= 1u;
+        v18_dump_entry("DUMP_588050", 0x00588050u, c, esp, ecx, eax);
+    } else if (target == 0x005BC940u && !(g_v18_entry_mask & 2u)) {
+        g_v18_entry_mask |= 2u;
+        v18_dump_entry("DUMP_5BC940", 0x005BC940u, c, esp, ecx, eax);
+    } else if (target == 0x0058E5B0u && !(g_v18_entry_mask & 4u)) {
+        g_v18_entry_mask |= 4u;
+        v18_dump_entry("DUMP_58E5B0", 0x0058E5B0u, c, esp, ecx, eax);
+    } else if (target == 0x005BAD60u && !(g_v18_entry_mask & 8u)) {
+        g_v18_entry_mask |= 8u;
+        v18_dump_entry("DUMP_5BAD60", 0x005BAD60u, c, esp, ecx, eax);
     }
 }
 
@@ -1312,6 +1320,7 @@ static inline double rt_fast_rdf64(uint32_t addr) {
 }
 
 static inline void hle_call_guest(Ctx *c, uint32_t target) {
+    v18_maybe_dump_ex(c, target, c->r[4], c->r[1], c->r[0]);
     if (__builtin_expect(target == 0x005AB030u, 0)) {
         /* Forward declaration handled below via rt_icall */
         rt_icall(c, target);
@@ -1670,7 +1679,11 @@ static void hle_00579490(Ctx *c) {
     }
 
     if (g_hle_579490_hits == 0u) {
-        igi2_logf("HLE", "0x00579490 native C scene pass loop active!");
+        igi2_logf("HLE", "0x00579490 native C scene pass loop active! (v18c)");
+        v18_dump_bytes("DUMP_588050", 0x00588050u, 1024u);
+        v18_dump_bytes("DUMP_5BC940", 0x005BC940u, 1024u);
+        v18_dump_bytes("DUMP_58E5B0", 0x0058E5B0u, 1024u);
+        v18_dump_bytes("DUMP_5BAD60", 0x005BAD60u, 1024u);
     }
     g_hle_579490_hits++;
 
