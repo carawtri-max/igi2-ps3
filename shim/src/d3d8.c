@@ -1338,7 +1338,7 @@ static void vs11_exec_vertex(const D3D8VSDecl *d, const float vreg[16][4], D3D8V
                 for (int k = 0; k < 4; k++) res[k] = (s0[k] >= s1[k]) ? 1.0f : 0.0f;
                 vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
                 break;
-            case 14u: case 32u: { /* EXP / EXPP */
+            case 14u: case 32u: case 78u: { /* EXP / EXPP (D3DSIO_EXPP=78) */
                 if (pc >= len) break;
                 vs11_read_src(d->code[pc++], r, vreg, a0, s0);
                 float fl = floorf(s0[0]);
@@ -1349,7 +1349,7 @@ static void vs11_exec_vertex(const D3D8VSDecl *d, const float vreg[16][4], D3D8V
                 vs11_write_dst(dst, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
                 break;
             }
-            case 15u: case 33u: { /* LOG / LOGP */
+            case 15u: case 33u: case 79u: { /* LOG / LOGP (D3DSIO_LOGP=79) */
                 if (pc >= len) break;
                 vs11_read_src(d->code[pc++], r, vreg, a0, s0);
                 float a = fabsf(s0[0]);
@@ -1530,33 +1530,40 @@ static int d3d8_unpack_verts_decl(const D3D8VSDecl *d, uint32_t vbase, uint32_t 
             return 1;
         }
         /* Fast-path B: IGI2 6-insn 2-UV VS (id=10):
-         * MOV oD0, v4.wwwx; MOV oFog, v0.w; MUL oT0.xy, v0.xyyy, c11; MUL oT1.xy, v0.xyyy, c12; M3x4 r1, v0, c0; ADD oPos, r1, c14; END */
+         * MOV oD0, v4.wwwx; MOV oFog, v0.w; MUL oT0.xy, v0.xyyy, c11; MUL oT1.xy, v0.xyyy, c12; M3x4 r1, v0, c0; ADD oPos, r1, c<K>; END */
         if (pc0 + 22u < d->code_len &&
             d->code[pc0 + 0u] == 0x00000001u && d->code[pc0 + 1u] == 0xD00F0000u && d->code[pc0 + 2u] == 0x903F0004u &&
             d->code[pc0 + 3u] == 0x00000001u && d->code[pc0 + 4u] == 0xC00F0001u && d->code[pc0 + 5u] == 0x90FF0000u &&
             d->code[pc0 + 6u] == 0x00000005u && d->code[pc0 + 7u] == 0xE0030000u && d->code[pc0 + 8u] == 0x90540000u && d->code[pc0 + 9u] == 0xA0E4000Bu &&
             d->code[pc0 + 10u] == 0x00000005u && d->code[pc0 + 11u] == 0xE0030001u && d->code[pc0 + 12u] == 0x90540000u && d->code[pc0 + 13u] == 0xA0E4000Cu &&
             d->code[pc0 + 14u] == 0x00000016u && d->code[pc0 + 15u] == 0x800F0001u && d->code[pc0 + 16u] == 0x90E40000u && d->code[pc0 + 17u] == 0xA0E40000u &&
-            d->code[pc0 + 18u] == 0x00000002u && d->code[pc0 + 19u] == 0xC00F0000u && d->code[pc0 + 20u] == 0x80E40001u && d->code[pc0 + 21u] == 0xA0E4000Eu &&
+            d->code[pc0 + 18u] == 0x00000002u && d->code[pc0 + 19u] == 0xC00F0000u && d->code[pc0 + 20u] == 0x80E40001u &&
+            (d->code[pc0 + 21u] & 0xFFFFF800u) == 0xA0E40000u && (d->code[pc0 + 21u] & 0x7FFu) < 96u &&
             d->code[pc0 + 22u] == 0x0000FFFFu &&
             d->regs[0].used && d->regs[0].stream < 4u && sbase[d->regs[0].stream] &&
-            (d->regs[0].dtype == 2u || d->regs[0].dtype == 3u) &&
-            d->regs[4].used && d->regs[4].stream < 4u && sbase[d->regs[4].stream] && d->regs[4].dtype == 4u) {
+            (d->regs[0].dtype == 2u || d->regs[0].dtype == 3u)) {
             uint32_t st0 = d->regs[0].stream, off0 = d->regs[0].off, str0 = sstr[st0];
-            uint32_t st4 = d->regs[4].stream, off4 = d->regs[4].off, str4 = sstr[st4];
             const uint8_t *fp0 = sptr[st0] ? (sptr[st0] + off0) : NULL;
-            const uint8_t *fp4 = sptr[st4] ? (sptr[st4] + off4) : NULL;
-            uint32_t ga0 = sbase[st0] + off0, ga4 = sbase[st4] + off4;
+            uint32_t ga0 = sbase[st0] + off0;
+            uint32_t has_v4 = (d->regs[4].used && d->regs[4].stream < 4u && sbase[d->regs[4].stream]) ? 1u : 0u;
+            uint32_t st4 = has_v4 ? d->regs[4].stream : 0u;
+            uint32_t off4 = has_v4 ? d->regs[4].off : 0u;
+            uint32_t str4 = has_v4 ? sstr[st4] : 0u;
+            uint8_t dt4 = has_v4 ? d->regs[4].dtype : 255u;
+            const uint8_t *fp4 = (has_v4 && sptr[st4]) ? (sptr[st4] + off4) : NULL;
+            uint32_t ga4 = has_v4 ? (sbase[st4] + off4) : 0u;
+            uint32_t cpos_idx = d->code[pc0 + 21u] & 0x7FFu;
             const float *c0 = g_vs_const[0], *c1 = g_vs_const[1], *c2 = g_vs_const[2], *c3 = g_vs_const[3];
             float c11x = g_vs_const[11][0], c11y = g_vs_const[11][1];
             float c12x = g_vs_const[12][0], c12y = g_vs_const[12][1];
-            float c14x = g_vs_const[14][0], c14y = g_vs_const[14][1], c14z = g_vs_const[14][2], c14w = g_vs_const[14][3];
+            float cpx = g_vs_const[cpos_idx][0], cpy = g_vs_const[cpos_idx][1];
+            float cpz = g_vs_const[cpos_idx][2], cpw = g_vs_const[cpos_idx][3];
             g_unp_vsb_verts += count;
             const float c00 = c0[0], c01 = c0[1], c02 = c0[2];
             const float c10 = c1[0], c11_ = c1[1], c12_ = c1[2];
             const float c20 = c2[0], c21 = c2[1], c22 = c2[2];
             const float c30 = c3[0], c31 = c3[1], c32 = c3[2];
-            if (fp0 && fp4) {
+            if (fp0 && fp4 && dt4 == 4u) {
                 const uint8_t *vp = fp0, *dp = fp4;
                 for (uint32_t i = 0u; i < count; i++, vp += str0, dp += str4) {
                     float x = fast_f32(vp), y = fast_f32(vp + 4u), z = fast_f32(vp + 8u);
@@ -1564,10 +1571,10 @@ static int d3d8_unpack_verts_decl(const D3D8VSDecl *d, uint32_t vbase, uint32_t 
                     uint32_t ca = (dc >> 16) & 0xFFu;
                     uint32_t cw = (dc >> 24) & 0xFFu;
                     D3D8Vert *outv = &g_vert_scratch[i];
-                    outv->px  = x * c00 + y * c01 + z * c02 + c14x;
-                    outv->py  = x * c10 + y * c11_ + z * c12_ + c14y;
-                    outv->pz  = x * c20 + y * c21 + z * c22 + c14z;
-                    outv->rhw = x * c30 + y * c31 + z * c32 + c14w;
+                    outv->px  = x * c00 + y * c01 + z * c02 + cpx;
+                    outv->py  = x * c10 + y * c11_ + z * c12_ + cpy;
+                    outv->pz  = x * c20 + y * c21 + z * c22 + cpz;
+                    outv->rhw = x * c30 + y * c31 + z * c32 + cpw;
                     outv->is_rhw = 2u;
                     outv->has_normal = 0u;
                     outv->diffuse = (ca << 24) | (cw << 16) | (cw << 8) | cw;
@@ -1588,17 +1595,48 @@ static int d3d8_unpack_verts_decl(const D3D8VSDecl *d, uint32_t vbase, uint32_t 
                         uint32_t vp = ga0 + i * str0;
                         x = rd_f32(vp); y = rd_f32(vp + 4u); z = rd_f32(vp + 8u);
                     }
-                    uint32_t dc = fp4 ? fast_le32(fp4 + i * str4) : RD32(ga4 + i * str4);
-                    uint32_t ca = (dc >> 16) & 0xFFu;
-                    uint32_t cw = (dc >> 24) & 0xFFu;
+                    uint32_t diff = 0x00FFFFFFu;
+                    if (has_v4) {
+                        if (dt4 == 4u) {
+                            uint32_t dc = fp4 ? fast_le32(fp4 + i * str4) : RD32(ga4 + i * str4);
+                            uint32_t ca = (dc >> 16) & 0xFFu;
+                            uint32_t cw = (dc >> 24) & 0xFFu;
+                            diff = (ca << 24) | (cw << 16) | (cw << 8) | cw;
+                        } else if (dt4 == 3u) {
+                            float vx = fp4 ? fast_f32(fp4 + i * str4) : rd_f32(ga4 + i * str4);
+                            float vw = fp4 ? fast_f32(fp4 + i * str4 + 12u) : rd_f32(ga4 + i * str4 + 12u);
+                            uint32_t ca = f32_to_u8_clamped(vx);
+                            uint32_t cw = f32_to_u8_clamped(vw);
+                            diff = (ca << 24) | (cw << 16) | (cw << 8) | cw;
+                        } else if (dt4 <= 2u) {
+                            float vx = fp4 ? fast_f32(fp4 + i * str4) : rd_f32(ga4 + i * str4);
+                            uint32_t ca = f32_to_u8_clamped(vx);
+                            diff = (ca << 24) | 0x00FFFFFFu;
+                        } else if (dt4 == 6u) {
+                            float vx = (float)(int16_t)(fp4 ? fast_le16(fp4 + i * str4) : RD16(ga4 + i * str4));
+                            uint32_t ca = f32_to_u8_clamped(vx);
+                            diff = (ca << 24) | 0x00FFFFFFu;
+                        } else if (dt4 == 7u) {
+                            float vx = (float)(int16_t)(fp4 ? fast_le16(fp4 + i * str4) : RD16(ga4 + i * str4));
+                            float vw = (float)(int16_t)(fp4 ? fast_le16(fp4 + i * str4 + 6u) : RD16(ga4 + i * str4 + 6u));
+                            uint32_t ca = f32_to_u8_clamped(vx);
+                            uint32_t cw = f32_to_u8_clamped(vw);
+                            diff = (ca << 24) | (cw << 16) | (cw << 8) | cw;
+                        } else {
+                            uint32_t dc = fp4 ? fast_le32(fp4 + i * str4) : RD32(ga4 + i * str4);
+                            uint32_t ca = (dc & 0xFFu) ? 255u : 0u;
+                            uint32_t cw = ((dc >> 24) & 0xFFu) ? 255u : 0u;
+                            diff = (ca << 24) | (cw << 16) | (cw << 8) | cw;
+                        }
+                    }
                     D3D8Vert *outv = &g_vert_scratch[i];
-                    outv->px  = x * c00 + y * c01 + z * c02 + c14x;
-                    outv->py  = x * c10 + y * c11_ + z * c12_ + c14y;
-                    outv->pz  = x * c20 + y * c21 + z * c22 + c14z;
-                    outv->rhw = x * c30 + y * c31 + z * c32 + c14w;
+                    outv->px  = x * c00 + y * c01 + z * c02 + cpx;
+                    outv->py  = x * c10 + y * c11_ + z * c12_ + cpy;
+                    outv->pz  = x * c20 + y * c21 + z * c22 + cpz;
+                    outv->rhw = x * c30 + y * c31 + z * c32 + cpw;
                     outv->is_rhw = 2u;
                     outv->has_normal = 0u;
-                    outv->diffuse = (ca << 24) | (cw << 16) | (cw << 8) | cw;
+                    outv->diffuse = diff;
                     outv->has_diffuse = 1u;
                     outv->u0 = x * c11x;
                     outv->v0 = y * c11y;
@@ -1685,8 +1723,10 @@ static int d3d8_unpack_verts_decl(const D3D8VSDecl *d, uint32_t vbase, uint32_t 
         if (g_cur_vs_idx >= 0 && g_cur_vs_idx < 32 && !(g_vs_out_log_mask & (1u << g_cur_vs_idx))) {
             g_vs_out_log_mask |= (1u << g_cur_vs_idx);
             const D3D8Vert *v0 = &g_vert_scratch[0];
-            igi2_logf("VS_OUT", "id=%d len=%u ver=%08X oPos=(%.2f,%.2f,%.2f,%.2f) oT0=(%.3f,%.3f) oT1=(%.3f,%.3f) diff=%08X t0=%d t1=%d",
+            igi2_logf("VS_OUT", "id=%d len=%u ver=%08X r0=(%u,%u,%u) r4=(%u,%u,%u) oPos=(%.2f,%.2f,%.2f,%.2f) oT0=(%.3f,%.3f) oT1=(%.3f,%.3f) diff=%08X t0=%d t1=%d",
                       (int)g_cur_vs_idx, (unsigned)d->code_len, (unsigned)d->code[0],
+                      (unsigned)d->regs[0].used, (unsigned)d->regs[0].stream, (unsigned)d->regs[0].dtype,
+                      (unsigned)d->regs[4].used, (unsigned)d->regs[4].stream, (unsigned)d->regs[4].dtype,
                       (double)v0->px, (double)v0->py, (double)v0->pz, (double)v0->rhw,
                       (double)v0->u0, (double)v0->v0, (double)v0->u1, (double)v0->v1,
                       (unsigned)v0->diffuse, (int)g_st.bound_tex[0], (int)g_st.bound_tex[1]);
