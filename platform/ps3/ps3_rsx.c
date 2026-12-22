@@ -965,6 +965,44 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                     pack_vertex(&out[v], &verts[v], &pctx);
                 }
             }
+        } else if (verts[0].is_rhw == 2u && pctx.c_scale <= 1.0f && !pctx.use_u1_0 && !pctx.use_u1_1) {
+            /* v21 fast path for VS 1.1 terrain/world draws (is_rhw == 2) */
+            if (pctx.color_mode == 0 && verts[0].has_diffuse) {
+                for (uint32_t v = 0; v < num_verts; v++) {
+                    const D3D8Vert *sv = &verts[v];
+                    RsxGpuVert *dv = &out[v];
+                    uint32_t d = sv->diffuse;
+                    dv->x  = sv->px;
+                    dv->y  = sv->py;
+                    dv->z  = sv->pz * 2.0f - sv->rhw;
+                    dv->w  = sv->rhw;
+                    dv->r  = g_u8_to_f[(d >> 16) & 0xFFu];
+                    dv->g  = g_u8_to_f[(d >>  8) & 0xFFu];
+                    dv->b  = g_u8_to_f[d & 0xFFu];
+                    dv->a  = g_u8_to_f[(d >> 24) & 0xFFu];
+                    dv->u  = sv->u0; dv->v  = sv->v0;
+                    dv->u1 = sv->u0; dv->v1 = sv->v0;
+                }
+            } else if (pctx.color_mode == 0 && !verts[0].has_diffuse) {
+                float cr = pctx.lit_amb ? pctx.amb_r : 1.0f;
+                float cg = pctx.lit_amb ? pctx.amb_g : 1.0f;
+                float cb = pctx.lit_amb ? pctx.amb_b : 1.0f;
+                for (uint32_t v = 0; v < num_verts; v++) {
+                    const D3D8Vert *sv = &verts[v];
+                    RsxGpuVert *dv = &out[v];
+                    dv->x  = sv->px;
+                    dv->y  = sv->py;
+                    dv->z  = sv->pz * 2.0f - sv->rhw;
+                    dv->w  = sv->rhw;
+                    dv->r  = cr; dv->g = cg; dv->b = cb; dv->a = 1.0f;
+                    dv->u  = sv->u0; dv->v  = sv->v0;
+                    dv->u1 = sv->u0; dv->v1 = sv->v0;
+                }
+            } else {
+                for (uint32_t v = 0; v < num_verts; v++) {
+                    pack_vertex(&out[v], &verts[v], &pctx);
+                }
+            }
         } else {
             for (uint32_t v = 0; v < num_verts; v++) {
                 pack_vertex(&out[v], &verts[v], &pctx);

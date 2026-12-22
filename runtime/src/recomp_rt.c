@@ -962,8 +962,9 @@ static uint32_t log_esp_low(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx,
 }
 
 /* v19 one-shot static x86 hex dump (called once from hle_00579490 on first gameplay hit) */
-static void v19_dump_bytes(const char *tag, uint32_t va, uint32_t len) {
+static void v21_dump_bytes(FILE *dfp, const char *tag, uint32_t va, uint32_t len) {
     igi2_logf(tag, "BYTES va=0x%08X len=%u", (unsigned)va, (unsigned)len);
+    if (dfp) fprintf(dfp, "[%s] BYTES va=0x%08X len=%u\n", tag, (unsigned)va, (unsigned)len);
     static const char hx[] = "0123456789ABCDEF";
     char line[80];
     for (uint32_t off = 0u; off < len; off += 32u) {
@@ -976,7 +977,9 @@ static void v19_dump_bytes(const char *tag, uint32_t va, uint32_t len) {
         }
         line[p] = '\0';
         igi2_logf(tag, "+%03X: %s", (unsigned)off, line);
+        if (dfp) fprintf(dfp, "[%s] +%03X: %s\n", tag, (unsigned)off, line);
     }
+    if (dfp) fflush(dfp);
 }
 
 static inline float hle_rd_f32(uint32_t va) {
@@ -1678,11 +1681,13 @@ static void hle_00579490(Ctx *c) {
     }
 
     if (g_hle_579490_hits == 0u) {
-        igi2_logf("HLE", "0x00579490 native C scene pass loop active! (v20)");
-        v19_dump_bytes("DUMP_5BB910", 0x005BB910u, 1024u);
-        v19_dump_bytes("DUMP_5BA4A0", 0x005BA4A0u, 320u);
-        v19_dump_bytes("DUMP_583DE0", 0x00583DE0u, 512u);
-        v19_dump_bytes("DUMP_5C1340", 0x005C1340u, 512u);
+        igi2_logf("HLE", "0x00579490 native C scene pass loop active! (v21)");
+        FILE *dfp = fopen("/dev_hdd0/game/IGI200000/USRDIR/igi2_dumps.txt", "w");
+        v21_dump_bytes(dfp, "DUMP_5F9950", 0x005F9950u, 1536u);
+        v21_dump_bytes(dfp, "DUMP_5BB910", 0x005BB910u, 1024u);
+        v21_dump_bytes(dfp, "DUMP_5BA4A0", 0x005BA4A0u, 320u);
+        v21_dump_bytes(dfp, "DUMP_5E6FE0", 0x005E6FE0u, 512u);
+        if (dfp) fclose(dfp);
     }
     g_hle_579490_hits++;
 
