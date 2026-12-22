@@ -29,6 +29,20 @@ extern uint32_t guest_virt_alloc(uint32_t size);
 extern void guest_mem_release_range(uint32_t start_va, uint32_t end_va);
 extern int  guest_virt_try_rewind(uint32_t va, uint32_t cap);
 extern void guest_mem_zero(uint32_t va, uint32_t len);
+extern uint8_t *g_guest_pages[];
+extern uint8_t *guest_page_fault(uint32_t page_idx);
+#define W32_GUEST_PAGE_SHIFT 20u
+#define W32_GUEST_PAGE_SIZE  (1u << W32_GUEST_PAGE_SHIFT)
+#define W32_GUEST_PAGE_MASK  511u
+
+static uint64_t g_load_start_qpc  = 0u;
+static uint64_t g_load_open_qpc   = 0u;
+static uint64_t g_load_read_qpc   = 0u;
+static uint64_t g_load_read_bytes = 0u;
+static uint32_t g_load_open_cnt   = 0u;
+static uint32_t g_load_read_cnt   = 0u;
+static uint32_t g_load_seek_cnt   = 0u;
+static int      g_load_prof_done  = 0;
 
 extern void     guest_virt_free(uint32_t addr);
 
@@ -47,6 +61,20 @@ static uint64_t g_vclk_budget_ns = 36000000ULL;
 static int      g_vclk_clamp_on  = 0;
 
 void win32_on_present(uint32_t frame_draws) {
+    if (frame_draws >= 40u && !g_load_prof_done) {
+        g_load_prof_done = 1;
+        uint64_t qpf = ps3_get_qpf();
+        if (qpf == 0u) qpf = 1u;
+        uint64_t now = ps3_get_qpc();
+        uint64_t tot_ms  = g_load_start_qpc ? ((now - g_load_start_qpc) * 1000ULL / qpf) : 0ULL;
+        uint64_t open_ms = g_load_open_qpc * 1000ULL / qpf;
+        uint64_t read_ms = g_load_read_qpc * 1000ULL / qpf;
+        extern void igi2_logf(const char *tag, const char *fmt, ...);
+        igi2_logf("LOAD_PROF", "boot->3D=%llums | CreateFile=%u(%llums) ReadFile=%u(%.1fMB,%llums) Seek=%u (v29 zero-copy)",
+                  (unsigned long long)tot_ms, (unsigned)g_load_open_cnt, (unsigned long long)open_ms,
+                  (unsigned)g_load_read_cnt, (double)g_load_read_bytes / (1024.0 * 1024.0),
+                  (unsigned long long)read_ms, (unsigned)g_load_seek_cnt);
+    }
     if (frame_draws >= 40u) {
         g_vclk_clamp_on  = 1;
         g_vclk_budget_ns = 36000000ULL; /* 36 ms max virtual advance per 3D frame */
@@ -1201,21 +1229,34 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
 
         /* ---- File I/O ---- */
         if (strcmp(name, "CreateFileA") == 0) {
+            uint64_t t0 = !g_load_prof_done ? ps3_get_qpc() : 0u;
+            if (!g_load_start_qpc) g_load_start_qpc = t0;
             *out_eax = win32_create_file(a1, a2, a5);
+            if (!g_load_prof_done) { g_load_open_qpc += (ps3_get_qpc() - t0); g_load_open_cnt++; }
             *io_esp += 32u; return 1;
         }
         if (strcmp(name, "ReadFile") == 0) {
             uint32_t got = 0u;
             if (a1 >= FILE_HANDLE_BASE && a1 < FILE_HANDLE_BASE + MAX_FILES && g_files[a1 - FILE_HANDLE_BASE]) {
+                uint64_t t0 = !g_load_prof_done ? ps3_get_qpc() : 0u;
                 FILE *fp = g_files[a1 - FILE_HANDLE_BASE];
-                uint8_t buf[4096];
                 uint32_t rem = a3, dst = a2;
                 while (rem > 0u) {
-                    uint32_t chunk = rem > sizeof(buf) ? (uint32_t)sizeof(buf) : rem;
-                    size_t n = fread(buf, 1, chunk, fp);
+                    uint32_t page_idx = (dst >> W32_GUEST_PAGE_SHIFT) & W32_GUEST_PAGE_MASK;
+                    uint32_t off = dst & (W32_GUEST_PAGE_SIZE - 1u);
+                    uint32_t chunk = W32_GUEST_PAGE_SIZE - off;
+                    if (chunk > rem) chunk = rem;
+                    uint8_t *p = g_guest_pages[page_idx];
+                    if (!p) p = guest_page_fault(page_idx);
+                    if (!p) break;
+                    size_t n = fread(p + off, 1, chunk, fp);
                     if (n == 0) break;
-                    for (size_t i = 0; i < n; i++) WR8(dst + (uint32_t)i, buf[i]);
                     dst += (uint32_t)n; got += (uint32_t)n; rem -= (uint32_t)n;
+                }
+                if (!g_load_prof_done) {
+                    g_load_read_qpc += (ps3_get_qpc() - t0);
+                    g_load_read_bytes += got;
+                    g_load_read_cnt++;
                 }
                 if (a4) WR32(a4, got);
                 *out_eax = 1u;
@@ -1233,12 +1274,16 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
                 *out_eax = 1u;
             } else if (a1 >= FILE_HANDLE_BASE && a1 < FILE_HANDLE_BASE + MAX_FILES && g_files[a1 - FILE_HANDLE_BASE]) {
                 FILE *fp = g_files[a1 - FILE_HANDLE_BASE];
-                uint8_t buf[4096];
                 uint32_t rem = a3, src = a2;
                 while (rem > 0u) {
-                    uint32_t chunk = rem > sizeof(buf) ? (uint32_t)sizeof(buf) : rem;
-                    for (uint32_t i = 0; i < chunk; i++) buf[i] = RD8(src + i);
-                    size_t n = fwrite(buf, 1, chunk, fp);
+                    uint32_t page_idx = (src >> W32_GUEST_PAGE_SHIFT) & W32_GUEST_PAGE_MASK;
+                    uint32_t off = src & (W32_GUEST_PAGE_SIZE - 1u);
+                    uint32_t chunk = W32_GUEST_PAGE_SIZE - off;
+                    if (chunk > rem) chunk = rem;
+                    uint8_t *p = g_guest_pages[page_idx];
+                    if (!p) p = guest_page_fault(page_idx);
+                    if (!p) break;
+                    size_t n = fwrite(p + off, 1, chunk, fp);
                     src += (uint32_t)n; put += (uint32_t)n; rem -= (uint32_t)n;
                     if (n < chunk) break;
                 }
@@ -1251,6 +1296,7 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             *io_esp += 24u; return 1;
         }
         if (strcmp(name, "SetFilePointer") == 0) {
+            if (!g_load_prof_done) g_load_seek_cnt++;
             if (a1 >= FILE_HANDLE_BASE && a1 < FILE_HANDLE_BASE + MAX_FILES && g_files[a1 - FILE_HANDLE_BASE]) {
                 FILE *fp = g_files[a1 - FILE_HANDLE_BASE];
                 int whence = (a4 == 1u) ? SEEK_CUR : (a4 == 2u ? SEEK_END : SEEK_SET);
