@@ -916,7 +916,8 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
 
     /* Native indexed path: pack unique vertices ONCE directly to VRAM + stream 16-bit index buffer */
     if (use_indexed) {
-        if (verts[0].is_rhw == 0u && pctx.c_scale <= 1.0f && !pctx.use_u1_0 && !pctx.use_u1_1) {
+        if (verts[0].is_rhw == 0u && pctx.c_scale <= 1.0f && !pctx.use_u1_0) {
+            const int u1_on = pctx.use_u1_1;
             const float *m = pctx.m;
             const float m0 = m[0],  m1 = m[1],  m3 = m[3],  mz0 = m[2]  * 2.0f - m3;
             const float m4 = m[4],  m5 = m[5],  m7 = m[7],  mz1 = m[6]  * 2.0f - m7;
@@ -937,7 +938,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                     dv->b  = g_u8_to_f[d & 0xFFu];
                     dv->a  = g_u8_to_f[(d >> 24) & 0xFFu];
                     dv->u  = sv->u0; dv->v  = sv->v0;
-                    dv->u1 = sv->u0; dv->v1 = sv->v0;
+                    dv->u1 = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
                 }
             } else if (pctx.color_mode == 2 || !verts[0].has_diffuse) {
                 float cr, cg, cb, ca;
@@ -958,14 +959,15 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                     dv->w  = x * m3  + y * m7  + z * m11 + m15;
                     dv->r  = cr; dv->g = cg; dv->b = cb; dv->a = ca;
                     dv->u  = sv->u0; dv->v  = sv->v0;
-                    dv->u1 = sv->u0; dv->v1 = sv->v0;
+                    dv->u1 = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
                 }
             } else {
                 for (uint32_t v = 0; v < num_verts; v++) {
                     pack_vertex(&out[v], &verts[v], &pctx);
                 }
             }
-        } else if (verts[0].is_rhw == 2u && pctx.c_scale <= 1.0f && !pctx.use_u1_0 && !pctx.use_u1_1) {
+        } else if (verts[0].is_rhw == 2u && pctx.c_scale <= 1.0f && !pctx.use_u1_0) {
+            const int u1_on = pctx.use_u1_1;
             /* v21 fast path for VS 1.1 terrain/world draws (is_rhw == 2) */
             if (pctx.color_mode == 0 && verts[0].has_diffuse) {
                 for (uint32_t v = 0; v < num_verts; v++) {
@@ -981,7 +983,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                     dv->b  = g_u8_to_f[d & 0xFFu];
                     dv->a  = g_u8_to_f[(d >> 24) & 0xFFu];
                     dv->u  = sv->u0; dv->v  = sv->v0;
-                    dv->u1 = sv->u0; dv->v1 = sv->v0;
+                    dv->u1 = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
                 }
             } else if (pctx.color_mode == 0 && !verts[0].has_diffuse) {
                 float cr = pctx.lit_amb ? pctx.amb_r : 1.0f;
@@ -996,7 +998,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                     dv->w  = sv->rhw;
                     dv->r  = cr; dv->g = cg; dv->b = cb; dv->a = 1.0f;
                     dv->u  = sv->u0; dv->v  = sv->v0;
-                    dv->u1 = sv->u0; dv->v1 = sv->v0;
+                    dv->u1 = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
                 }
             } else {
                 for (uint32_t v = 0; v < num_verts; v++) {
