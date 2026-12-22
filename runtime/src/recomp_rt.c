@@ -1712,7 +1712,44 @@ void * const g_igi2_hle_trampolines[6] = {
 };
 
 
+/* v18 one-shot x86 hex dump for top-3 Mission 1 hotspots (zero overhead once done) */
+static uint32_t g_v18_dump_mask = 0u;
+static void v18_dump_func(const char *tag, uint32_t va, uint32_t len, const Ctx *c) {
+    igi2_logf(tag, "ENTRY va=0x%08X len=%u eax=0x%08X ecx=0x%08X edx=0x%08X ebx=0x%08X esp=0x%08X ebp=0x%08X esi=0x%08X edi=0x%08X",
+              (unsigned)va, (unsigned)len,
+              (unsigned)c->r[0], (unsigned)c->r[1], (unsigned)c->r[2], (unsigned)c->r[3],
+              (unsigned)c->r[4], (unsigned)c->r[5], (unsigned)c->r[6], (unsigned)c->r[7]);
+    static const char hx[] = "0123456789ABCDEF";
+    char line[80];
+    for (uint32_t off = 0u; off < len; off += 32u) {
+        int p = 0;
+        uint32_t chunk = (len - off < 32u) ? (len - off) : 32u;
+        for (uint32_t j = 0u; j < chunk; j++) {
+            uint8_t b = igi2_rd8(va + off + j);
+            line[p++] = hx[(b >> 4) & 0xFu];
+            line[p++] = hx[b & 0xFu];
+        }
+        line[p] = '\0';
+        igi2_logf(tag, "+%03X: %s", (unsigned)off, line);
+    }
+}
+
+static inline void v18_maybe_dump(const Ctx *c, uint32_t target) {
+    if (__builtin_expect(g_v18_dump_mask == 7u || !g_seen_begin_scene, 1)) return;
+    if (target == 0x00588050u && !(g_v18_dump_mask & 1u)) {
+        g_v18_dump_mask |= 1u;
+        v18_dump_func("DUMP_588050", 0x00588050u, 1024u, c);
+    } else if (target == 0x005BC940u && !(g_v18_dump_mask & 2u)) {
+        g_v18_dump_mask |= 2u;
+        v18_dump_func("DUMP_5BC940", 0x005BC940u, 1024u, c);
+    } else if (target == 0x0058E5B0u && !(g_v18_dump_mask & 4u)) {
+        g_v18_dump_mask |= 4u;
+        v18_dump_func("DUMP_58E5B0", 0x0058E5B0u, 1024u, c);
+    }
+}
+
 void rt_icall(Ctx *c, uint32_t target) {
+    v18_maybe_dump(c, target);
     if (__builtin_expect(g_seen_begin_scene && (target == 0x00579490u || target == 0x0057A660u || target == 0x005AB030u), 0)) {
         int psp = g_prof_active ? prof_push(target, NULL) : -1;
         if (target == 0x00579490u)      hle_00579490(c);

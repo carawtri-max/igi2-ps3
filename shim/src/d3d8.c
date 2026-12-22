@@ -866,78 +866,98 @@ static int d3d8_unpack_verts_to(D3D8Vert *dst, uint32_t guest_vptr, uint32_t str
         uint8_t hn = (uint8_t)has_norm;
         uint8_t hd = (uint8_t)has_diff;
 
-        /* v14 Fast Path A: 3D XYZ with 1 or 2 standard 2D UVs (90%+ of dynamic 3D draws) */
+        /* v18 Fast Path A: zero-LHS integer-only lwbrx->stw copies (bypasses GPR->stack->FPR stalls on Cell PPU) */
         if (pos_type != 0u && pos_type != D3DFVF_XYZRHW && tc >= 1u && nf0 >= 2u && (tc == 1u || nf1 >= 2u)) {
+            const uint32_t k_one_f = 0x3F800000u; /* 1.0f bit pattern */
+            uint32_t flags_w;
+            {
+                uint8_t fl[4] = { 0u, hn, hd, (tc == 1u) ? 1u : tc_clamp };
+                memcpy(&flags_w, fl, 4u);
+            }
             if (tc == 1u) {
                 if (has_diff) {
                     for (uint32_t i = 0; i < count; i++, src += stride) {
                         D3D8Vert *v = &dst[i];
-                        v->px = fast_f32(src + 0u);
-                        v->py = fast_f32(src + 4u);
-                        v->pz = fast_f32(src + 8u);
-                        v->rhw = 1.0f;
-                        v->diffuse = fast_le32(src + off_diff);
-                        float u0 = fast_f32(src + off_uv0);
-                        float v0 = fast_f32(src + off_uv0 + 4u);
-                        v->u0 = u0; v->v0 = v0;
-                        v->u1 = u0; v->v1 = v0;
-                        v->tex_count = 1u;
-                        v->is_rhw = 0u;
-                        v->has_normal = hn;
-                        v->has_diffuse = 1u;
+                        uint32_t px = fast_le32(src + 0u);
+                        uint32_t py = fast_le32(src + 4u);
+                        uint32_t pz = fast_le32(src + 8u);
+                        uint32_t df = fast_le32(src + off_diff);
+                        uint32_t u0 = fast_le32(src + off_uv0);
+                        uint32_t v0 = fast_le32(src + off_uv0 + 4u);
+                        *(d3d8_u32_a *)&v->px = px;
+                        *(d3d8_u32_a *)&v->py = py;
+                        *(d3d8_u32_a *)&v->pz = pz;
+                        *(d3d8_u32_a *)&v->rhw = k_one_f;
+                        v->diffuse = df;
+                        *(d3d8_u32_a *)&v->u0 = u0;
+                        *(d3d8_u32_a *)&v->v0 = v0;
+                        *(d3d8_u32_a *)&v->u1 = u0;
+                        *(d3d8_u32_a *)&v->v1 = v0;
+                        *(d3d8_u32_a *)&v->is_rhw = flags_w;
                     }
                 } else {
                     for (uint32_t i = 0; i < count; i++, src += stride) {
                         D3D8Vert *v = &dst[i];
-                        v->px = fast_f32(src + 0u);
-                        v->py = fast_f32(src + 4u);
-                        v->pz = fast_f32(src + 8u);
-                        v->rhw = 1.0f;
+                        uint32_t px = fast_le32(src + 0u);
+                        uint32_t py = fast_le32(src + 4u);
+                        uint32_t pz = fast_le32(src + 8u);
+                        uint32_t u0 = fast_le32(src + off_uv0);
+                        uint32_t v0 = fast_le32(src + off_uv0 + 4u);
+                        *(d3d8_u32_a *)&v->px = px;
+                        *(d3d8_u32_a *)&v->py = py;
+                        *(d3d8_u32_a *)&v->pz = pz;
+                        *(d3d8_u32_a *)&v->rhw = k_one_f;
                         v->diffuse = 0xFFFFFFFFu;
-                        float u0 = fast_f32(src + off_uv0);
-                        float v0 = fast_f32(src + off_uv0 + 4u);
-                        v->u0 = u0; v->v0 = v0;
-                        v->u1 = u0; v->v1 = v0;
-                        v->tex_count = 1u;
-                        v->is_rhw = 0u;
-                        v->has_normal = hn;
-                        v->has_diffuse = 0u;
+                        *(d3d8_u32_a *)&v->u0 = u0;
+                        *(d3d8_u32_a *)&v->v0 = v0;
+                        *(d3d8_u32_a *)&v->u1 = u0;
+                        *(d3d8_u32_a *)&v->v1 = v0;
+                        *(d3d8_u32_a *)&v->is_rhw = flags_w;
                     }
                 }
             } else {
                 if (has_diff) {
                     for (uint32_t i = 0; i < count; i++, src += stride) {
                         D3D8Vert *v = &dst[i];
-                        v->px = fast_f32(src + 0u);
-                        v->py = fast_f32(src + 4u);
-                        v->pz = fast_f32(src + 8u);
-                        v->rhw = 1.0f;
-                        v->diffuse = fast_le32(src + off_diff);
-                        v->u0 = fast_f32(src + off_uv0);
-                        v->v0 = fast_f32(src + off_uv0 + 4u);
-                        v->u1 = fast_f32(src + off_uv1);
-                        v->v1 = fast_f32(src + off_uv1 + 4u);
-                        v->tex_count = tc_clamp;
-                        v->is_rhw = 0u;
-                        v->has_normal = hn;
-                        v->has_diffuse = 1u;
+                        uint32_t px = fast_le32(src + 0u);
+                        uint32_t py = fast_le32(src + 4u);
+                        uint32_t pz = fast_le32(src + 8u);
+                        uint32_t df = fast_le32(src + off_diff);
+                        uint32_t u0 = fast_le32(src + off_uv0);
+                        uint32_t v0 = fast_le32(src + off_uv0 + 4u);
+                        uint32_t u1 = fast_le32(src + off_uv1);
+                        uint32_t v1 = fast_le32(src + off_uv1 + 4u);
+                        *(d3d8_u32_a *)&v->px = px;
+                        *(d3d8_u32_a *)&v->py = py;
+                        *(d3d8_u32_a *)&v->pz = pz;
+                        *(d3d8_u32_a *)&v->rhw = k_one_f;
+                        v->diffuse = df;
+                        *(d3d8_u32_a *)&v->u0 = u0;
+                        *(d3d8_u32_a *)&v->v0 = v0;
+                        *(d3d8_u32_a *)&v->u1 = u1;
+                        *(d3d8_u32_a *)&v->v1 = v1;
+                        *(d3d8_u32_a *)&v->is_rhw = flags_w;
                     }
                 } else {
                     for (uint32_t i = 0; i < count; i++, src += stride) {
                         D3D8Vert *v = &dst[i];
-                        v->px = fast_f32(src + 0u);
-                        v->py = fast_f32(src + 4u);
-                        v->pz = fast_f32(src + 8u);
-                        v->rhw = 1.0f;
+                        uint32_t px = fast_le32(src + 0u);
+                        uint32_t py = fast_le32(src + 4u);
+                        uint32_t pz = fast_le32(src + 8u);
+                        uint32_t u0 = fast_le32(src + off_uv0);
+                        uint32_t v0 = fast_le32(src + off_uv0 + 4u);
+                        uint32_t u1 = fast_le32(src + off_uv1);
+                        uint32_t v1 = fast_le32(src + off_uv1 + 4u);
+                        *(d3d8_u32_a *)&v->px = px;
+                        *(d3d8_u32_a *)&v->py = py;
+                        *(d3d8_u32_a *)&v->pz = pz;
+                        *(d3d8_u32_a *)&v->rhw = k_one_f;
                         v->diffuse = 0xFFFFFFFFu;
-                        v->u0 = fast_f32(src + off_uv0);
-                        v->v0 = fast_f32(src + off_uv0 + 4u);
-                        v->u1 = fast_f32(src + off_uv1);
-                        v->v1 = fast_f32(src + off_uv1 + 4u);
-                        v->tex_count = tc_clamp;
-                        v->is_rhw = 0u;
-                        v->has_normal = hn;
-                        v->has_diffuse = 0u;
+                        *(d3d8_u32_a *)&v->u0 = u0;
+                        *(d3d8_u32_a *)&v->v0 = v0;
+                        *(d3d8_u32_a *)&v->u1 = u1;
+                        *(d3d8_u32_a *)&v->v1 = v1;
+                        *(d3d8_u32_a *)&v->is_rhw = flags_w;
                     }
                 }
             }
