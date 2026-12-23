@@ -125,6 +125,8 @@ typedef struct {
     u32        vram_offset;
     u32        width, height, pitch;
     u32        d3dfmt;
+    u32        byte_size;
+    uint64_t   last_hash;
     u32        sample_argb;
     u32        alpha_nz;
     gcmTexture gcm_tex;
@@ -250,6 +252,8 @@ static inline uint64_t rsx_now_us(void) {
 }
 static uint32_t g_diag_tris = 0;
 static uint32_t g_diag_tex_uploads = 0;
+static uint32_t g_diag_tex_skipped = 0;
+static int      g_tex_cache_dirty  = 0;
 static uint32_t g_err_dark_tri = 0;
 static uint32_t g_err_nan_vert = 0;
 static uint32_t g_err_zero_mvp = 0;
@@ -672,6 +676,26 @@ static void rsx_on_clear(uint32_t flags, uint32_t argb, float z, uint32_t stenci
     }
 }
 
+static uint64_t rsx_hash_bytes(const void *data, uint32_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t i = 0u;
+    if ((((uintptr_t)p) & 3u) == 0u) {
+        const uint32_t *w = (const uint32_t *)data;
+        uint32_t nw = n >> 2;
+        for (uint32_t k = 0u; k < nw; k++) {
+            h ^= (uint64_t)w[k];
+            h *= 1099511628211ULL;
+        }
+        i = nw << 2;
+    }
+    for (; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32_t h,
                               uint32_t d3dfmt, const void *pixels, uint32_t byte_size, int is_argb8888) {
     (void)is_argb8888;
@@ -679,6 +703,15 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
     if (!pixels || byte_size == 0u) return;
 
     RsxTex *rt = &g_rsx_texs[tex_id];
+    uint64_t h64 = 0ULL;
+    if (rt->used && rt->vram_ptr && rt->width == w && rt->height == h &&
+        rt->d3dfmt == d3dfmt && rt->byte_size == byte_size) {
+        h64 = rsx_hash_bytes(pixels, byte_size);
+        if (rt->last_hash != 0ULL && h64 == rt->last_hash) {
+            g_diag_tex_skipped++;
+            return;
+        }
+    }
     if (rt->used && rt->vram_ptr) {
         rsx_defer_vram_free(rt->vram_ptr);
         rt->vram_ptr = NULL;
@@ -735,20 +768,21 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
     rt->width  = w;
     rt->height = h;
     rt->pitch  = pitch;
-    rt->d3dfmt = d3dfmt;
-    rt->used   = 1;
+    rt->d3dfmt    = d3dfmt;
+    rt->byte_size = byte_size;
+    rt->last_hash = (h64 != 0ULL) ? h64 : rsx_hash_bytes(pixels, byte_size);
+    rt->used      = 1;
     rt->sample_argb = 0u;
-    rt->alpha_nz = 0u;
-    if (d3dfmt != D3DFMT_DXT1 && d3dfmt != D3DFMT_DXT3 && d3dfmt != D3DFMT_DXT5 && w > 0u && h > 0u) {
+    rt->alpha_nz = 256u;
+    if (g_frame_count <= 300u && d3dfmt != D3DFMT_DXT1 && d3dfmt != D3DFMT_DXT3 && d3dfmt != D3DFMT_DXT5 && w > 0u && h > 0u) {
         const uint32_t *px = (const uint32_t *)pixels;
         uint32_t npix = w * h;
         rt->sample_argb = px[(h / 2u) * w + (w / 2u)];
+        rt->alpha_nz = 0u;
         uint32_t step = (npix > 256u) ? (npix / 256u) : 1u;
         for (uint32_t i = 0; i < npix; i += step) {
             if ((px[i] >> 24) > 8u) rt->alpha_nz++;
         }
-    } else {
-        rt->alpha_nz = 256u;
     }
     g_diag_tex_uploads++;
     if (g_diag_tex_uploads == 1u && w > 0u && h > 0u && d3dfmt != D3DFMT_DXT1 && d3dfmt != D3DFMT_DXT3 && d3dfmt != D3DFMT_DXT5) {
@@ -757,7 +791,7 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
         igi2_logf("RSX", "FIRST_TEX_UPLOAD: id=%d %ux%u fmt=0x%X pitch=%u center_argb=0x%08X",
                   (int)tex_id, (unsigned)w, (unsigned)h, (unsigned)d3dfmt, (unsigned)pitch, (unsigned)cpx);
     }
-    rsxInvalidateTextureCache(g_ctx, RSX_INVALIDATE_TEX);
+    g_tex_cache_dirty = 1;
     g_c_tex0 = NULL;
     g_c_tex1 = NULL;
 }
@@ -821,7 +855,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     }
     g_st_cache_valid = 1;
 
-    if (g_frame_count < 16u || (g_frame_draws & 15u) == 0u) {
+    if (g_frame_count < 16u || (g_frame_draws & 63u) == 0u) {
         inspect_draw_glitches(prim_type, verts, num_verts, num_indices, st);
     } else {
         g_diag_draws++;
@@ -1032,6 +1066,10 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         } else {
             rsxLoadFragmentProgramLocation(g_ctx, g_fp, g_fp_offset, GCM_LOCATION_RSX);
         }
+    }
+    if (g_tex_cache_dirty) {
+        rsxInvalidateTextureCache(g_ctx, RSX_INVALIDATE_TEX);
+        g_tex_cache_dirty = 0;
     }
     if (tex != g_c_tex0) {
         g_c_tex0 = tex;
@@ -1286,12 +1324,12 @@ static void rsx_on_present(void) {
 #endif
         uint32_t mem_ms  = (uint32_t)((g_mem_stall_us / 1000ULL) / fdiv);
         igi2_logf("PERF",
-                  "fps=%u.%u avg=%ums max=%ums draw=%ums unp=%ums mem=%ums(v=%u,h=%u) draws/f=%u tris/f=%u tex=%u | GLITCH dark_tri=%u nan=%u zero_mvp=%u bad_tex=%u neg_w=%u zfix=%u blank_f=%u draw_swing=%u z_fight=%u",
+                  "fps=%u.%u avg=%ums max=%ums draw=%ums unp=%ums mem=%ums(v=%u,h=%u) draws/f=%u tris/f=%u tex=%u(sk=%u) | GLITCH dark_tri=%u nan=%u zero_mvp=%u bad_tex=%u neg_w=%u zfix=%u blank_f=%u draw_swing=%u z_fight=%u",
                   (unsigned)(fps_x10 / 10u), (unsigned)(fps_x10 % 10u),
                   (unsigned)avg_ms, (unsigned)g_diag_max_frame_ms, (unsigned)draw_ms,
                   (unsigned)unp_ms, (unsigned)mem_ms,
                   (unsigned)g_mem_vram_in_win, (unsigned)g_mem_hdd_in_win,
-                  (unsigned)dpf, (unsigned)tpf, (unsigned)g_diag_tex_uploads,
+                  (unsigned)dpf, (unsigned)tpf, (unsigned)g_diag_tex_uploads, (unsigned)g_diag_tex_skipped,
                   (unsigned)g_err_dark_tri, (unsigned)g_err_nan_vert,
                   (unsigned)g_err_zero_mvp, (unsigned)g_err_bad_tex,
                   (unsigned)g_negw_clips, (unsigned)g_err_zfix,

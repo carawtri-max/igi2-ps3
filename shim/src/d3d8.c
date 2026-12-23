@@ -276,6 +276,17 @@ typedef struct {
     uint8_t  dtype;
     uint16_t off;
 } D3D8VSReg;
+#define D3D8_VS_MAX_INSNS 64u
+typedef struct {
+    uint8_t op;
+    uint8_t dst_type;
+    uint8_t dst_reg;
+    uint8_t dst_mask;
+    uint8_t src_type[3];
+    uint8_t src_reg[3];
+    uint8_t src_sw[3];
+    uint8_t src_flags[3]; /* bit0=neg, bit1=rel(a0) */
+} D3D8VSInsn;
 typedef struct {
     uint8_t   valid;
     uint8_t   num_streams;
@@ -291,6 +302,10 @@ typedef struct {
     D3D8VSReg regs[16];
     uint32_t  code[256];
     uint16_t  code_len;
+    uint8_t   n_insns;
+    uint8_t   max_r;
+    uint8_t   insns_ok;
+    D3D8VSInsn insns[D3D8_VS_MAX_INSNS];
 } D3D8VSDecl;
 static D3D8VSDecl g_vs_decls[D3D8_MAX_VS];
 static float      g_vs_const[96][4];
@@ -643,6 +658,12 @@ static void d3d8_log_tex_diag(const char *via, int32_t tid, uint32_t lv,
     (void)pitch; (void)extra_fmt;
 }
 
+static inline uint16_t d3d8_tex_le16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+static inline uint32_t d3d8_tex_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
 static void d3d8_upload_texture_from_addr(int32_t tid, uint32_t level, uint32_t gaddr, uint32_t pitch) {
     if (tid < 0 || tid >= D3D8_MAX_TEXTURES || !g_texs[tid].used) return;
     if (!g_backend.on_tex_upload || level >= 12 || !gaddr) return;
@@ -650,9 +671,16 @@ static void d3d8_upload_texture_from_addr(int32_t tid, uint32_t level, uint32_t 
     uint32_t w = t->width >> level;  if (w == 0) w = 1;
     uint32_t h = t->height >> level; if (h == 0) h = 1;
 
-    /* DXT1/3/5: copy raw guest block bytes directly for RSX hardware DXT */
+    /* v40: DXT1/3/5 zero-copy single-page fast path (eliminates byte-by-byte RD8!) */
     if (t->format == D3DFMT_DXT1 || t->format == D3DFMT_DXT3 || t->format == D3DFMT_DXT5) {
         uint32_t sz = t->mip_size[level];
+        uint32_t pg = (gaddr >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
+        uint32_t off = gaddr & GUEST_PAGE_MASK;
+        uint8_t *page_ptr = g_guest_pages[pg];
+        if (page_ptr && sz > 0u && (off + sz) <= GUEST_PAGE_SIZE) {
+            g_backend.on_tex_upload(tid, level, w, h, t->format, page_ptr + off, sz, 0);
+            return;
+        }
         uint32_t words = (sz + 3u) >> 2;
         if (words > g_tex_cap) {
             uint32_t *nb = (uint32_t *)realloc(g_tex_scratch, (size_t)words * 4u);
@@ -675,6 +703,96 @@ static void d3d8_upload_texture_from_addr(int32_t tid, uint32_t level, uint32_t 
         g_tex_cap = npix;
     }
     if (pitch == 0u) pitch = t->mip_pitch[level];
+    uint32_t bpp = 4u;
+    if (t->format == D3DFMT_R8G8B8) bpp = 3u;
+    else if (t->format == D3DFMT_R5G6B5 || t->format == D3DFMT_A1R5G5B5 || t->format == D3DFMT_X1R5G5B5 ||
+             t->format == D3DFMT_A4R4G4B4 || t->format == D3DFMT_X4R4G4B4 || t->format == D3DFMT_A8L8) bpp = 2u;
+    else if (t->format == D3DFMT_A8 || t->format == D3DFMT_L8) bpp = 1u;
+    uint32_t span = (h > 0u) ? ((h - 1u) * pitch + w * bpp) : 0u;
+    uint32_t pg = (gaddr >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
+    uint32_t off = gaddr & GUEST_PAGE_MASK;
+    uint8_t *page_ptr = g_guest_pages[pg];
+    const uint8_t *fp = (page_ptr && span > 0u && (off + span) <= GUEST_PAGE_SIZE) ? (page_ptr + off) : NULL;
+
+    if (fp) {
+        for (uint32_t y = 0; y < h; y++) {
+            const uint8_t *rp = fp + y * pitch;
+            uint32_t *out = g_tex_scratch + y * w;
+            switch (t->format) {
+                case D3DFMT_A8R8G8B8:
+                    for (uint32_t x = 0; x < w; x++) out[x] = d3d8_tex_le32(rp + x * 4u);
+                    break;
+                case D3DFMT_X8R8G8B8:
+                    for (uint32_t x = 0; x < w; x++) out[x] = 0xFF000000u | d3d8_tex_le32(rp + x * 4u);
+                    break;
+                case D3DFMT_R8G8B8:
+                    for (uint32_t x = 0; x < w; x++) {
+                        uint32_t b = rp[x * 3u + 0u];
+                        uint32_t g = rp[x * 3u + 1u];
+                        uint32_t r = rp[x * 3u + 2u];
+                        out[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                    }
+                    break;
+                case D3DFMT_R5G6B5:
+                    for (uint32_t x = 0; x < w; x++) {
+                        uint16_t p = d3d8_tex_le16(rp + x * 2u);
+                        uint32_t r = ((p >> 11) & 0x1Fu); r = (r << 3) | (r >> 2);
+                        uint32_t g = ((p >>  5) & 0x3Fu); g = (g << 2) | (g >> 4);
+                        uint32_t b = ( p        & 0x1Fu); b = (b << 3) | (b >> 2);
+                        out[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                    }
+                    break;
+                case D3DFMT_A1R5G5B5:
+                case D3DFMT_X1R5G5B5:
+                    for (uint32_t x = 0; x < w; x++) {
+                        uint16_t p = d3d8_tex_le16(rp + x * 2u);
+                        uint32_t a = (t->format == D3DFMT_X1R5G5B5) ? 0xFFu : ((p & 0x8000u) ? 0xFFu : 0u);
+                        uint32_t r = ((p >> 10) & 0x1Fu); r = (r << 3) | (r >> 2);
+                        uint32_t g = ((p >>  5) & 0x1Fu); g = (g << 3) | (g >> 2);
+                        uint32_t b = ( p        & 0x1Fu); b = (b << 3) | (b >> 2);
+                        out[x] = (a << 24) | (r << 16) | (g << 8) | b;
+                    }
+                    break;
+                case D3DFMT_A4R4G4B4:
+                case D3DFMT_X4R4G4B4:
+                    for (uint32_t x = 0; x < w; x++) {
+                        uint16_t p = d3d8_tex_le16(rp + x * 2u);
+                        uint32_t a = (t->format == D3DFMT_X4R4G4B4) ? 0xFFu : (((p >> 12) & 0xFu) * 17u);
+                        uint32_t r = ((p >>  8) & 0xFu) * 17u;
+                        uint32_t g = ((p >>  4) & 0xFu) * 17u;
+                        uint32_t b = ( p        & 0xFu) * 17u;
+                        out[x] = (a << 24) | (r << 16) | (g << 8) | b;
+                    }
+                    break;
+                case D3DFMT_A8:
+                    for (uint32_t x = 0; x < w; x++) {
+                        uint32_t a = rp[x];
+                        out[x] = (a << 24) | 0x00FFFFFFu;
+                    }
+                    break;
+                case D3DFMT_L8:
+                    for (uint32_t x = 0; x < w; x++) {
+                        uint32_t l = rp[x];
+                        out[x] = 0xFF000000u | (l << 16) | (l << 8) | l;
+                    }
+                    break;
+                case D3DFMT_A8L8:
+                    for (uint32_t x = 0; x < w; x++) {
+                        uint16_t p = d3d8_tex_le16(rp + x * 2u);
+                        uint32_t l = p & 0xFFu;
+                        uint32_t a = (p >> 8) & 0xFFu;
+                        out[x] = (a << 24) | (l << 16) | (l << 8) | l;
+                    }
+                    break;
+                default:
+                    for (uint32_t x = 0; x < w; x++) out[x] = 0xFFFFFFFFu;
+                    break;
+            }
+        }
+        g_backend.on_tex_upload(tid, level, w, h, D3DFMT_A8R8G8B8, g_tex_scratch, npix * 4u, 1);
+        return;
+    }
+
     for (uint32_t y = 0; y < h; y++) {
         uint32_t row = gaddr + y * pitch;
         uint32_t *out = g_tex_scratch + y * w;
@@ -1214,6 +1332,300 @@ static inline uint8_t f32_to_u8_clamped(float f) {
     return (uint8_t)(f * 255.0f + 0.5f);
 }
 
+/* v40: Pre-decode VS 1.1 bytecode once at CreateVertexShader time */
+static void vs11_compile_decl(D3D8VSDecl *d) {
+    d->n_insns = 0u;
+    d->max_r = 0u;
+    d->insns_ok = 0u;
+    if (!d || d->code_len <= 1u || (d->code[0] & 0xFFFF0000u) != 0xFFFE0000u) return;
+    uint32_t pc = 1u;
+    uint32_t len = (uint32_t)d->code_len;
+    while (pc < len) {
+        uint32_t tok = d->code[pc++];
+        uint32_t op = tok & 0xFFFFu;
+        if (op == 0xFFFFu) { d->insns_ok = 1u; return; }
+        if (op == 0xFFFEu) { pc += (tok >> 16) & 0x7FFFu; continue; }
+        if (op == 0u) continue;
+        if (pc >= len || d->n_insns >= D3D8_VS_MAX_INSNS) return;
+        uint8_t nsrc = 0u;
+        switch (op) {
+            case 1u: case 6u: case 7u: case 14u: case 32u: case 78u:
+            case 15u: case 33u: case 79u: case 16u: case 19u:
+                nsrc = 1u; break;
+            case 2u: case 3u: case 5u: case 8u: case 9u: case 10u:
+            case 11u: case 12u: case 13u: case 17u:
+            case 20u: case 21u: case 22u: case 23u: case 24u:
+                nsrc = 2u; break;
+            case 4u: case 18u:
+                nsrc = 3u; break;
+            default:
+                d->insns_ok = 1u;
+                return;
+        }
+        if (pc + 1u + nsrc > len) return;
+        D3D8VSInsn *in = &d->insns[d->n_insns++];
+        in->op = (uint8_t)op;
+        uint32_t dst = d->code[pc++];
+        in->dst_type = (uint8_t)((dst >> 28) & 0x7u);
+        in->dst_reg  = (uint8_t)(dst & 0xFFu);
+        in->dst_mask = (uint8_t)((dst >> 16) & 0xFu);
+        if (in->dst_type == 0u && (uint32_t)in->dst_reg + 1u > (uint32_t)d->max_r) {
+            uint32_t mr = (uint32_t)in->dst_reg + 1u;
+            d->max_r = (uint8_t)(mr <= 12u ? mr : 12u);
+        }
+        for (uint8_t s = 0u; s < nsrc; s++) {
+            uint32_t st = d->code[pc++];
+            uint8_t stype = (uint8_t)((st >> 28) & 0x7u);
+            uint8_t sreg  = (uint8_t)(st & 0xFFu);
+            in->src_type[s]  = stype;
+            in->src_reg[s]   = sreg;
+            in->src_sw[s]    = (uint8_t)((st >> 16) & 0xFFu);
+            in->src_flags[s] = (uint8_t)((((st >> 24) & 0xFu) == 1u ? 1u : 0u) | ((st & (1u << 13)) ? 2u : 0u));
+            if (stype == 0u && (uint32_t)sreg + 1u > (uint32_t)d->max_r) {
+                uint32_t mr = (uint32_t)sreg + 1u;
+                d->max_r = (uint8_t)(mr <= 12u ? mr : 12u);
+            }
+        }
+        for (uint8_t s = nsrc; s < 3u; s++) {
+            in->src_type[s] = 7u; in->src_reg[s] = 0u; in->src_sw[s] = 0xE4u; in->src_flags[s] = 0u;
+        }
+    }
+    d->insns_ok = 1u;
+}
+
+static inline void vs11_read_fast(uint8_t type, uint8_t reg, uint8_t sw, uint8_t flags,
+                                  const float r[12][4], const float v[16][4], int a0, float out[4]) {
+    static const float zero4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float *src;
+    if (type == 0u) {
+        src = (reg < 12u) ? r[reg] : zero4;
+    } else if (type == 1u) {
+        src = (reg < 16u) ? v[reg] : zero4;
+    } else if (type == 2u) {
+        int idx = (int)reg + ((flags & 2u) ? a0 : 0);
+        src = (idx >= 0 && idx < 96) ? g_vs_const[idx] : zero4;
+    } else {
+        src = zero4;
+    }
+    if (sw == 0xE4u) {
+        if (!(flags & 1u)) {
+            out[0] = src[0]; out[1] = src[1]; out[2] = src[2]; out[3] = src[3];
+        } else {
+            out[0] = -src[0]; out[1] = -src[1]; out[2] = -src[2]; out[3] = -src[3];
+        }
+    } else {
+        float x0 = src[sw & 3u], x1 = src[(sw >> 2) & 3u], x2 = src[(sw >> 4) & 3u], x3 = src[(sw >> 6) & 3u];
+        if (flags & 1u) { x0 = -x0; x1 = -x1; x2 = -x2; x3 = -x3; }
+        out[0] = x0; out[1] = x1; out[2] = x2; out[3] = x3;
+    }
+}
+
+static inline void vs11_write_fast(uint8_t type, uint8_t reg, uint8_t wmask, const float val[4],
+                                   float r[12][4], int *a0,
+                                   float oPos[4], float oD0[4], int *wrote_od0,
+                                   float oT0[4], float oT1[4]) {
+    if (type == 3u) {
+        if (wmask & 1u) *a0 = (int)floorf(val[0] + 0.5f);
+        return;
+    }
+    float *dst = NULL;
+    if (type == 0u) {
+        if (reg < 12u) dst = r[reg];
+    } else if (type == 4u) {
+        if (reg == 0u) dst = oPos;
+    } else if (type == 5u) {
+        if (reg == 0u) { dst = oD0; *wrote_od0 = 1; }
+    } else if (type == 6u) {
+        if (reg == 0u) dst = oT0;
+        else if (reg == 1u) dst = oT1;
+    }
+    if (!dst) return;
+    if (wmask == 0xFu) {
+        dst[0] = val[0]; dst[1] = val[1]; dst[2] = val[2]; dst[3] = val[3];
+    } else {
+        if (wmask & 1u) dst[0] = val[0];
+        if (wmask & 2u) dst[1] = val[1];
+        if (wmask & 4u) dst[2] = val[2];
+        if (wmask & 8u) dst[3] = val[3];
+    }
+}
+
+static void vs11_exec_vertex_fast(const D3D8VSDecl *d, const float vreg[16][4], D3D8Vert *outv) {
+    float r[12][4];
+    if (d->max_r > 0u) memset(r, 0, (size_t)d->max_r * 16u);
+    int a0 = 0;
+    float oPos[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float oD0[4]  = {1.0f, 1.0f, 1.0f, 1.0f};
+    float oT0[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+    float oT1[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+    int wrote_od0 = 0;
+    uint32_t n = d->n_insns;
+    const D3D8VSInsn *insns = d->insns;
+    for (uint32_t ii = 0u; ii < n; ii++) {
+        const D3D8VSInsn *in = &insns[ii];
+        float s0[4], s1[4], s2[4], res[4];
+        switch (in->op) {
+            case 1u: /* MOV */
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, res);
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 2u: /* ADD */
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                vs11_read_fast(in->src_type[1], in->src_reg[1], in->src_sw[1], in->src_flags[1], r, vreg, a0, s1);
+                res[0] = s0[0] + s1[0]; res[1] = s0[1] + s1[1]; res[2] = s0[2] + s1[2]; res[3] = s0[3] + s1[3];
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 3u: /* SUB */
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                vs11_read_fast(in->src_type[1], in->src_reg[1], in->src_sw[1], in->src_flags[1], r, vreg, a0, s1);
+                res[0] = s0[0] - s1[0]; res[1] = s0[1] - s1[1]; res[2] = s0[2] - s1[2]; res[3] = s0[3] - s1[3];
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 4u: /* MAD */
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                vs11_read_fast(in->src_type[1], in->src_reg[1], in->src_sw[1], in->src_flags[1], r, vreg, a0, s1);
+                vs11_read_fast(in->src_type[2], in->src_reg[2], in->src_sw[2], in->src_flags[2], r, vreg, a0, s2);
+                res[0] = s0[0]*s1[0] + s2[0]; res[1] = s0[1]*s1[1] + s2[1];
+                res[2] = s0[2]*s1[2] + s2[2]; res[3] = s0[3]*s1[3] + s2[3];
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 5u: /* MUL */
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                vs11_read_fast(in->src_type[1], in->src_reg[1], in->src_sw[1], in->src_flags[1], r, vreg, a0, s1);
+                res[0] = s0[0]*s1[0]; res[1] = s0[1]*s1[1]; res[2] = s0[2]*s1[2]; res[3] = s0[3]*s1[3];
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 6u: { /* RCP */
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                float q = (fabsf(s0[0]) > 1e-12f) ? (1.0f / s0[0]) : 1e12f;
+                res[0] = res[1] = res[2] = res[3] = q;
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            }
+            case 7u: { /* RSQ */
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                float a = fabsf(s0[0]);
+                float q = (a > 1e-12f) ? (1.0f / sqrtf(a)) : 1e12f;
+                res[0] = res[1] = res[2] = res[3] = q;
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            }
+            case 8u: { /* DP3 */
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                vs11_read_fast(in->src_type[1], in->src_reg[1], in->src_sw[1], in->src_flags[1], r, vreg, a0, s1);
+                float dp = s0[0]*s1[0] + s0[1]*s1[1] + s0[2]*s1[2];
+                res[0] = res[1] = res[2] = res[3] = dp;
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            }
+            case 9u: { /* DP4 */
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                vs11_read_fast(in->src_type[1], in->src_reg[1], in->src_sw[1], in->src_flags[1], r, vreg, a0, s1);
+                float dp = s0[0]*s1[0] + s0[1]*s1[1] + s0[2]*s1[2] + s0[3]*s1[3];
+                res[0] = res[1] = res[2] = res[3] = dp;
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            }
+            case 10u: /* MIN */
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                vs11_read_fast(in->src_type[1], in->src_reg[1], in->src_sw[1], in->src_flags[1], r, vreg, a0, s1);
+                for (int k = 0; k < 4; k++) res[k] = (s0[k] < s1[k]) ? s0[k] : s1[k];
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 11u: /* MAX */
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                vs11_read_fast(in->src_type[1], in->src_reg[1], in->src_sw[1], in->src_flags[1], r, vreg, a0, s1);
+                for (int k = 0; k < 4; k++) res[k] = (s0[k] > s1[k]) ? s0[k] : s1[k];
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 12u: /* SLT */
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                vs11_read_fast(in->src_type[1], in->src_reg[1], in->src_sw[1], in->src_flags[1], r, vreg, a0, s1);
+                for (int k = 0; k < 4; k++) res[k] = (s0[k] < s1[k]) ? 1.0f : 0.0f;
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 13u: /* SGE */
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                vs11_read_fast(in->src_type[1], in->src_reg[1], in->src_sw[1], in->src_flags[1], r, vreg, a0, s1);
+                for (int k = 0; k < 4; k++) res[k] = (s0[k] >= s1[k]) ? 1.0f : 0.0f;
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 14u: case 32u: case 78u: {
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                float fl = floorf(s0[0]);
+                res[0] = powf(2.0f, fl); res[1] = s0[0] - fl; res[2] = powf(2.0f, s0[0]); res[3] = 1.0f;
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            }
+            case 15u: case 33u: case 79u: {
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                float a = fabsf(s0[0]);
+                float lg = (a > 1e-12f) ? (logf(a) * 1.44269504f) : -128.0f;
+                res[0] = floorf(lg); res[1] = a / powf(2.0f, res[0]); res[2] = lg; res[3] = 1.0f;
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            }
+            case 16u: {
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                float p = s0[3]; if (p < -127.99f) p = -127.99f; if (p > 127.99f) p = 127.99f;
+                res[0] = 1.0f; res[1] = (s0[0] > 0.0f) ? s0[0] : 0.0f;
+                res[2] = (s0[0] > 0.0f && s0[1] > 0.0f) ? powf(s0[1], p) : 0.0f; res[3] = 1.0f;
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            }
+            case 17u:
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                vs11_read_fast(in->src_type[1], in->src_reg[1], in->src_sw[1], in->src_flags[1], r, vreg, a0, s1);
+                res[0] = 1.0f; res[1] = s0[1] * s1[1]; res[2] = s0[2]; res[3] = s1[3];
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 18u:
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                vs11_read_fast(in->src_type[1], in->src_reg[1], in->src_sw[1], in->src_flags[1], r, vreg, a0, s1);
+                vs11_read_fast(in->src_type[2], in->src_reg[2], in->src_sw[2], in->src_flags[2], r, vreg, a0, s2);
+                for (int k = 0; k < 4; k++) res[k] = s0[k] * (s1[k] - s2[k]) + s2[k];
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 19u:
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                for (int k = 0; k < 4; k++) res[k] = s0[k] - floorf(s0[k]);
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            case 20u: case 21u: case 22u: case 23u: case 24u: {
+                vs11_read_fast(in->src_type[0], in->src_reg[0], in->src_sw[0], in->src_flags[0], r, vreg, a0, s0);
+                int rows = (in->op == 20u || in->op == 22u) ? 4 : ((in->op == 24u) ? 2 : 3);
+                int cols = (in->op == 20u || in->op == 21u) ? 4 : 3;
+                res[0] = res[1] = res[2] = res[3] = 0.0f;
+                for (int k = 0; k < rows; k++) {
+                    vs11_read_fast(in->src_type[1], (uint8_t)(in->src_reg[1] + (uint8_t)k), in->src_sw[1], in->src_flags[1], r, vreg, a0, s1);
+                    res[k] = s0[0]*s1[0] + s0[1]*s1[1] + s0[2]*s1[2] + (cols == 4 ? s0[3]*s1[3] : 0.0f);
+                }
+                vs11_write_fast(in->dst_type, in->dst_reg, in->dst_mask, res, r, &a0, oPos, oD0, &wrote_od0, oT0, oT1);
+                break;
+            }
+            default: break;
+        }
+    }
+    outv->px = oPos[0]; outv->py = oPos[1]; outv->pz = oPos[2]; outv->rhw = oPos[3];
+    outv->is_rhw = 2u;
+    outv->nx = 0.0f; outv->ny = 0.0f; outv->nz = 0.0f; outv->has_normal = 0u;
+    outv->specular = 0u;
+    outv->u0 = oT0[0]; outv->v0 = oT0[1];
+    outv->u1 = oT1[0]; outv->v1 = oT1[1];
+    outv->tex_count = 2u;
+    if (wrote_od0) {
+        uint32_t ca = f32_to_u8_clamped(oD0[3]);
+        uint32_t cr = f32_to_u8_clamped(oD0[0]);
+        uint32_t cg = f32_to_u8_clamped(oD0[1]);
+        uint32_t cb = f32_to_u8_clamped(oD0[2]);
+        outv->diffuse = (ca << 24) | (cr << 16) | (cg << 8) | cb;
+        outv->has_diffuse = 1u;
+    } else {
+        outv->diffuse = 0xFFFFFFFFu;
+        outv->has_diffuse = 0u;
+    }
+}
+
 static void vs11_exec_vertex(const D3D8VSDecl *d, const float vreg[16][4], D3D8Vert *outv) {
     float r[12][4];
     memset(r, 0, sizeof(r));
@@ -1718,7 +2130,7 @@ static int d3d8_unpack_verts_decl(const D3D8VSDecl *d, uint32_t vbase, uint32_t 
                     vreg[ri][2] = (float)((c >> 16) & 0xFFu); vreg[ri][3] = (float)((c >> 24) & 0xFFu);
                 }
             }
-            vs11_exec_vertex(d, vreg, &g_vert_scratch[i]);
+            if (d->insns_ok) vs11_exec_vertex_fast(d, vreg, &g_vert_scratch[i]); else vs11_exec_vertex(d, vreg, &g_vert_scratch[i]);
         }
         if (g_cur_vs_idx >= 0 && g_cur_vs_idx < 32 && !(g_vs_out_log_mask & (1u << g_cur_vs_idx))) {
             g_vs_out_log_mask |= (1u << g_cur_vs_idx);
@@ -2878,6 +3290,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                     if (w == 0x0000FFFFu) break;
                 }
                 decl.code_len = clen;
+                vs11_compile_decl(&decl);
             }
             if (!parsed_fvf) parsed_fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | 0x0100u;
             uint32_t handle = g_next_vs;
@@ -2911,14 +3324,31 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
         case 79: { /* SetVertexShaderConstant(Register, pConstantData, ConstantCount) */
             *out_pop = 16u;
             if (a2 && a3 > 0u) {
-                for (uint32_t ci = 0u; ci < a3; ci++) {
-                    uint32_t reg = a1 + ci;
-                    if (reg < 96u) {
-                        uint32_t base = a2 + ci * 16u;
-                        g_vs_const[reg][0] = rd_f32(base + 0u);
-                        g_vs_const[reg][1] = rd_f32(base + 4u);
-                        g_vs_const[reg][2] = rd_f32(base + 8u);
-                        g_vs_const[reg][3] = rd_f32(base + 12u);
+                uint32_t cnt = a3;
+                if (a1 < 96u) {
+                    if (a1 + cnt > 96u) cnt = 96u - a1;
+                    uint32_t bytes = cnt * 16u;
+                    uint32_t pg = (a2 >> GUEST_PAGE_SHIFT) & (GUEST_NUM_PAGES - 1u);
+                    uint32_t off = a2 & GUEST_PAGE_MASK;
+                    uint8_t *pp = g_guest_pages[pg];
+                    if (pp && (off + bytes) <= GUEST_PAGE_SIZE) {
+                        const uint8_t *fp = pp + off;
+                        for (uint32_t ci = 0u; ci < cnt; ci++, fp += 16u) {
+                            uint32_t reg = a1 + ci;
+                            g_vs_const[reg][0] = fast_f32(fp + 0u);
+                            g_vs_const[reg][1] = fast_f32(fp + 4u);
+                            g_vs_const[reg][2] = fast_f32(fp + 8u);
+                            g_vs_const[reg][3] = fast_f32(fp + 12u);
+                        }
+                    } else {
+                        for (uint32_t ci = 0u; ci < cnt; ci++) {
+                            uint32_t reg = a1 + ci;
+                            uint32_t base = a2 + ci * 16u;
+                            g_vs_const[reg][0] = rd_f32(base + 0u);
+                            g_vs_const[reg][1] = rd_f32(base + 4u);
+                            g_vs_const[reg][2] = rd_f32(base + 8u);
+                            g_vs_const[reg][3] = rd_f32(base + 12u);
+                        }
                     }
                 }
             }
