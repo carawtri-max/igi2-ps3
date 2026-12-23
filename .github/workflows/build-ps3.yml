@@ -998,7 +998,7 @@ jobs:
               return code, toc
 
           # Match HenryKun55/igi-recomp symbols: f_00579490 (GuestFastFn) and w_00579490 (GuestFn wrapper)
-          pat = re.compile(r'^\.?(f|w)_0*(579490|57A660|5AB030|5BAD60|588050|5BC940|5BB910|5BAFC0|5F9950|5921F0|5F9860|5F95F0|5F61D0|5FC1A0|5F71E0|5F8790|591780|5E6FE0|5830D0|580AA0|509850|59E0B0|468D90|4E0A60|5351B0)$', re.IGNORECASE)
+          pat = re.compile(r'^\.?(f|w)_0*(579490|57A660|5AB030|5BAD60|588050|5BC940|5BB910|5BAFC0|5F9950|5921F0|5F9860|5F95F0|5F61D0|5FC1A0|5F71E0|5F8790|591780|5E6FE0|5830D0|580AA0|509850|59E0B0|468D90|4E0A60|5351B0|58E380|5FDF50|5CD2D0|4F6280)$', re.IGNORECASE)
           targets = {}
           for sname in syms:
               m = pat.match(sname)
