@@ -5200,6 +5200,10 @@ static void hle_004EEF00(Ctx *c) {
     uint32_t ebx       = edi + 0x4C8u;
     uint32_t sp        = (orig_esp - 0x40u) & ~7u;
 
+    /* v40b fix: 0x005CD210 expects esi=edi+0x4C8 (and ebx=esi, edi=actor)! */
+    c->r[6] = ebx;
+    c->r[3] = ebx;
+    c->r[7] = edi;
     rt_fast_wr32(sp + 0u, 0x004EEF42u);
     rt_fast_wr32(sp + 4u, edi);
     c->r[4] = sp;
