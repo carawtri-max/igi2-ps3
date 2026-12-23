@@ -180,6 +180,7 @@ typedef struct {
     uint8_t   vb_dirty;
     uint8_t   vb_dynamic;
     uint32_t  vb_locks;
+    uint32_t  vb_last_lock_frame;
     uint32_t  cache_fvf;
     uint32_t  cache_stride;
     uint32_t  cache_count;
@@ -311,7 +312,8 @@ static D3D8VSDecl g_vs_decls[D3D8_MAX_VS];
 static float      g_vs_const[96][4];
 static uint32_t   g_vs_out_log_mask = 0u;
 uint64_t          g_d3d8_unp_us = 0;
-#define D3D8_VB_CACHE_MAX_BYTES (10u * 1024u * 1024u)
+#define D3D8_VB_CACHE_MAX_BYTES (16u * 1024u * 1024u)
+static uint32_t   g_d3d8_frame_num = 10u;
 static uint32_t   g_vb_cache_bytes = 0u;
 static uint32_t   g_vb_cache_hits  = 0u;
 static uint32_t   g_vb_cache_fills = 0u;
@@ -1215,7 +1217,7 @@ static const D3D8Vert *d3d8_vb_get_verts(int32_t vbid, uint32_t vbase, uint32_t 
     if (stride == 0u) stride = d3d8_fvf_stride(fvf);
     if (stride == 0u) return NULL;
 
-    if (!vb->vb_dynamic && vb->length >= stride) {
+    if (vb->length >= stride && (g_d3d8_frame_num - vb->vb_last_lock_frame) >= 2u) {
         uint32_t total_v = vb->length / stride;
         if (!vb->vb_dirty && vb->cache_verts &&
             vb->cache_fvf == fvf && vb->cache_stride == stride &&
@@ -2505,7 +2507,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
         case 15: { /* Present */
             static uint32_t s_pres_n = 0u;
             *out_pop = 20u;
-            s_pres_n++;
+            s_pres_n++; g_d3d8_frame_num++;
             if (s_pres_n == 1u || (s_pres_n % 60u) == 0u) {
                 igi2_logf("D3D8", "Present #%u (backbuf=%ux%u tex0=%d fvf=0x%X)",
                           (unsigned)s_pres_n, (unsigned)g_st.backbuf_w,
@@ -3437,8 +3439,8 @@ static uint32_t dispatch_vb(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
                 if (!(lflags & 0x10u)) { /* not D3DLOCK_READONLY */
                     g_vbs[id].vb_dirty = 1u;
                     g_vbs[id].vb_locks++;
-                    if (g_vbs[id].vb_locks > 16u) {
-                        g_vbs[id].vb_dynamic = 1u;
+                    g_vbs[id].vb_last_lock_frame = g_d3d8_frame_num;
+                    if (g_vbs[id].cache_verts) {
                         d3d8_vb_free_cache(&g_vbs[id]);
                     }
                 }

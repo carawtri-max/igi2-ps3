@@ -56,6 +56,7 @@ extern void     igi2_logf(const char *tag, const char *fmt, ...);
 
 /* RSX hardware constants (avoid SDK header macro drift) */
 #define RSX_VTX_F32            2u   /* GCM_VERTEX_DATA_TYPE_F32 */
+#define RSX_VTX_U8             4u   /* GCM_VERTEX_DATA_TYPE_U8 (normalized 0..1) */
 #define RSX_PRIM_TRIANGLES     5u   /* GCM_TYPE_TRIANGLES */
 #define RSX_PRIM_TRI_STRIP     6u   /* GCM_TYPE_TRIANGLE_STRIP */
 #define RSX_PRIM_TRI_FAN       7u   /* GCM_TYPE_TRIANGLE_FAN */
@@ -113,11 +114,11 @@ extern void d3d8_register_backend(const D3D8BackendOps *ops);
 #define RSX_DEFER_FREE_MAX 128u
 
 typedef struct {
-    float x, y, z, w;
-    float r, g, b, a;
-    float u, v;
-    float u1, v1;
-} RsxGpuVert; /* 48 bytes */
+    float    x, y, z, w;
+    uint32_t rgba;      /* Big-endian [R,G,B,A] for RSX_VTX_U8 (normalized) */
+    float    u, v;
+    float    u1, v1;
+} RsxGpuVert; /* 36 bytes (-25% VRAM ring bandwidth) */
 
 typedef struct {
     int        used;
@@ -508,19 +509,29 @@ static void rsx_init_shaders_and_ring(void) {
     }
 }
 
-/* ---- Vertex Pack (Hoisted per-draw context -> Clip-Space RsxGpuVert) ---- */
+/* ---- Vertex Pack (Hoisted per-draw context -> Clip-Space 36B RsxGpuVert) ---- */
 typedef struct {
     const float *m;
-    int   color_mode;
-    int   lit_amb;
-    int   use_u1_0;
-    int   use_u1_1;
-    float tf_r, tf_g, tf_b, tf_a;
-    float amb_r, amb_g, amb_b;
-    float c_scale;
+    int      color_mode;
+    int      lit_amb;
+    int      use_u1_0;
+    int      use_u1_1;
+    uint32_t tf_rgba;
+    uint32_t amb_rgba;
+    int      scale_2x;
 } RsxPackCtx;
 
-static const float g_u8_to_f[256] = { 0.000000000f, 0.003921569f, 0.007843137f, 0.011764706f, 0.015686275f, 0.019607843f, 0.023529412f, 0.027450980f, 0.031372549f, 0.035294118f, 0.039215686f, 0.043137255f, 0.047058824f, 0.050980392f, 0.054901961f, 0.058823529f, 0.062745098f, 0.066666667f, 0.070588235f, 0.074509804f, 0.078431373f, 0.082352941f, 0.086274510f, 0.090196078f, 0.094117647f, 0.098039216f, 0.101960784f, 0.105882353f, 0.109803922f, 0.113725490f, 0.117647059f, 0.121568627f, 0.125490196f, 0.129411765f, 0.133333333f, 0.137254902f, 0.141176471f, 0.145098039f, 0.149019608f, 0.152941176f, 0.156862745f, 0.160784314f, 0.164705882f, 0.168627451f, 0.172549020f, 0.176470588f, 0.180392157f, 0.184313725f, 0.188235294f, 0.192156863f, 0.196078431f, 0.200000000f, 0.203921569f, 0.207843137f, 0.211764706f, 0.215686275f, 0.219607843f, 0.223529412f, 0.227450980f, 0.231372549f, 0.235294118f, 0.239215686f, 0.243137255f, 0.247058824f, 0.250980392f, 0.254901961f, 0.258823529f, 0.262745098f, 0.266666667f, 0.270588235f, 0.274509804f, 0.278431373f, 0.282352941f, 0.286274510f, 0.290196078f, 0.294117647f, 0.298039216f, 0.301960784f, 0.305882353f, 0.309803922f, 0.313725490f, 0.317647059f, 0.321568627f, 0.325490196f, 0.329411765f, 0.333333333f, 0.337254902f, 0.341176471f, 0.345098039f, 0.349019608f, 0.352941176f, 0.356862745f, 0.360784314f, 0.364705882f, 0.368627451f, 0.372549020f, 0.376470588f, 0.380392157f, 0.384313725f, 0.388235294f, 0.392156863f, 0.396078431f, 0.400000000f, 0.403921569f, 0.407843137f, 0.411764706f, 0.415686275f, 0.419607843f, 0.423529412f, 0.427450980f, 0.431372549f, 0.435294118f, 0.439215686f, 0.443137255f, 0.447058824f, 0.450980392f, 0.454901961f, 0.458823529f, 0.462745098f, 0.466666667f, 0.470588235f, 0.474509804f, 0.478431373f, 0.482352941f, 0.486274510f, 0.490196078f, 0.494117647f, 0.498039216f, 0.501960784f, 0.505882353f, 0.509803922f, 0.513725490f, 0.517647059f, 0.521568627f, 0.525490196f, 0.529411765f, 0.533333333f, 0.537254902f, 0.541176471f, 0.545098039f, 0.549019608f, 0.552941176f, 0.556862745f, 0.560784314f, 0.564705882f, 0.568627451f, 0.572549020f, 0.576470588f, 0.580392157f, 0.584313725f, 0.588235294f, 0.592156863f, 0.596078431f, 0.600000000f, 0.603921569f, 0.607843137f, 0.611764706f, 0.615686275f, 0.619607843f, 0.623529412f, 0.627450980f, 0.631372549f, 0.635294118f, 0.639215686f, 0.643137255f, 0.647058824f, 0.650980392f, 0.654901961f, 0.658823529f, 0.662745098f, 0.666666667f, 0.670588235f, 0.674509804f, 0.678431373f, 0.682352941f, 0.686274510f, 0.690196078f, 0.694117647f, 0.698039216f, 0.701960784f, 0.705882353f, 0.709803922f, 0.713725490f, 0.717647059f, 0.721568627f, 0.725490196f, 0.729411765f, 0.733333333f, 0.737254902f, 0.741176471f, 0.745098039f, 0.749019608f, 0.752941176f, 0.756862745f, 0.760784314f, 0.764705882f, 0.768627451f, 0.772549020f, 0.776470588f, 0.780392157f, 0.784313725f, 0.788235294f, 0.792156863f, 0.796078431f, 0.800000000f, 0.803921569f, 0.807843137f, 0.811764706f, 0.815686275f, 0.819607843f, 0.823529412f, 0.827450980f, 0.831372549f, 0.835294118f, 0.839215686f, 0.843137255f, 0.847058824f, 0.850980392f, 0.854901961f, 0.858823529f, 0.862745098f, 0.866666667f, 0.870588235f, 0.874509804f, 0.878431373f, 0.882352941f, 0.886274510f, 0.890196078f, 0.894117647f, 0.898039216f, 0.901960784f, 0.905882353f, 0.909803922f, 0.913725490f, 0.917647059f, 0.921568627f, 0.925490196f, 0.929411765f, 0.933333333f, 0.937254902f, 0.941176471f, 0.945098039f, 0.949019608f, 0.952941176f, 0.956862745f, 0.960784314f, 0.964705882f, 0.968627451f, 0.972549020f, 0.976470588f, 0.980392157f, 0.984313725f, 0.988235294f, 0.992156863f, 0.996078431f, 1.000000000f };
+static inline uint32_t argb_to_be_rgba(uint32_t d) {
+    /* D3D8 ARGB8888 (0xAARRGGBB) -> BE memory [R,G,B,A] (0xRRGGBBAA) in 1 rotate */
+    return (d << 8) | (d >> 24);
+}
+
+static inline uint32_t rgba_scale_2x(uint32_t rgba) {
+    uint32_t r = ((rgba >> 24) & 0xFFu) << 1; if (r > 255u) r = 255u;
+    uint32_t g = ((rgba >> 16) & 0xFFu) << 1; if (g > 255u) g = 255u;
+    uint32_t b = ((rgba >>  8) & 0xFFu) << 1; if (b > 255u) b = 255u;
+    return (r << 24) | (g << 16) | (b << 8) | (rgba & 0xFFu);
+}
 
 static inline void pack_ctx_init(RsxPackCtx *ctx, const D3D8StateSnapshot *st,
                                  int color_mode, int want_2x) {
@@ -529,17 +540,13 @@ static inline void pack_ctx_init(RsxPackCtx *ctx, const D3D8StateSnapshot *st,
     ctx->lit_amb    = (st->rs[D3DRS_LIGHTING] != 0u) ? 1 : 0;
     ctx->use_u1_0   = ((st->tss[0][11] & 0x0Fu) == 1u) ? 1 : 0;
     ctx->use_u1_1   = ((st->tss[1][11] & 0x0Fu) == 1u) ? 1 : 0;
-    uint32_t tf     = st->rs[D3DRS_TEXTUREFACTOR];
-    ctx->tf_a       = g_u8_to_f[(tf >> 24) & 0xFFu];
-    ctx->tf_r       = g_u8_to_f[(tf >> 16) & 0xFFu];
-    ctx->tf_g       = g_u8_to_f[(tf >>  8) & 0xFFu];
-    ctx->tf_b       = g_u8_to_f[tf & 0xFFu];
+    ctx->tf_rgba    = argb_to_be_rgba(st->rs[D3DRS_TEXTUREFACTOR]);
     uint32_t amb    = st->rs[D3DRS_AMBIENT];
-    ctx->amb_r      = 0.12f + 0.88f * g_u8_to_f[(amb >> 16) & 0xFFu];
-    ctx->amb_g      = 0.12f + 0.88f * g_u8_to_f[(amb >>  8) & 0xFFu];
-    ctx->amb_b      = 0.12f + 0.88f * g_u8_to_f[amb & 0xFFu];
-    /* If real hardware MODULATE2X shader isn't active, lift vertex RGB by 1.8x as safety net */
-    ctx->c_scale    = (want_2x && !g_fp2x_is_real) ? 2.0f : 1.0f;
+    uint32_t ar     = 31u + ((((amb >> 16) & 0xFFu) * 224u + 127u) / 255u);
+    uint32_t ag     = 31u + ((((amb >>  8) & 0xFFu) * 224u + 127u) / 255u);
+    uint32_t ab     = 31u + ((( amb        & 0xFFu) * 224u + 127u) / 255u);
+    ctx->amb_rgba   = (ar << 24) | (ag << 16) | (ab << 8) | 0xFFu;
+    ctx->scale_2x   = (want_2x && !g_fp2x_is_real) ? 1 : 0;
 }
 
 static inline void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src, const RsxPackCtx *ctx) {
@@ -566,29 +573,20 @@ static inline void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src, const RsxPa
         dst->w = 1.0f;
     }
 
-    float r, g, b, a;
+    uint32_t rgba;
     if (ctx->color_mode == 1) {
-        r = 1.0f; g = 1.0f; b = 1.0f;
-        a = src->has_diffuse ? g_u8_to_f[(src->diffuse >> 24) & 0xFFu] : 1.0f;
+        rgba = src->has_diffuse ? (0xFFFFFF00u | ((src->diffuse >> 24) & 0xFFu)) : 0xFFFFFFFFu;
     } else if (ctx->color_mode == 2) {
-        r = ctx->tf_r; g = ctx->tf_g; b = ctx->tf_b; a = ctx->tf_a;
+        rgba = ctx->tf_rgba;
     } else if (src->has_diffuse) {
-        uint32_t d = src->diffuse;
-        a = g_u8_to_f[(d >> 24) & 0xFFu];
-        r = g_u8_to_f[(d >> 16) & 0xFFu];
-        g = g_u8_to_f[(d >>  8) & 0xFFu];
-        b = g_u8_to_f[d & 0xFFu];
+        rgba = argb_to_be_rgba(src->diffuse);
     } else if (src->is_rhw != 1u && ctx->lit_amb) {
-        r = ctx->amb_r; g = ctx->amb_g; b = ctx->amb_b; a = 1.0f;
+        rgba = ctx->amb_rgba;
     } else {
-        r = 1.0f; g = 1.0f; b = 1.0f; a = 1.0f;
+        rgba = 0xFFFFFFFFu;
     }
-    if (ctx->c_scale > 1.0f) {
-        r *= ctx->c_scale; if (r > 1.0f) r = 1.0f;
-        g *= ctx->c_scale; if (g > 1.0f) g = 1.0f;
-        b *= ctx->c_scale; if (b > 1.0f) b = 1.0f;
-    }
-    dst->r = r; dst->g = g; dst->b = b; dst->a = a;
+    if (ctx->scale_2x) rgba = rgba_scale_2x(rgba);
+    dst->rgba = rgba;
     dst->u  = ctx->use_u1_0 ? src->u1 : src->u0;
     dst->v  = ctx->use_u1_0 ? src->v1 : src->v0;
     dst->u1 = ctx->use_u1_1 ? src->u1 : src->u0;
@@ -950,7 +948,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
 
     /* Native indexed path: pack unique vertices ONCE directly to VRAM + stream 16-bit index buffer */
     if (use_indexed) {
-        if (verts[0].is_rhw == 0u && pctx.c_scale <= 1.0f && !pctx.use_u1_0) {
+        if (verts[0].is_rhw == 0u && !pctx.scale_2x && !pctx.use_u1_0) {
             const int u1_on = pctx.use_u1_1;
             const float *m = pctx.m;
             const float m0 = m[0],  m1 = m[1],  m3 = m[3],  mz0 = m[2]  * 2.0f - m3;
@@ -963,76 +961,68 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                     RsxGpuVert *dv = &out[v];
                     float x = sv->px, y = sv->py, z = sv->pz;
                     uint32_t d = sv->diffuse;
-                    dv->x  = x * m0  + y * m4  + z * m8  + m12;
-                    dv->y  = x * m1  + y * m5  + z * m9  + m13;
-                    dv->z  = x * mz0 + y * mz1 + z * mz2 + mz3;
-                    dv->w  = x * m3  + y * m7  + z * m11 + m15;
-                    dv->r  = g_u8_to_f[(d >> 16) & 0xFFu];
-                    dv->g  = g_u8_to_f[(d >>  8) & 0xFFu];
-                    dv->b  = g_u8_to_f[d & 0xFFu];
-                    dv->a  = g_u8_to_f[(d >> 24) & 0xFFu];
-                    dv->u  = sv->u0; dv->v  = sv->v0;
-                    dv->u1 = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
+                    dv->x    = x * m0  + y * m4  + z * m8  + m12;
+                    dv->y    = x * m1  + y * m5  + z * m9  + m13;
+                    dv->z    = x * mz0 + y * mz1 + z * mz2 + mz3;
+                    dv->w    = x * m3  + y * m7  + z * m11 + m15;
+                    dv->rgba = (d << 8) | (d >> 24);
+                    dv->u    = sv->u0; dv->v  = sv->v0;
+                    dv->u1   = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
                 }
             } else if (pctx.color_mode == 2 || !verts[0].has_diffuse) {
-                float cr, cg, cb, ca;
+                uint32_t c_rgba;
                 if (pctx.color_mode == 2) {
-                    cr = pctx.tf_r; cg = pctx.tf_g; cb = pctx.tf_b; ca = pctx.tf_a;
+                    c_rgba = pctx.tf_rgba;
                 } else if (pctx.color_mode == 0 && pctx.lit_amb) {
-                    cr = pctx.amb_r; cg = pctx.amb_g; cb = pctx.amb_b; ca = 1.0f;
+                    c_rgba = pctx.amb_rgba;
                 } else {
-                    cr = 1.0f; cg = 1.0f; cb = 1.0f; ca = 1.0f;
+                    c_rgba = 0xFFFFFFFFu;
                 }
                 for (uint32_t v = 0; v < num_verts; v++) {
                     const D3D8Vert *sv = &verts[v];
                     RsxGpuVert *dv = &out[v];
                     float x = sv->px, y = sv->py, z = sv->pz;
-                    dv->x  = x * m0  + y * m4  + z * m8  + m12;
-                    dv->y  = x * m1  + y * m5  + z * m9  + m13;
-                    dv->z  = x * mz0 + y * mz1 + z * mz2 + mz3;
-                    dv->w  = x * m3  + y * m7  + z * m11 + m15;
-                    dv->r  = cr; dv->g = cg; dv->b = cb; dv->a = ca;
-                    dv->u  = sv->u0; dv->v  = sv->v0;
-                    dv->u1 = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
+                    dv->x    = x * m0  + y * m4  + z * m8  + m12;
+                    dv->y    = x * m1  + y * m5  + z * m9  + m13;
+                    dv->z    = x * mz0 + y * mz1 + z * mz2 + mz3;
+                    dv->w    = x * m3  + y * m7  + z * m11 + m15;
+                    dv->rgba = c_rgba;
+                    dv->u    = sv->u0; dv->v  = sv->v0;
+                    dv->u1   = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
                 }
             } else {
                 for (uint32_t v = 0; v < num_verts; v++) {
                     pack_vertex(&out[v], &verts[v], &pctx);
                 }
             }
-        } else if (verts[0].is_rhw == 2u && pctx.c_scale <= 1.0f && !pctx.use_u1_0) {
+        } else if (verts[0].is_rhw == 2u && !pctx.scale_2x && !pctx.use_u1_0) {
             const int u1_on = pctx.use_u1_1;
-            /* v21 fast path for VS 1.1 terrain/world draws (is_rhw == 2) */
+            /* v45 fast path for VS 1.1 terrain/world draws (is_rhw == 2) */
             if (pctx.color_mode == 0 && verts[0].has_diffuse) {
                 for (uint32_t v = 0; v < num_verts; v++) {
                     const D3D8Vert *sv = &verts[v];
                     RsxGpuVert *dv = &out[v];
                     uint32_t d = sv->diffuse;
-                    dv->x  = sv->px;
-                    dv->y  = sv->py;
-                    dv->z  = sv->pz * 2.0f - sv->rhw;
-                    dv->w  = sv->rhw;
-                    dv->r  = g_u8_to_f[(d >> 16) & 0xFFu];
-                    dv->g  = g_u8_to_f[(d >>  8) & 0xFFu];
-                    dv->b  = g_u8_to_f[d & 0xFFu];
-                    dv->a  = g_u8_to_f[(d >> 24) & 0xFFu];
-                    dv->u  = sv->u0; dv->v  = sv->v0;
-                    dv->u1 = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
+                    dv->x    = sv->px;
+                    dv->y    = sv->py;
+                    dv->z    = sv->pz * 2.0f - sv->rhw;
+                    dv->w    = sv->rhw;
+                    dv->rgba = (d << 8) | (d >> 24);
+                    dv->u    = sv->u0; dv->v  = sv->v0;
+                    dv->u1   = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
                 }
             } else if (pctx.color_mode == 0 && !verts[0].has_diffuse) {
-                float cr = pctx.lit_amb ? pctx.amb_r : 1.0f;
-                float cg = pctx.lit_amb ? pctx.amb_g : 1.0f;
-                float cb = pctx.lit_amb ? pctx.amb_b : 1.0f;
+                uint32_t c_rgba = pctx.lit_amb ? pctx.amb_rgba : 0xFFFFFFFFu;
                 for (uint32_t v = 0; v < num_verts; v++) {
                     const D3D8Vert *sv = &verts[v];
                     RsxGpuVert *dv = &out[v];
-                    dv->x  = sv->px;
-                    dv->y  = sv->py;
-                    dv->z  = sv->pz * 2.0f - sv->rhw;
-                    dv->w  = sv->rhw;
-                    dv->r  = cr; dv->g = cg; dv->b = cb; dv->a = 1.0f;
-                    dv->u  = sv->u0; dv->v  = sv->v0;
-                    dv->u1 = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
+                    dv->x    = sv->px;
+                    dv->y    = sv->py;
+                    dv->z    = sv->pz * 2.0f - sv->rhw;
+                    dv->w    = sv->rhw;
+                    dv->rgba = c_rgba;
+                    dv->u    = sv->u0; dv->v  = sv->v0;
+                    dv->u1   = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
                 }
             } else {
                 for (uint32_t v = 0; v < num_verts; v++) {
@@ -1109,7 +1099,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                       (unsigned)verts[0].is_rhw, (int)t0,
                       (t0 >= 0 && t0 < D3D8_MAX_TEXTURES) ? g_rsx_texs[t0].used : 0,
                       (double)out[0].x, (double)out[0].y, (double)out[0].z,
-                      (double)out[0].r, (double)out[0].g, (double)out[0].b, (double)out[0].a,
+                      ((double)((out[0].rgba >> 24) & 0xFFu) / 255.0), ((double)((out[0].rgba >> 16) & 0xFFu) / 255.0), ((double)((out[0].rgba >> 8) & 0xFFu) / 255.0), ((double)(out[0].rgba & 0xFFu) / 255.0),
                       (double)out[0].u, (double)out[0].v, (unsigned)cull, (unsigned)bl_en);
         }
         if (g_frame_count == 300u && g_frame_draws <= 32u) {
@@ -1121,7 +1111,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                       (unsigned)g_frame_draws, (unsigned)draw_verts, (unsigned)verts[0].is_rhw,
                       (int)t0, (unsigned)tw, (unsigned)th, (unsigned)anz, (unsigned)sargb,
                       (double)out[0].x, (double)out[0].y, (double)out[0].z,
-                      (double)out[0].r, (double)out[0].g, (double)out[0].b, (double)out[0].a,
+                      ((double)((out[0].rgba >> 24) & 0xFFu) / 255.0), ((double)((out[0].rgba >> 16) & 0xFFu) / 255.0), ((double)((out[0].rgba >> 8) & 0xFFu) / 255.0), ((double)(out[0].rgba & 0xFFu) / 255.0),
                       (double)out[0].u, (double)out[0].v,
                       (unsigned)bl_en, (unsigned)st->rs[D3DRS_SRCBLEND], (unsigned)st->rs[D3DRS_DESTBLEND],
                       (unsigned)at_en, (unsigned)st->rs[D3DRS_ALPHAFUNC], (unsigned)(st->rs[D3DRS_ALPHAREF] & 0xFFu),
@@ -1129,12 +1119,12 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         }
     }
 
-    /* Bind vertex streams: attr 0=POSITION, 3=COLOR0, 8=TEXCOORD0 */
+    /* Bind vertex streams: attr 0=POSITION(16B), 3=COLOR0(4B U8 norm), 8=TEX0(8B), 9=TEX1(8B) -> 36B */
     u8 stride = (u8)sizeof(RsxGpuVert);
     rsxBindVertexArrayAttrib(g_ctx, 0u, 0u, base_off + 0u,  stride, 4u, RSX_VTX_F32, GCM_LOCATION_RSX);
-    rsxBindVertexArrayAttrib(g_ctx, 3u, 0u, base_off + 16u, stride, 4u, RSX_VTX_F32, GCM_LOCATION_RSX);
-    rsxBindVertexArrayAttrib(g_ctx, 8u, 0u, base_off + 32u, stride, 2u, RSX_VTX_F32, GCM_LOCATION_RSX);
-    rsxBindVertexArrayAttrib(g_ctx, 9u, 0u, base_off + 40u, stride, 2u, RSX_VTX_F32, GCM_LOCATION_RSX);
+    rsxBindVertexArrayAttrib(g_ctx, 3u, 0u, base_off + 16u, stride, 4u, RSX_VTX_U8,  GCM_LOCATION_RSX);
+    rsxBindVertexArrayAttrib(g_ctx, 8u, 0u, base_off + 20u, stride, 2u, RSX_VTX_F32, GCM_LOCATION_RSX);
+    rsxBindVertexArrayAttrib(g_ctx, 9u, 0u, base_off + 28u, stride, 2u, RSX_VTX_F32, GCM_LOCATION_RSX);
 
     rsx_mem_barrier();
     if (ring_wrapped) rsxInvalidateVertexCache(g_ctx);
@@ -1175,7 +1165,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                 tr->at_en = at_en; tr->cull = cull; tr->z_en = z_en; tr->z_wr = z_wr;
                 tr->lgt = st->rs[D3DRS_LIGHTING]; tr->hd = verts[0].has_diffuse; tr->cm = (uint32_t)color_mode;
                 tr->t0 = t0; tr->t1 = t1; tr->use0 = use_tex0; tr->use1 = use_tex1;
-                tr->r = out[0].r; tr->g = out[0].g; tr->b = out[0].b; tr->a = out[0].a;
+                tr->r = (float)((out[0].rgba >> 24) & 0xFFu) / 255.0f; tr->g = (float)((out[0].rgba >> 16) & 0xFFu) / 255.0f; tr->b = (float)((out[0].rgba >> 8) & 0xFFu) / 255.0f; tr->a = (float)(out[0].rgba & 0xFFu) / 255.0f;
             }
         }
         if (!g_f_logged_3d_sample && (!g_seen_first_3d_frame || (g_frame_count % 60u) == 0u)) {
@@ -1217,7 +1207,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                           color_mode, (unsigned)verts[0].has_diffuse,
                           (unsigned)st->rs[D3DRS_LIGHTING], (unsigned)st->rs[D3DRS_AMBIENT],
                           (unsigned)bl_en, (unsigned)st->rs[D3DRS_SRCBLEND], (unsigned)st->rs[D3DRS_DESTBLEND],
-                          (double)out[0].r, (double)out[0].g, (double)out[0].b, (double)out[0].a);
+                          ((double)((out[0].rgba >> 24) & 0xFFu) / 255.0), ((double)((out[0].rgba >> 16) & 0xFFu) / 255.0), ((double)((out[0].rgba >> 8) & 0xFFu) / 255.0), ((double)(out[0].rgba & 0xFFu) / 255.0));
             }
         }
     }
