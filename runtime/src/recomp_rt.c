@@ -1034,12 +1034,14 @@ static void hle_00580AA0(Ctx *c);
 static void hle_00509850(Ctx *c);
 static void hle_0059E0B0(Ctx *c);
 static void hle_00468D90(Ctx *c);
+static void hle_004E0A60(Ctx *c);
+static void hle_005351B0(Ctx *c);
 
 uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx, uint32_t eax,
                              const GuestFunc **ic) {
     /* Ultra-fast gameplay hot path (post-BeginScene): zero boot-debug branches */
     if (__builtin_expect(g_seen_begin_scene, 1)) {
-        if (__builtin_expect(target == 0x00579490u || target == 0x0057A660u || target == 0x005AB030u || target == 0x005BAD60u || target == 0x00588050u || target == 0x005BC940u || target == 0x005BB910u || target == 0x005BAFC0u || target == 0x005F9950u || target == 0x005921F0u || target == 0x005F9860u || target == 0x005F95F0u || target == 0x005F61D0u || target == 0x005FC1A0u || target == 0x005F71E0u || target == 0x005F8790u || target == 0x00591780u || target == 0x005E6FE0u || target == 0x005830D0u || target == 0x00580AA0u || target == 0x00509850u || target == 0x0059E0B0u || target == 0x00468D90u, 0)) {
+        if (__builtin_expect(target == 0x00579490u || target == 0x0057A660u || target == 0x005AB030u || target == 0x005BAD60u || target == 0x00588050u || target == 0x005BC940u || target == 0x005BB910u || target == 0x005BAFC0u || target == 0x005F9950u || target == 0x005921F0u || target == 0x005F9860u || target == 0x005F95F0u || target == 0x005F61D0u || target == 0x005FC1A0u || target == 0x005F71E0u || target == 0x005F8790u || target == 0x00591780u || target == 0x005E6FE0u || target == 0x005830D0u || target == 0x00580AA0u || target == 0x00509850u || target == 0x0059E0B0u || target == 0x00468D90u || target == 0x004E0A60u || target == 0x005351B0u, 0)) {
             c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax;
             int psp = g_prof_active ? prof_push(target, NULL) : -1;
             if (target == 0x00579490u)      hle_00579490(c);
@@ -1064,7 +1066,9 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
             else if (target == 0x00580AA0u) hle_00580AA0(c);
             else if (target == 0x00509850u) hle_00509850(c);
             else if (target == 0x0059E0B0u) hle_0059E0B0(c);
-            else                            hle_00468D90(c);
+            else if (target == 0x00468D90u) hle_00468D90(c);
+            else if (target == 0x004E0A60u) hle_004E0A60(c);
+            else                            hle_005351B0(c);
             if (psp >= 0) prof_pop(psp);
             return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
         }
@@ -1762,10 +1766,12 @@ static void hle_00579490(Ctx *c) {
     if (g_hle_579490_hits == 0u) {
         igi2_logf("HLE", "0x00579490 native C scene pass loop active! (v21)");
         FILE *dfp = fopen("/dev_hdd0/game/IGI200000/USRDIR/igi2_dumps.txt", "w");
-        v21_dump_bytes(dfp, "DUMP_58F5B0", 0x0058F5B0u, 1536u);
-        v21_dump_bytes(dfp, "DUMP_58E380", 0x0058E380u, 512u);
-        v21_dump_bytes(dfp, "DUMP_5351B0", 0x005351B0u, 1024u);
-        v21_dump_bytes(dfp, "DUMP_4E0A60", 0x004E0A60u, 1024u);
+        v21_dump_bytes(dfp, "DUMP_58E570", 0x0058E570u, 64u);
+        v21_dump_bytes(dfp, "DUMP_58FBB0", 0x0058FBB0u, 1024u);
+        v21_dump_bytes(dfp, "DUMP_4F6280", 0x004F6280u, 1536u);
+        v21_dump_bytes(dfp, "DUMP_5FDF50", 0x005FDF50u, 1024u);
+        v21_dump_bytes(dfp, "DUMP_5CD2D0", 0x005CD2D0u, 1024u);
+        v21_dump_bytes(dfp, "DUMP_563F90", 0x00563F90u, 1024u);
         if (dfp) fclose(dfp);
     }
     g_hle_579490_hits++;
@@ -4677,6 +4683,232 @@ done_468d90:
     c->r[4] = orig_esp + 4u;
 }
 
+/* v35: Native C HLE for 0x004E0A60 (#6, 3.3ms self / 4.8ms incl) */
+static uint32_t g_hle_4E0A60_hits = 0u;
+static void hle_004E0A60(Ctx *c) {
+    uint32_t orig_esp  = c->r[4];
+    uint32_t saved_ebx = c->r[3];
+    uint32_t saved_esi = c->r[6];
+    uint32_t saved_edi = c->r[7];
+
+    uint32_t arg0 = rt_fast_rd32(orig_esp + 4u);
+    uint32_t arg1 = rt_fast_rd32(orig_esp + 8u);
+    uint32_t edx  = rt_fast_rd32(arg0 + 0x20u);
+
+    uint32_t eax = rt_fast_rd32(0x0834E218u);
+    eax = rt_fast_rd32(eax + 0x78u);
+    if (eax != 0u) eax = rt_fast_rd32(eax + 0x8u);
+
+    uint32_t ecx = rt_fast_rd32(eax + 0x70u);
+    if (ecx != 0u) {
+        if (rt_fast_rd8(edx + 0x540u) == 0u &&
+            rt_fast_rd32(0x0834DD9Cu) == 0u &&
+            rt_fast_rd32(arg0 + 0x298u) == 0u) {
+            uint32_t t = rt_fast_rd32(rt_fast_rd32(0x0834DCFCu) + 0x58u);
+            if (rt_fast_rd32(t + 0x58u) == eax &&
+                rt_fast_rd32(ecx + 0x8u) == edx &&
+                rt_fast_rd32(eax + 0xF0u) == 1u) {
+                uint32_t idx1 = (uint32_t)rt_fast_rd16(0x006B0A08u);
+                uint32_t fn1  = rt_fast_rd32(0x083995ACu + idx1 * 4u);
+                uint32_t sp   = (orig_esp - 0x20u) & ~7u;
+                rt_fast_wr32(sp + 0u, 0x004E0AD6u);
+                rt_fast_wr32(sp + 4u, arg0);
+                rt_fast_wr32(sp + 8u, arg1);
+                c->r[4] = sp;
+                hle_call_guest(c, fn1);
+
+                int32_t d = (int32_t)(int16_t)rt_fast_rd16(0x006B0914u);
+                uint32_t obj = rt_fast_rd32(arg0 + 0x29Cu);
+                uint32_t slot = (uint32_t)(d * 0x1FF + (int32_t)(uint32_t)rt_fast_rd16(obj + 0x24u));
+                uint32_t fn2 = rt_fast_rd32(0x08396DC0u + slot * 4u);
+                if (fn2 != 0u) {
+                    if (g_hle_4E0A60_hits == 0u)
+                        igi2_logf("HLE", "0x004E0A60 native C handler active! (v35)");
+                    g_hle_4E0A60_hits++;
+                    /* Tail call fn2(obj, 0) preserving caller's return address */
+                    rt_fast_wr32(orig_esp + 4u, obj);
+                    rt_fast_wr32(orig_esp + 8u, 0u);
+                    c->r[0] = obj;
+                    c->r[1] = fn2;
+                    c->r[3] = saved_ebx;
+                    c->r[6] = saved_esi;
+                    c->r[7] = saved_edi;
+                    c->r[4] = orig_esp;
+                    hle_call_guest(c, fn2);
+                    return;
+                }
+            }
+        }
+    }
+
+    if (g_hle_4E0A60_hits == 0u)
+        igi2_logf("HLE", "0x004E0A60 native C handler active! (v35)");
+    g_hle_4E0A60_hits++;
+    c->r[3] = saved_ebx;
+    c->r[6] = saved_esi;
+    c->r[7] = saved_edi;
+    c->r[4] = orig_esp + 4u;
+}
+
+/* v35: Native C HLE for 0x005351B0 (#9, 2.8ms self / 6.4ms incl) */
+static uint32_t g_hle_5351B0_hits = 0u;
+static void hle_005351B0(Ctx *c) {
+    uint32_t orig_esp  = c->r[4];
+    uint32_t saved_ebx = c->r[3];
+    uint32_t saved_ebp = c->r[5];
+    uint32_t saved_esi = c->r[6];
+    uint32_t saved_edi = c->r[7];
+
+    uint32_t ebx = rt_fast_rd32(orig_esp + 4u);
+    uint32_t edi = rt_fast_rd32(ebx + 0x20u);
+
+    /* Allocate aligned guest stack frame for 0xFC-byte local buffer + call args */
+    uint32_t frame   = (orig_esp - 0x150u) & ~7u;
+    uint32_t call_sp = frame;
+    uint32_t ptr_va  = frame + 0x28u;
+    uint32_t buf_va  = frame + 0x30u; /* 0xFC bytes (63 dwords) */
+
+    uint32_t playback = rt_fast_rd32(ebx + 0x3A4u);
+    uint32_t pb_cnt   = playback ? rt_fast_rd32(ebx + 0xE0u) : 0u;
+    uint32_t pb_idx   = pb_cnt ? rt_fast_rd32(ebx + 0xE4u) : 0u;
+    if (playback != 0u && pb_cnt != 0u && pb_idx < pb_cnt) {
+        uint32_t src = rt_fast_rd32(ebx + 0xD8u) + pb_idx * 0xFCu;
+        for (uint32_t i = 0u; i < 0x3Fu; i++) {
+            rt_fast_wr32(buf_va + i * 4u, rt_fast_rd32(src + i * 4u));
+        }
+        rt_fast_wr32(ebx + 0xE4u, pb_idx + 1u);
+    } else {
+        rt_fast_wr32(call_sp + 0u, 0x00535219u);
+        rt_fast_wr32(call_sp + 4u, ebx);
+        c->r[6] = buf_va; /* esi = &local_buf */
+        c->r[4] = call_sp;
+        hle_call_guest(c, 0x00534590u);
+    }
+
+    if (rt_fast_rd32(ebx + 0x3A0u) != 0u && rt_fast_rd32(ebx + 0xE8u) < 0x8CA0u) {
+        uint32_t rec_idx = rt_fast_rd32(ebx + 0xECu);
+        uint32_t dst     = rt_fast_rd32(ebx + 0xDCu) + rec_idx * 0xFCu;
+        for (uint32_t i = 0u; i < 0x3Fu; i++) {
+            rt_fast_wr32(dst + i * 4u, rt_fast_rd32(buf_va + i * 4u));
+        }
+        rt_fast_wr32(call_sp + 0u, 0x0053526Au);
+        rt_fast_wr32(call_sp + 4u, ebx + 0x194u);
+        rt_fast_wr32(call_sp + 8u, 0x0068BD6Cu);
+        c->r[4] = call_sp;
+        hle_call_guest(c, 0x0065E4ADu);
+        uint32_t fp = c->r[0];
+        if (fp != 0u) {
+            rt_fast_wr32(call_sp + 0u,  0x00535285u);
+            rt_fast_wr32(call_sp + 4u,  dst);
+            rt_fast_wr32(call_sp + 8u,  0xFCu);
+            rt_fast_wr32(call_sp + 12u, 1u);
+            rt_fast_wr32(call_sp + 16u, fp);
+            c->r[4] = call_sp;
+            hle_call_guest(c, 0x0065F140u);
+
+            rt_fast_wr32(call_sp + 0u, 0x0053528Eu);
+            rt_fast_wr32(call_sp + 4u, fp);
+            c->r[4] = call_sp;
+            hle_call_guest(c, 0x0065E4F2u);
+        }
+        rt_fast_wr32(ebx + 0xECu, rt_fast_rd32(ebx + 0xECu) + 1u);
+        rt_fast_wr32(ebx + 0xE8u, rt_fast_rd32(ebx + 0xE8u) + 1u);
+    }
+
+    uint32_t a140 = ebx + 0x140u;
+    if (rt_fast_rd32(a140) != 0u) {
+        uint32_t sptr = rt_fast_rd32(a140 + 4u);
+        if (rt_fast_rd8(sptr) != 0u && rt_fast_rd32(a140 + 8u) != 0u) {
+            rt_fast_wr32(call_sp + 0u, 0x005352D4u);
+            rt_fast_wr32(call_sp + 4u, ebx);
+            c->r[0] = a140;
+            c->r[4] = call_sp;
+            hle_call_guest(c, 0x005527B0u);
+            double dv = c->st[c->ftop & 7u];
+            c->ftop = (c->ftop + 1u) & 7u;
+            int64_t iv = llrint(dv);
+            if ((uint32_t)iv != 0u) {
+                rt_fast_wr32(buf_va + 0x8Cu, 0u);
+                rt_fast_wr32(buf_va + 0xB0u, 0u);
+                rt_fast_wr32(buf_va + 0xB4u, 0u);
+                rt_fast_wr32(buf_va + 0xB8u, 0u);
+            }
+        }
+    }
+
+    uint32_t af0 = ebx + 0xF0u;
+    int set_f0 = 0;
+    if (rt_fast_rd32(af0) != 0u) {
+        uint32_t sptr = rt_fast_rd32(af0 + 4u);
+        if (rt_fast_rd8(sptr) != 0u && rt_fast_rd32(af0 + 8u) != 0u) {
+            rt_fast_wr32(call_sp + 0u, 0x00535334u);
+            rt_fast_wr32(call_sp + 4u, ebx);
+            c->r[0] = af0;
+            c->r[4] = call_sp;
+            hle_call_guest(c, 0x005527B0u);
+            double dv = c->st[c->ftop & 7u];
+            c->ftop = (c->ftop + 1u) & 7u;
+            int64_t iv = llrint(dv);
+            rt_fast_wr32(0x006B7870u, (uint32_t)iv);
+            set_f0 = 1;
+        }
+    }
+    if (!set_f0) {
+        rt_fast_wr32(0x006B7870u, 1u);
+    }
+
+    rt_fast_wr32(ptr_va, buf_va);
+    uint16_t mid = rt_fast_rd16(0x006B7C60u);
+    if (mid == 0x0200u) {
+        rt_fast_wr32(call_sp + 0u, 0x00535371u);
+        rt_fast_wr32(call_sp + 4u, 0u);
+        rt_fast_wr32(call_sp + 8u, 0x0068E6E4u);
+        c->r[4] = call_sp;
+        hle_call_guest(c, 0x0040AC80u);
+        mid = (uint16_t)(c->r[0] & 0xFFFFu);
+        rt_fast_wr16(0x006B7C60u, mid);
+    }
+    uint32_t idx = (uint32_t)((int32_t)(int16_t)mid * 0x1FF + (int32_t)(uint32_t)rt_fast_rd16(edi + 0x24u));
+    uint32_t fn  = rt_fast_rd32(0x08396DC0u + idx * 4u);
+    if (fn != 0u) {
+        rt_fast_wr32(call_sp + 0u, 0x0053539Cu);
+        rt_fast_wr32(call_sp + 4u, edi);
+        rt_fast_wr32(call_sp + 8u, ptr_va);
+        c->r[4] = call_sp;
+        hle_call_guest(c, fn);
+    }
+
+    if (rt_fast_rd32(0x0834E21Cu) == 1u) {
+        uint32_t mode = rt_fast_rd32(0x0834E188u);
+        int do_534d40 = (mode == 7u || mode == 6u || mode == 8u ||
+                         (mode == 3u && rt_fast_rd8(edi + 0x49Cu) == 0u) ||
+                         rt_fast_rd8(edi + 0x7D2u) == 0u);
+        if (do_534d40) {
+            uint32_t p = rt_fast_rd32(rt_fast_rd32(0x0834E234u) + 0x30u);
+            if (rt_fast_rd32(p + 0xFCu) != 0u) {
+                rt_fast_wr32(call_sp + 0u, 0x005353EEu);
+                rt_fast_wr32(call_sp + 4u, ebx);
+                c->r[4] = call_sp;
+                hle_call_guest(c, 0x00534D40u);
+            }
+        }
+        rt_fast_wr32(call_sp + 0u, 0x00535404u);
+        rt_fast_wr32(call_sp + 4u, rt_fast_rd32(0x084B74C8u));
+        rt_fast_wr32(call_sp + 8u, rt_fast_rd32(0x084B74CCu));
+        c->r[4] = call_sp;
+        hle_call_guest(c, 0x0041CF10u);
+    }
+
+    if (g_hle_5351B0_hits == 0u)
+        igi2_logf("HLE", "0x005351B0 native C input/controller update active! (v35)");
+    g_hle_5351B0_hits++;
+    c->r[3] = saved_ebx;
+    c->r[5] = saved_ebp;
+    c->r[6] = saved_esi;
+    c->r[7] = saved_edi;
+    c->r[4] = orig_esp + 4u;
+}
+
 static inline uint32_t hle_5e6fe0_call_5830d0(Ctx *c, uint32_t sp, uint32_t obj, uint32_t out_va) {
     return hle_sphere_cull_core(c, sp, obj, out_va, 0);
 }
@@ -5374,8 +5606,36 @@ uint64_t igi2_hle_fast_00468D90(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax
     if (psp >= 0) prof_pop(psp);
     return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
 }
+__attribute__((used, noinline))
+void igi2_hle_fn_004E0A60(Ctx *c) {
+    int psp = g_prof_active ? prof_push(0x004E0A60u, NULL) : -1;
+    hle_004E0A60(c);
+    if (psp >= 0) prof_pop(psp);
+}
+__attribute__((used, noinline))
+uint64_t igi2_hle_fast_004E0A60(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax) {
+    c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax;
+    int psp = g_prof_active ? prof_push(0x004E0A60u, NULL) : -1;
+    hle_004E0A60(c);
+    if (psp >= 0) prof_pop(psp);
+    return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+}
+__attribute__((used, noinline))
+void igi2_hle_fn_005351B0(Ctx *c) {
+    int psp = g_prof_active ? prof_push(0x005351B0u, NULL) : -1;
+    hle_005351B0(c);
+    if (psp >= 0) prof_pop(psp);
+}
+__attribute__((used, noinline))
+uint64_t igi2_hle_fast_005351B0(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax) {
+    c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax;
+    int psp = g_prof_active ? prof_push(0x005351B0u, NULL) : -1;
+    hle_005351B0(c);
+    if (psp >= 0) prof_pop(psp);
+    return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+}
 
-void * const g_igi2_hle_trampolines[46] = {
+void * const g_igi2_hle_trampolines[50] = {
     (void *)(uintptr_t)igi2_hle_fn_00579490,
     (void *)(uintptr_t)igi2_hle_fast_00579490,
     (void *)(uintptr_t)igi2_hle_fn_0057A660,
@@ -5421,12 +5681,16 @@ void * const g_igi2_hle_trampolines[46] = {
     (void *)(uintptr_t)igi2_hle_fn_0059E0B0,
     (void *)(uintptr_t)igi2_hle_fast_0059E0B0,
     (void *)(uintptr_t)igi2_hle_fn_00468D90,
-    (void *)(uintptr_t)igi2_hle_fast_00468D90
+    (void *)(uintptr_t)igi2_hle_fast_00468D90,
+    (void *)(uintptr_t)igi2_hle_fn_004E0A60,
+    (void *)(uintptr_t)igi2_hle_fast_004E0A60,
+    (void *)(uintptr_t)igi2_hle_fn_005351B0,
+    (void *)(uintptr_t)igi2_hle_fast_005351B0
 };
 
 
 void rt_icall(Ctx *c, uint32_t target) {
-    if (__builtin_expect(g_seen_begin_scene && (target == 0x00579490u || target == 0x0057A660u || target == 0x005AB030u || target == 0x005BAD60u || target == 0x00588050u || target == 0x005BC940u || target == 0x005BB910u || target == 0x005BAFC0u || target == 0x005F9950u || target == 0x005921F0u || target == 0x005F9860u || target == 0x005F95F0u || target == 0x005F61D0u || target == 0x005FC1A0u || target == 0x005F71E0u || target == 0x005F8790u || target == 0x00591780u || target == 0x005E6FE0u || target == 0x005830D0u || target == 0x00580AA0u || target == 0x00509850u || target == 0x0059E0B0u || target == 0x00468D90u), 0)) {
+    if (__builtin_expect(g_seen_begin_scene && (target == 0x00579490u || target == 0x0057A660u || target == 0x005AB030u || target == 0x005BAD60u || target == 0x00588050u || target == 0x005BC940u || target == 0x005BB910u || target == 0x005BAFC0u || target == 0x005F9950u || target == 0x005921F0u || target == 0x005F9860u || target == 0x005F95F0u || target == 0x005F61D0u || target == 0x005FC1A0u || target == 0x005F71E0u || target == 0x005F8790u || target == 0x00591780u || target == 0x005E6FE0u || target == 0x005830D0u || target == 0x00580AA0u || target == 0x00509850u || target == 0x0059E0B0u || target == 0x00468D90u || target == 0x004E0A60u || target == 0x005351B0u), 0)) {
         int psp = g_prof_active ? prof_push(target, NULL) : -1;
         if (target == 0x00579490u)      hle_00579490(c);
         else if (target == 0x0057A660u) { hle_0057A660_inner(c, c->r[7]); c->r[4] += 4u; }
@@ -5450,7 +5714,9 @@ void rt_icall(Ctx *c, uint32_t target) {
         else if (target == 0x00580AA0u) hle_00580AA0(c);
         else if (target == 0x00509850u) hle_00509850(c);
         else if (target == 0x0059E0B0u) hle_0059E0B0(c);
-        else                            hle_00468D90(c);
+        else if (target == 0x00468D90u) hle_00468D90(c);
+        else if (target == 0x004E0A60u) hle_004E0A60(c);
+        else                            hle_005351B0(c);
         if (psp >= 0) prof_pop(psp);
         return;
     }
