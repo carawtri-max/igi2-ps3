@@ -1055,7 +1055,7 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
                              const GuestFunc **ic) {
     /* Ultra-fast gameplay hot path (post-BeginScene): zero boot-debug branches */
     if (__builtin_expect(g_seen_begin_scene, 1)) {
-        if (__builtin_expect(target == 0x00579490u || target == 0x0057A660u || target == 0x005AB030u || target == 0x005BAD60u || target == 0x00588050u || target == 0x005BC940u || target == 0x005BB910u || target == 0x005BAFC0u || target == 0x005F9950u || target == 0x005921F0u || target == 0x005F9860u || target == 0x005F95F0u || target == 0x005F61D0u || target == 0x005FC1A0u || target == 0x005F71E0u || target == 0x005F8790u || target == 0x00591780u || target == 0x005E6FE0u || target == 0x005830D0u || target == 0x00580AA0u || target == 0x00509850u || target == 0x0059E0B0u || target == 0x00468D90u || target == 0x004E0A60u || target == 0x005351B0u || target == 0x0058E380u || target == 0x005FDF50u || target == 0x005CD2D0u || target == 0x004F6280u || target == 0x0058E5B0u || target == 0x004EEF00u || target == 0x004C3EE0u || target == 0x0055A790u || target == 0x0055A810u || target == 0x00564B30u || target == 0x00581BA0u || target == 0x00563B90u || target == 0x005A9520u || target == 0x0055FB50u, 0)) {
+        if (__builtin_expect(target == 0x00579490u || target == 0x0057A660u || target == 0x005AB030u || target == 0x005BAD60u || target == 0x00588050u || target == 0x005BC940u || target == 0x005BB910u || target == 0x005BAFC0u || target == 0x005F9950u || target == 0x005921F0u || target == 0x005F9860u || target == 0x005F95F0u || target == 0x005F61D0u || target == 0x005FC1A0u || target == 0x005F71E0u || target == 0x005F8790u || target == 0x00591780u || target == 0x005E6FE0u || target == 0x005830D0u || target == 0x00580AA0u || target == 0x00509850u || target == 0x0059E0B0u || target == 0x00468D90u || target == 0x004E0A60u || target == 0x005351B0u || target == 0x0058E380u || target == 0x005FDF50u || target == 0x005CD2D0u || target == 0x004F6280u || target == 0x0058E5B0u || target == 0x004EEF00u || target == 0x004C3EE0u || target == 0x0055A790u || target == 0x0055A810u || target == 0x00564B30u || target == 0x00581BA0u || target == 0x00563B90u || target == 0x0055FB50u, 0)) {
             c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax;
             int psp = g_prof_active ? prof_push(target, NULL) : -1;
             if (target == 0x00579490u)      hle_00579490(c);
@@ -1095,7 +1095,6 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
             else if (target == 0x00564B30u) hle_00564B30(c);
             else if (target == 0x00581BA0u) hle_00581BA0(c);
             else if (target == 0x00563B90u) hle_00563B90(c);
-            else if (target == 0x005A9520u) hle_005A9520(c);
             else                            hle_0055FB50(c);
             if (psp >= 0) prof_pop(psp);
             return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
@@ -8611,8 +8610,11 @@ static void hle_0055FB50(Ctx *c) {
     int32_t  nverts    = (int32_t)rt_fast_rd32(mesh_ptr + 0x10u);
     if (nverts < 0 || nverts > 0xFA0) nverts = 0;
 
-    if (g_hle_55FB50_hits == 0u)
-        igi2_logf("HLE", "0x0055FB50 enter (v47, nv=%d rigid=%u mesh=0x%08X)", (int)nverts, use_rigid, mesh_ptr);
+    static uint32_t g_hle_55FB50_rigid_hits = 0u;
+    if (use_rigid && g_hle_55FB50_rigid_hits == 0u) {
+        g_hle_55FB50_rigid_hits = 1u;
+        igi2_logf("HLE", "0x0055FB50 rigid=1 enter (v48, nv=%d mesh=0x%08X)", (int)nverts, mesh_ptr);
+    }
 
     uint32_t call_sp     = (orig_esp - 0x40u) & ~0xFu;
     uint32_t slot_vb_ptr = call_sp + 0x20u;
@@ -8737,7 +8739,7 @@ static void hle_0055FB50(Ctx *c) {
     }
 
     if (g_hle_55FB50_hits == 0u)
-        igi2_logf("HLE", "0x0055FB50 native C character skinning active! (v47, nv=%d rigid=%u vb=0x%08X)", (int)nverts, use_rigid, out_vb);
+        igi2_logf("HLE", "0x0055FB50 native C character skinning active! (v48, nv=%d rigid=%u vb=0x%08X)", (int)nverts, use_rigid, out_vb);
     g_hle_55FB50_hits++;
 
     c->r[0] = out_handle;
@@ -8889,7 +8891,7 @@ void * const g_igi2_hle_trampolines[78] = {
 
 
 void rt_icall(Ctx *c, uint32_t target) {
-    if (__builtin_expect(g_seen_begin_scene && (target == 0x00579490u || target == 0x0057A660u || target == 0x005AB030u || target == 0x005BAD60u || target == 0x00588050u || target == 0x005BC940u || target == 0x005BB910u || target == 0x005BAFC0u || target == 0x005F9950u || target == 0x005921F0u || target == 0x005F9860u || target == 0x005F95F0u || target == 0x005F61D0u || target == 0x005FC1A0u || target == 0x005F71E0u || target == 0x005F8790u || target == 0x00591780u || target == 0x005E6FE0u || target == 0x005830D0u || target == 0x00580AA0u || target == 0x00509850u || target == 0x0059E0B0u || target == 0x00468D90u || target == 0x004E0A60u || target == 0x005351B0u || target == 0x0058E380u || target == 0x005FDF50u || target == 0x005CD2D0u || target == 0x004F6280u || target == 0x0058E5B0u || target == 0x004EEF00u || target == 0x004C3EE0u || target == 0x0055A790u || target == 0x0055A810u || target == 0x00564B30u || target == 0x00581BA0u || target == 0x00563B90u || target == 0x005A9520u || target == 0x0055FB50u), 0)) {
+    if (__builtin_expect(g_seen_begin_scene && (target == 0x00579490u || target == 0x0057A660u || target == 0x005AB030u || target == 0x005BAD60u || target == 0x00588050u || target == 0x005BC940u || target == 0x005BB910u || target == 0x005BAFC0u || target == 0x005F9950u || target == 0x005921F0u || target == 0x005F9860u || target == 0x005F95F0u || target == 0x005F61D0u || target == 0x005FC1A0u || target == 0x005F71E0u || target == 0x005F8790u || target == 0x00591780u || target == 0x005E6FE0u || target == 0x005830D0u || target == 0x00580AA0u || target == 0x00509850u || target == 0x0059E0B0u || target == 0x00468D90u || target == 0x004E0A60u || target == 0x005351B0u || target == 0x0058E380u || target == 0x005FDF50u || target == 0x005CD2D0u || target == 0x004F6280u || target == 0x0058E5B0u || target == 0x004EEF00u || target == 0x004C3EE0u || target == 0x0055A790u || target == 0x0055A810u || target == 0x00564B30u || target == 0x00581BA0u || target == 0x00563B90u || target == 0x0055FB50u), 0)) {
         int psp = g_prof_active ? prof_push(target, NULL) : -1;
         if (target == 0x00579490u)      hle_00579490(c);
         else if (target == 0x0057A660u) { hle_0057A660_inner(c, c->r[7]); c->r[4] += 4u; }
@@ -8928,7 +8930,6 @@ void rt_icall(Ctx *c, uint32_t target) {
         else if (target == 0x00564B30u) hle_00564B30(c);
         else if (target == 0x00581BA0u) hle_00581BA0(c);
         else if (target == 0x00563B90u) hle_00563B90(c);
-            else if (target == 0x005A9520u) hle_005A9520(c);
             else                            hle_0055FB50(c);
         if (psp >= 0) prof_pop(psp);
         return;
