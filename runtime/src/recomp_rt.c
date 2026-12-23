@@ -1808,10 +1808,10 @@ static void hle_00579490(Ctx *c) {
     if (g_hle_579490_hits == 0u) {
         igi2_logf("HLE", "0x00579490 native C scene pass loop active! (v21)");
         FILE *dfp = fopen("/dev_hdd0/game/IGI200000/USRDIR/igi2_dumps.txt", "w");
-        v21_dump_bytes(dfp, "DUMP_565130", 0x00565130u, 1536u);
-        v21_dump_bytes(dfp, "DUMP_5BA4A0", 0x005BA4A0u, 1024u);
-        v21_dump_bytes(dfp, "DUMP_563B90", 0x00563B90u, 1024u);
-        v21_dump_bytes(dfp, "DUMP_467D30", 0x00467D30u, 1024u);
+        v21_dump_bytes(dfp, "DUMP_55FB50", 0x0055FB50u, 2048u);
+        v21_dump_bytes(dfp, "DUMP_5A9520", 0x005A9520u, 1024u);
+        v21_dump_bytes(dfp, "DUMP_581BA0", 0x00581BA0u, 1024u);
+        v21_dump_bytes(dfp, "DUMP_564790", 0x00564790u, 1024u);
         if (dfp) fclose(dfp);
     }
     g_hle_579490_hits++;
@@ -2898,10 +2898,92 @@ static void hle_005F9860(Ctx *c) {
 /* v31: Native C HLE for 0x005F8790 (pure leaf terrain quadtree AABB vs 4-plane frustum cull) */
 static uint32_t g_hle_5F8790_hits = 0u;
 
-static inline uint32_t hle_5f8790_core(uint32_t lod_arg,
+/* v43: Per-frame terrain constant cache (eliminates ~250K+ redundant guest reads/frame in hle_005F9950) */
+typedef struct {
+    uint32_t terr;
+    uint32_t vb_base;
+    uint32_t ib_base;
+    float    fplanes[4][6]; /* px, py, pz, nx, ny, nz from 0x083140A0 */
+    float    fog_x, fog_y, fog_z, fog_w, fog_scale, ad0_val;
+    float    c_aa8, c_ab8, c_ab0, c_b18, morph_scale;
+    int32_t  n_layers;
+    uint8_t  layer_lid[32];
+    uint8_t  mat_bit[256];
+    int32_t  n_excl;
+    float    excl[32][4]; /* xmin, xmax, ymin, ymax */
+    int32_t  sh0, terr_w0, base_gx0, base_gy0;
+    uint32_t hcache0, hcache0_tbl;
+    int32_t  hcache0_lvls;
+    uint32_t terr_668;
+} TerrainFrameCache;
+
+static inline void hle_terrain_init_cache(TerrainFrameCache *tc, uint32_t terr) {
+    tc->terr    = terr;
+    tc->vb_base = rt_fast_rd32(0x08314080u);
+    tc->ib_base = rt_fast_rd32(0x0831409Cu);
+    for (uint32_t p = 0u; p < 4u; p++) {
+        uint32_t pva = 0x083140A0u + p * 24u;
+        tc->fplanes[p][0] = hle_rd_f32(pva +  0u);
+        tc->fplanes[p][1] = hle_rd_f32(pva +  4u);
+        tc->fplanes[p][2] = hle_rd_f32(pva +  8u);
+        tc->fplanes[p][3] = hle_rd_f32(pva + 12u);
+        tc->fplanes[p][4] = hle_rd_f32(pva + 16u);
+        tc->fplanes[p][5] = hle_rd_f32(pva + 20u);
+    }
+    tc->fog_x       = hle_rd_f32(0x083403C0u);
+    tc->fog_y       = hle_rd_f32(0x083403C4u);
+    tc->fog_z       = hle_rd_f32(0x083403C8u);
+    tc->fog_w       = hle_rd_f32(0x083403CCu);
+    tc->fog_scale   = hle_rd_f32(0x0834DCBCu);
+    tc->ad0_val     = (float)rt_fast_rdf64(0x006A6AD0u);
+    tc->c_aa8       = hle_rd_f32(0x006A6AA8u);
+    tc->c_ab8       = hle_rd_f32(0x006A6AB8u);
+    tc->c_ab0       = hle_rd_f32(0x006A6AB0u);
+    tc->c_b18       = hle_rd_f32(0x006A6B18u);
+    tc->morph_scale = hle_rd_f32(0x08314460u);
+
+    int32_t nl = (int32_t)rt_fast_rd32(terr + 0x70u);
+    if (nl < 0) nl = 0;
+    if (nl > 32) nl = 32;
+    tc->n_layers = nl;
+    for (int32_t i = 0; i < nl; i++) {
+        tc->layer_lid[i] = rt_fast_rd8(terr + 0x74u + (uint32_t)i);
+    }
+    for (uint32_t m = 0u; m < 32u; m++) {
+        tc->mat_bit[m] = rt_fast_rd8(terr + 0x84u + m);
+    }
+
+    tc->n_excl = 0;
+    uint32_t mgr = rt_fast_rd32(0x08341300u);
+    if (mgr != 0u) {
+        int32_t ne = (int32_t)rt_fast_rd32(mgr);
+        if (ne > 32) ne = -1; /* fallback to live scan if >32 */
+        tc->n_excl = ne;
+        if (ne > 0) {
+            for (int32_t i = 0; i < ne; i++) {
+                uint32_t obj = rt_fast_rd32(mgr + 8u + (uint32_t)i * 4u);
+                tc->excl[i][0] = hle_rd_f32(obj + 0x148u);
+                tc->excl[i][1] = hle_rd_f32(obj + 0x14Cu);
+                tc->excl[i][2] = hle_rd_f32(obj + 0x154u);
+                tc->excl[i][3] = hle_rd_f32(obj + 0x150u);
+            }
+        }
+    }
+
+    tc->sh0          = (int32_t)rt_fast_rd32(terr + 0x524u);
+    tc->terr_w0      = (int32_t)rt_fast_rd32(terr + 0x59Cu);
+    tc->base_gx0     = (int32_t)rt_fast_rd32(terr + 0x4D4u);
+    tc->base_gy0     = (int32_t)rt_fast_rd32(terr + 0x4D8u);
+    tc->hcache0      = rt_fast_rd32(terr + 0x164u);
+    tc->hcache0_tbl  = tc->hcache0 ? rt_fast_rd32(tc->hcache0) : 0u;
+    tc->hcache0_lvls = tc->hcache0 ? (int32_t)rt_fast_rd32(tc->hcache0 + 4u) : 0;
+    tc->terr_668     = rt_fast_rd32(terr + 0x668u);
+}
+
+static inline uint32_t hle_5f8790_core(const TerrainFrameCache *tc, uint32_t lod_arg,
                                        uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3,
                                        uint32_t size) {
-    uint32_t terr = rt_fast_rd32(0x083403ECu);
+    uint32_t terr = tc ? tc->terr : rt_fast_rd32(0x083403ECu);
     uint32_t va0 = 0x07EFF0C0u + (v0 << 5);
     uint32_t va1 = 0x07EFF0C0u + (v1 << 5);
     uint32_t va2 = 0x07EFF0C0u + (v2 << 5);
@@ -2928,21 +3010,21 @@ static inline uint32_t hle_5f8790_core(uint32_t lod_arg,
     uint32_t hcache_lod = rt_fast_rd32(terr + lod_arg * 4u + 0x164u);
     int32_t lvl_check = (hcache_lod != 0u) ? ((int32_t)rt_fast_rd32(hcache_lod + 4u) - (int32_t)bsr_lod - 1) : 8;
 
-    int32_t sh0 = (int32_t)rt_fast_rd32(terr + 0x524u);
+    int32_t sh0 = tc ? tc->sh0 : (int32_t)rt_fast_rd32(terr + 0x524u);
     int32_t sz_sh0 = ((int32_t)size) >> (sh0 & 31u);
 
     if (lvl_check <= 7 && sz_sh0 != 0) {
         uint32_t bsr0 = (uint32_t)(31 - __builtin_clz((uint32_t)sz_sh0));
-        uint32_t hcache0 = rt_fast_rd32(terr + 0x164u);
+        uint32_t hcache0 = tc ? tc->hcache0 : rt_fast_rd32(terr + 0x164u);
         if (hcache0 != 0u) {
-            int32_t lvl_idx = (int32_t)rt_fast_rd32(hcache0 + 4u) - (int32_t)bsr0 - 1;
+            int32_t lvl_idx = (tc ? tc->hcache0_lvls : (int32_t)rt_fast_rd32(hcache0 + 4u)) - (int32_t)bsr0 - 1;
             if (lvl_idx >= 0) {
-                int32_t gy = (int32_t)rt_fast_rd32(va0 + 0x14u) - (int32_t)rt_fast_rd32(terr + 0x4D8u);
+                int32_t gy = (int32_t)rt_fast_rd32(va0 + 0x14u) - (tc ? tc->base_gy0 : (int32_t)rt_fast_rd32(terr + 0x4D8u));
                 int32_t row = (gy >> (sh0 & 31u)) >> (bsr0 & 31u);
-                int32_t stride_w = ((int32_t)rt_fast_rd32(terr + 0x59Cu)) >> (bsr0 & 31u);
-                int32_t gx = (int32_t)rt_fast_rd32(va0 + 0x10u) - (int32_t)rt_fast_rd32(terr + 0x4D4u);
+                int32_t stride_w = (tc ? tc->terr_w0 : (int32_t)rt_fast_rd32(terr + 0x59Cu)) >> (bsr0 & 31u);
+                int32_t gx = (int32_t)rt_fast_rd32(va0 + 0x10u) - (tc ? tc->base_gx0 : (int32_t)rt_fast_rd32(terr + 0x4D4u));
                 int32_t col = (gx >> (sh0 & 31u)) >> (bsr0 & 31u);
-                uint32_t tbl_arr = rt_fast_rd32(hcache0);
+                uint32_t tbl_arr = tc ? tc->hcache0_tbl : rt_fast_rd32(hcache0);
                 uint32_t lvl_ptr = (tbl_arr != 0u) ? rt_fast_rd32(tbl_arr + (uint32_t)lvl_idx * 4u) : 0u;
                 if (lvl_ptr != 0u) {
                     uint32_t ent = lvl_ptr + (uint32_t)(row * stride_w + col) * 8u;
@@ -2960,19 +3042,31 @@ static inline uint32_t hle_5f8790_core(uint32_t lod_arg,
     float ymin = (y0 < y1) ? y0 : y1;
     float ymax = (y0 < y1) ? y1 : y0;
 
-    for (uint32_t p = 0u; p < 4u; p++) {
-        uint32_t pva = 0x083140A0u + p * 24u;
-        float px = hle_rd_f32(pva +  0u);
-        float py = hle_rd_f32(pva +  4u);
-        float pz = hle_rd_f32(pva +  8u);
-        float nx = hle_rd_f32(pva + 12u);
-        float ny = hle_rd_f32(pva + 16u);
-        float nz = hle_rd_f32(pva + 20u);
-        float mx = (nx >= 0.0f) ? xmin : xmax;
-        float my = (ny >= 0.0f) ? ymin : ymax;
-        float mz = (nz >= 0.0f) ? z_min : z_max;
-        if ((mx - px) * nx + (my - py) * ny + (mz - pz) * nz > 0.0f) {
-            return 1u;
+    if (__builtin_expect(tc != NULL, 1)) {
+        for (uint32_t p = 0u; p < 4u; p++) {
+            const float *fp = tc->fplanes[p];
+            float mx = (fp[3] >= 0.0f) ? xmin : xmax;
+            float my = (fp[4] >= 0.0f) ? ymin : ymax;
+            float mz = (fp[5] >= 0.0f) ? z_min : z_max;
+            if ((mx - fp[0]) * fp[3] + (my - fp[1]) * fp[4] + (mz - fp[2]) * fp[5] > 0.0f) {
+                return 1u;
+            }
+        }
+    } else {
+        for (uint32_t p = 0u; p < 4u; p++) {
+            uint32_t pva = 0x083140A0u + p * 24u;
+            float px = hle_rd_f32(pva +  0u);
+            float py = hle_rd_f32(pva +  4u);
+            float pz = hle_rd_f32(pva +  8u);
+            float nx = hle_rd_f32(pva + 12u);
+            float ny = hle_rd_f32(pva + 16u);
+            float nz = hle_rd_f32(pva + 20u);
+            float mx = (nx >= 0.0f) ? xmin : xmax;
+            float my = (ny >= 0.0f) ? ymin : ymax;
+            float mz = (nz >= 0.0f) ? z_min : z_max;
+            if ((mx - px) * nx + (my - py) * ny + (mz - pz) * nz > 0.0f) {
+                return 1u;
+            }
         }
     }
     return 0u;
@@ -2980,7 +3074,7 @@ static inline uint32_t hle_5f8790_core(uint32_t lod_arg,
 
 static void hle_005F8790(Ctx *c) {
     uint32_t vptr = c->r[1];
-    uint32_t res = hle_5f8790_core(c->r[0],
+    uint32_t res = hle_5f8790_core(NULL, c->r[0],
                                    rt_fast_rd32(vptr +  0u),
                                    rt_fast_rd32(vptr +  4u),
                                    rt_fast_rd32(vptr +  8u),
@@ -2996,12 +3090,12 @@ static void hle_005F8790(Ctx *c) {
 /* v29: Native C HLE for 0x005F95F0 (terrain quadtree node cull + queue push) */
 static uint32_t g_hle_5F95F0_hits = 0u;
 
-static inline void hle_5f95f0_core(Ctx *c, uint32_t call_sp,
+static inline void hle_5f95f0_core(Ctx *c, uint32_t call_sp, const TerrainFrameCache *tc,
                                    uint32_t x, uint32_t y, uint32_t size,
                                    uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3,
                                    uint32_t e0, uint32_t e1, uint32_t e2, uint32_t e3,
                                    uint32_t level, uint32_t width) {
-    uint32_t terr    = rt_fast_rd32(0x083403ECu);
+    uint32_t terr    = tc ? tc->terr : rt_fast_rd32(0x083403ECu);
     uint32_t cur_lod = (uint32_t)rt_fast_rd8(0x07EFF060u);
     uint32_t base_x  = rt_fast_rd32(terr + cur_lod * 8u + 0x4D4u);
     uint32_t base_y  = rt_fast_rd32(terr + cur_lod * 8u + 0x4D8u);
@@ -3014,7 +3108,7 @@ static inline void hle_5f95f0_core(Ctx *c, uint32_t call_sp,
 
     (void)c; (void)call_sp;
     uint32_t lod_arg = (sub_lod == 0u) ? cur_lod : (uint32_t)sub_lod;
-    uint32_t culled = hle_5f8790_core(lod_arg, v0 & 0xFFFFu, v1 & 0xFFFFu, v2 & 0xFFFFu, v3 & 0xFFFFu, size);
+    uint32_t culled = hle_5f8790_core(tc, lod_arg, v0 & 0xFFFFu, v1 & 0xFFFFu, v2 & 0xFFFFu, v3 & 0xFFFFu, size);
 
     if (culled != 0u) return;
 
@@ -3025,7 +3119,7 @@ static inline void hle_5f95f0_core(Ctx *c, uint32_t call_sp,
     uint8_t out_lod;
     if (sub_lod == 0u) {
         out_lvl = (uint8_t)level;
-        out_lod = rt_fast_rd8(0x07EFF060u);
+        out_lod = (uint8_t)cur_lod;
     } else {
         int32_t d0 = (int32_t)rt_fast_rd32(terr + (uint32_t)sub_lod * 8u + 0x59Cu);
         int32_t d1 = (int32_t)rt_fast_rd32(terr + (uint32_t)sub_lod * 8u + 0x5A0u);
@@ -3058,7 +3152,7 @@ static inline void hle_5f95f0_core(Ctx *c, uint32_t call_sp,
 
 static void hle_005F95F0(Ctx *c) {
     uint32_t esp = c->r[4];
-    hle_5f95f0_core(c, esp - 32u,
+    hle_5f95f0_core(c, esp - 32u, NULL,
                     rt_fast_rd32(esp +  4u), rt_fast_rd32(esp +  8u), rt_fast_rd32(esp + 12u),
                     rt_fast_rd32(esp + 16u), rt_fast_rd32(esp + 20u), rt_fast_rd32(esp + 24u), rt_fast_rd32(esp + 28u),
                     rt_fast_rd32(esp + 32u), rt_fast_rd32(esp + 36u), rt_fast_rd32(esp + 40u), rt_fast_rd32(esp + 44u),
@@ -3072,13 +3166,21 @@ static void hle_005F95F0(Ctx *c) {
 /* v30: Native C HLE for 0x005FC1A0 (pure leaf vertex exclusion rect test) */
 static uint32_t g_hle_5FC1A0_hits = 0u;
 
-static inline uint8_t hle_5fc1a0_core(uint32_t v_cur) {
+static inline uint8_t hle_5fc1a0_core(const TerrainFrameCache *tc, float vx, float vy) {
+    if (__builtin_expect(tc != NULL && tc->n_excl >= 0, 1)) {
+        int32_t n = tc->n_excl;
+        for (int32_t i = 0; i < n; i++) {
+            const float *r = tc->excl[i];
+            if (vx >= r[0] && vx <= r[1] && vy >= r[2] && vy <= r[3]) {
+                return 1u;
+            }
+        }
+        return 0u;
+    }
     uint32_t mgr = rt_fast_rd32(0x08341300u);
     if (!mgr) return 0u;
     int32_t n = (int32_t)rt_fast_rd32(mgr);
     if (n <= 0) return 0u;
-    float vx = hle_rd_f32(v_cur + 0u);
-    float vy = hle_rd_f32(v_cur + 4u);
     for (int32_t i = 0; i < n; i++) {
         uint32_t obj = rt_fast_rd32(mgr + 8u + (uint32_t)i * 4u);
         if (vx >= hle_rd_f32(obj + 0x148u) && vx <= hle_rd_f32(obj + 0x14Cu) &&
@@ -3090,7 +3192,8 @@ static inline uint8_t hle_5fc1a0_core(uint32_t v_cur) {
 }
 
 static void hle_005FC1A0(Ctx *c) {
-    c->r[0] = (uint32_t)hle_5fc1a0_core(c->r[2]);
+    uint32_t v_cur = c->r[2];
+    c->r[0] = (uint32_t)hle_5fc1a0_core(NULL, hle_rd_f32(v_cur + 0u), hle_rd_f32(v_cur + 4u));
     if (g_hle_5FC1A0_hits == 0u)
         igi2_logf("HLE", "0x005FC1A0 native C terrain exclusion test active! (v30)");
     g_hle_5FC1A0_hits++;
@@ -3100,10 +3203,9 @@ static void hle_005FC1A0(Ctx *c) {
 /* v30: Native C HLE for 0x005F71E0 (terrain triangle emitter, rare flush via 0x005F7120) */
 static uint32_t g_hle_5F71E0_hits = 0u;
 
-static inline void hle_5f71e0_emit_to_batch(uint32_t batch, uint16_t v0, uint16_t v1, uint16_t v2, int upd_minmax) {
+static inline void hle_5f71e0_emit_to_batch(uint32_t ib, uint32_t batch, uint16_t v0, uint16_t v1, uint16_t v2, int upd_minmax) {
     uint32_t base = rt_fast_rd32(batch + 0u);
     uint32_t cnt  = rt_fast_rd32(batch + 4u);
-    uint32_t ib   = rt_fast_rd32(0x0831409Cu);
     uint32_t dst  = ib + (base + cnt) * 2u;
     rt_fast_wr16(dst + 0u, v0);
     rt_fast_wr16(dst + 2u, v1);
@@ -3111,15 +3213,16 @@ static inline void hle_5f71e0_emit_to_batch(uint32_t batch, uint16_t v0, uint16_
     rt_fast_wr32(batch + 4u, cnt + 3u);
     if (upd_minmax) {
         uint16_t mn = rt_fast_rd16(batch + 0x0Eu);
-        if (v0 < mn) mn = v0;
-        if (v1 < mn) mn = v1;
-        if (v2 < mn) mn = v2;
-        rt_fast_wr16(batch + 0x0Eu, mn);
         uint16_t mx = rt_fast_rd16(batch + 0x10u);
-        if (v0 > mx) mx = v0;
-        if (v1 > mx) mx = v1;
-        if (v2 > mx) mx = v2;
-        rt_fast_wr16(batch + 0x10u, mx);
+        uint16_t nmn = mn, nmx = mx;
+        if (v0 < nmn) nmn = v0;
+        if (v1 < nmn) nmn = v1;
+        if (v2 < nmn) nmn = v2;
+        if (v0 > nmx) nmx = v0;
+        if (v1 > nmx) nmx = v1;
+        if (v2 > nmx) nmx = v2;
+        if (nmn != mn) rt_fast_wr16(batch + 0x0Eu, nmn);
+        if (nmx != mx) rt_fast_wr16(batch + 0x10u, nmx);
     }
 }
 
@@ -3146,44 +3249,49 @@ static inline uint32_t hle_5f71e0_alloc_batch(Ctx *c, uint32_t call_sp, uint32_t
     return batch;
 }
 
-static inline void hle_5f71e0_core(Ctx *c, uint32_t call_sp, uint16_t v0, uint16_t v1, uint16_t v2) {
+static inline void hle_5f71e0_core(Ctx *c, uint32_t call_sp, const TerrainFrameCache *tc,
+                                   uint16_t v0, uint16_t v1, uint16_t v2) {
     uint32_t o0 = (uint32_t)v0 << 5;
     uint32_t o1 = (uint32_t)v1 << 5;
     uint32_t o2 = (uint32_t)v2 << 5;
-    uint32_t terr = rt_fast_rd32(0x083403ECu);
-    if (rt_fast_rd32(terr + 0x668u) != 0u) {
+    uint32_t terr = tc ? tc->terr : rt_fast_rd32(0x083403ECu);
+    uint32_t ib   = tc ? tc->ib_base : rt_fast_rd32(0x0831409Cu);
+    uint32_t t668 = tc ? tc->terr_668 : rt_fast_rd32(terr + 0x668u);
+    if (t668 != 0u) {
         if ((rt_fast_rd8(o2 + 0x07EFF0DEu) & rt_fast_rd8(o1 + 0x07EFF0DEu) & rt_fast_rd8(o0 + 0x07EFF0DEu)) != 0u)
             return;
         uint32_t batch = rt_fast_rd32(0x08340400u);
         if (!batch || (int32_t)rt_fast_rd32(batch + 4u) > 0x270D)
             batch = hle_5f71e0_alloc_batch(c, call_sp, 0u, 0u, 0x005F728Au);
-        hle_5f71e0_emit_to_batch(batch, v0, v1, v2, 1);
+        hle_5f71e0_emit_to_batch(ib, batch, v0, v1, v2, 1);
         return;
     }
 
+    uint8_t and_out = rt_fast_rd8(o2 + 0x07EFF0DEu) & rt_fast_rd8(o1 + 0x07EFF0DEu) & rt_fast_rd8(o0 + 0x07EFF0DEu);
+    if (and_out != 0u) return;
+
     uint32_t or_mask = rt_fast_rd32(o1 + 0x07EFF0D8u) | rt_fast_rd32(o2 + 0x07EFF0D8u) | rt_fast_rd32(o0 + 0x07EFF0D8u);
-    uint8_t  and_out = rt_fast_rd8(o2 + 0x07EFF0DEu) & rt_fast_rd8(o1 + 0x07EFF0DEu) & rt_fast_rd8(o0 + 0x07EFF0DEu);
-    int32_t  n_layers = (int32_t)rt_fast_rd32(terr + 0x70u);
+    int32_t  n_layers = tc ? tc->n_layers : (int32_t)rt_fast_rd32(terr + 0x70u);
     uint32_t ebx = 1u;
-    for (int32_t i = 0; i < n_layers; i++) {
-        if ((or_mask & (1u << ((uint32_t)i & 31u))) == 0u) continue;
-        if (and_out == 0u) {
-            uint32_t lid  = (uint32_t)rt_fast_rd8(terr + 0x74u + (uint32_t)i);
-            uint32_t slot = lid * 0x3Cu + ebx;
-            uint32_t batch = rt_fast_rd32(0x08340400u + slot * 4u);
-            if (!batch || (int32_t)rt_fast_rd32(batch + 4u) > 0x270D)
-                batch = hle_5f71e0_alloc_batch(c, call_sp, lid, ebx, 0x005F7331u);
-            hle_5f71e0_emit_to_batch(batch, v0, v1, v2, 1);
-        }
+    uint32_t rem = or_mask;
+    for (int32_t i = 0; i < n_layers && rem != 0u; i++) {
+        uint32_t bit = 1u << ((uint32_t)i & 31u);
+        if ((rem & bit) == 0u) continue;
+        rem &= ~bit;
+        uint32_t lid  = tc ? (uint32_t)tc->layer_lid[i] : (uint32_t)rt_fast_rd8(terr + 0x74u + (uint32_t)i);
+        uint32_t slot = lid * 0x3Cu + ebx;
+        uint32_t batch = rt_fast_rd32(0x08340400u + slot * 4u);
+        if (!batch || (int32_t)rt_fast_rd32(batch + 4u) > 0x270D)
+            batch = hle_5f71e0_alloc_batch(c, call_sp, lid, ebx, 0x005F7331u);
+        hle_5f71e0_emit_to_batch(ib, batch, v0, v1, v2, 1);
         ebx = 2u;
     }
 
-    if (and_out != 0u) return;
     uint32_t cur_lod = (uint32_t)rt_fast_rd8(0x07EFF060u);
     uint32_t batch = rt_fast_rd32(0x0834040Cu + cur_lod * 0xF0u);
     if (!batch || (int32_t)rt_fast_rd32(batch + 4u) > 0x270D)
         batch = hle_5f71e0_alloc_batch(c, call_sp, cur_lod, 3u, 0x005F7439u);
-    hle_5f71e0_emit_to_batch(batch, v0, v1, v2, 1);
+    hle_5f71e0_emit_to_batch(ib, batch, v0, v1, v2, 1);
 }
 
 static void hle_005F71E0(Ctx *c) {
@@ -3191,83 +3299,93 @@ static void hle_005F71E0(Ctx *c) {
     uint16_t v0 = (uint16_t)(c->r[6] & 0xFFFFu);
     uint16_t v1 = (uint16_t)(c->r[7] & 0xFFFFu);
     uint16_t v2 = rt_fast_rd16(esp + 4u);
-    hle_5f71e0_core(c, esp - 24u, v0, v1, v2);
+    hle_5f71e0_core(c, esp - 24u, NULL, v0, v1, v2);
     if (g_hle_5F71E0_hits == 0u)
         igi2_logf("HLE", "0x005F71E0 native C terrain tri emitter active! (v30)");
     g_hle_5F71E0_hits++;
     c->r[4] = esp + 4u;
 }
 
-/* v29: Native C HLE for 0x005F61D0 (CLOD vertex morph + fog exp + splat weights) */
+/* v43: Accelerated Native C HLE for 0x005F61D0 (CLOD vertex morph + fog exp + splat weights) */
 static uint32_t g_hle_5F61D0_hits = 0u;
 
-static inline void hle_5f61d0_core(Ctx *c, uint32_t call_sp,
+static inline void hle_5f61d0_core(Ctx *c, uint32_t call_sp, const TerrainFrameCache *tc,
                                    uint32_t vi, uint32_t va_idx, uint32_t vb_idx,
                                    float morph_in) {
-    float c_aa8 = hle_rd_f32(0x006A6AA8u); /* 1.0f */
-    float c_ab8 = hle_rd_f32(0x006A6AB8u); /* 0.5f */
-    float c_ab0 = hle_rd_f32(0x006A6AB0u); /* 0.0f */
-    float scaled = hle_rd_f32(0x08314460u) * morph_in;
+    float c_aa8 = tc ? tc->c_aa8 : hle_rd_f32(0x006A6AA8u);
+    float c_ab8 = tc ? tc->c_ab8 : hle_rd_f32(0x006A6AB8u);
+    float c_ab0 = tc ? tc->c_ab0 : hle_rd_f32(0x006A6AB0u);
+    float scaled = (tc ? tc->morph_scale : hle_rd_f32(0x08314460u)) * morph_in;
     float m = (scaled < c_aa8) ? scaled : 1.0f;
     float half_1_m = (c_aa8 - m) * c_ab8;
 
-    uint32_t vb_base = rt_fast_rd32(0x08314080u);
+    uint32_t vb_base = tc ? tc->vb_base : rt_fast_rd32(0x08314080u);
     uint32_t vb_cur  = vb_base + (vi << 4);
     uint32_t v_cur   = 0x07EFF0C0u + (vi << 5);
     uint32_t v_va    = 0x07EFF0C0u + (va_idx << 5);
     uint32_t v_vb    = 0x07EFF0C0u + (vb_idx << 5);
 
+    float fx = hle_rd_f32(v_cur + 0u);
+    float fy = hle_rd_f32(v_cur + 4u);
+    float fz = hle_rd_f32(v_cur + 8u);
+
     if (morph_in < c_aa8) {
-        float c_b18 = hle_rd_f32(0x006A6B18u); /* pi */
+        float c_b18 = tc ? tc->c_b18 : hle_rd_f32(0x006A6B18u);
         float avg_z = (hle_rd_f32(v_vb + 8u) + hle_rd_f32(v_va + 8u)) * c_ab8;
         float w     = (c_aa8 - cosf(morph_in * c_b18)) * c_ab8;
-        float cur_z = hle_rd_f32(v_cur + 8u);
-        rt_fast_wr32(v_cur + 8u, hle_f32_to_u32(avg_z + (cur_z - avg_z) * w));
+        fz = avg_z + (fz - avg_z) * w;
+        rt_fast_wrf32(v_cur + 8u, fz);
     }
 
     (void)c; (void)call_sp;
-    uint8_t outcode = hle_5fc1a0_core(v_cur);
-
+    uint8_t outcode = hle_5fc1a0_core(tc, fx, fy);
     rt_fast_wr8(v_cur + 0x1Eu, outcode);
-    uint32_t ux = rt_fast_rd32(v_cur + 0u);
-    uint32_t uy = rt_fast_rd32(v_cur + 4u);
-    uint32_t uz = rt_fast_rd32(v_cur + 8u);
-    rt_fast_wr32(vb_cur + 0u, ux);
-    rt_fast_wr32(vb_cur + 4u, uy);
-    rt_fast_wr32(vb_cur + 8u, uz);
 
-    float fx, fy, fz;
-    memcpy(&fx, &ux, 4); memcpy(&fy, &uy, 4); memcpy(&fz, &uz, 4);
-    float d = (hle_rd_f32(0x083403C0u) * fx +
-               hle_rd_f32(0x083403C8u) * fz +
-               hle_rd_f32(0x083403C4u) * fy +
-               hle_rd_f32(0x083403CCu)) * hle_rd_f32(0x0834DCBCu);
-    uint64_t ad0_bits = (uint64_t)rt_fast_rd32(0x006A6AD0u) | ((uint64_t)rt_fast_rd32(0x006A6AD4u) << 32);
-    double ad0_val;
-    memcpy(&ad0_val, &ad0_bits, 8);
-    float fog = (float)ad0_val * expf(-d);
-    rt_fast_wr32(vb_cur + 0x0Cu, hle_f32_to_u32(fog));
+    rt_fast_wrf32(vb_cur + 0u, fx);
+    rt_fast_wrf32(vb_cur + 4u, fy);
+    rt_fast_wrf32(vb_cur + 8u, fz);
 
-    uint32_t terr_g = rt_fast_rd32(0x083403ECu);
+    float d;
+    float ad0_f;
+    if (__builtin_expect(tc != NULL, 1)) {
+        d = (tc->fog_x * fx + tc->fog_z * fz + tc->fog_y * fy + tc->fog_w) * tc->fog_scale;
+        ad0_f = tc->ad0_val;
+    } else {
+        d = (hle_rd_f32(0x083403C0u) * fx +
+             hle_rd_f32(0x083403C8u) * fz +
+             hle_rd_f32(0x083403C4u) * fy +
+             hle_rd_f32(0x083403CCu)) * hle_rd_f32(0x0834DCBCu);
+        ad0_f = (float)rt_fast_rdf64(0x006A6AD0u);
+    }
+    float fog = ad0_f * expf(-d);
+    rt_fast_wrf32(vb_cur + 0x0Cu, fog);
+
+    uint32_t terr_g = tc ? tc->terr : rt_fast_rd32(0x083403ECu);
     uint32_t splat_mask = 0u;
-    int32_t n_layers = (int32_t)rt_fast_rd32(terr_g + 0x70u);
-    for (int32_t i = 0; i < n_layers; i++) {
-        uint32_t lid = (uint32_t)rt_fast_rd8(terr_g + 0x74u + (uint32_t)i);
-        uint32_t arr = lid * 0x1D4CCu + 0x0813F3C0u;
-        if (arr != 0u) {
+    int32_t n_layers = tc ? tc->n_layers : (int32_t)rt_fast_rd32(terr_g + 0x70u);
+    if (half_1_m == 0.0f) {
+        /* Fast path (most verts have m==1): zero target layer slots without reading va/vb */
+        for (int32_t i = 0; i < n_layers; i++) {
+            uint32_t lid = tc ? (uint32_t)tc->layer_lid[i] : (uint32_t)rt_fast_rd8(terr_g + 0x74u + (uint32_t)i);
+            uint32_t arr = lid * 0x1D4CCu + 0x0813F3C0u;
+            rt_fast_wr32(arr + vi * 4u, 0u);
+        }
+    } else {
+        for (int32_t i = 0; i < n_layers; i++) {
+            uint32_t lid = tc ? (uint32_t)tc->layer_lid[i] : (uint32_t)rt_fast_rd8(terr_g + 0x74u + (uint32_t)i);
+            uint32_t arr = lid * 0x1D4CCu + 0x0813F3C0u;
             float w = (hle_rd_f32(arr + va_idx * 4u) + hle_rd_f32(arr + vb_idx * 4u)) * half_1_m;
-            rt_fast_wr32(arr + vi * 4u, hle_f32_to_u32(w));
+            rt_fast_wrf32(arr + vi * 4u, w);
             if (w > c_ab0) splat_mask |= (1u << ((uint32_t)i & 31u));
         }
     }
     if (m > c_ab0) {
         uint32_t mat_id = (uint32_t)rt_fast_rd8(v_cur + 0x1Cu);
         uint32_t arr = mat_id * 0x1D4CCu + 0x0813F3C0u;
-        if (arr != 0u) {
-            float w = hle_rd_f32(arr + vi * 4u) + m;
-            rt_fast_wr32(arr + vi * 4u, hle_f32_to_u32(w));
-        }
-        uint32_t bit = (uint32_t)rt_fast_rd8(terr_g + 0x84u + mat_id);
+        float w = (half_1_m == 0.0f) ? m : (hle_rd_f32(arr + vi * 4u) + m);
+        rt_fast_wrf32(arr + vi * 4u, w);
+        uint32_t bit = (tc && mat_id < 32u) ? (uint32_t)tc->mat_bit[mat_id]
+                                            : (uint32_t)rt_fast_rd8(terr_g + 0x84u + mat_id);
         splat_mask |= (1u << (bit & 31u));
     }
     rt_fast_wr32(v_cur + 0x18u, splat_mask);
@@ -3278,19 +3396,19 @@ static void hle_005F61D0(Ctx *c) {
     uint32_t va_idx = rt_fast_rd32(esp + 4u);
     uint32_t vb_idx = rt_fast_rd32(esp + 8u);
     float morph_in  = hle_rd_f32(esp + 12u);
-    hle_5f61d0_core(c, esp - 32u, c->r[3], va_idx, vb_idx, morph_in);
+    hle_5f61d0_core(c, esp - 32u, NULL, c->r[3], va_idx, vb_idx, morph_in);
     if (g_hle_5F61D0_hits == 0u)
         igi2_logf("HLE", "0x005F61D0 native C CLOD morph+splat active! (v29)");
     g_hle_5F61D0_hits++;
     c->r[4] = esp + 4u;
 }
 
-static inline void hle_5f9950_push_quad(Ctx *c, uint32_t sp,
+static inline void hle_5f9950_push_quad(Ctx *c, uint32_t sp, const TerrainFrameCache *tc,
                                         uint32_t x, uint32_t y, uint32_t sz,
                                         uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3,
                                         uint32_t e0, uint32_t e1, uint32_t e2, uint32_t e3,
                                         uint32_t level, uint32_t width) {
-    hle_5f95f0_core(c, sp, x, y, sz, v0, v1, v2, v3, e0, e1, e2, e3, level, width);
+    hle_5f95f0_core(c, sp, tc, x, y, sz, v0, v1, v2, v3, e0, e1, e2, e3, level, width);
 }
 
 static void hle_005F9950(Ctx *c) {
@@ -3336,9 +3454,16 @@ static void hle_005F9950(Ctx *c) {
         hle_call_guest(c, 0x005F58E0u);
     }
 
-    /* Zero 0x3C0 dwords (0xF00 bytes) at 0x08340400 */
-    for (uint32_t i = 0u; i < 0x3C0u; i++) {
-        rt_fast_wr32(0x08340400u + i * 4u, 0u);
+    /* Fast memset for 0xF00 bytes at 0x08340400 */
+    {
+        uint32_t zpg = 0x08340400u >> RT_PAGE_SHIFT, zoff = 0x08340400u & RT_PAGE_MASK;
+        if (zpg < RT_NUM_PAGES && zoff + 0xF00u <= RT_PAGE_SIZE && g_guest_pages[zpg] != NULL) {
+            memset(g_guest_pages[zpg] + zoff, 0, 0xF00u);
+        } else {
+            for (uint32_t i = 0u; i < 0x3C0u; i++) {
+                rt_fast_wr32(0x08340400u + i * 4u, 0u);
+            }
+        }
     }
     rt_fast_wr32(0x07EFF064u, 0u);
 
@@ -3361,7 +3486,7 @@ static void hle_005F9950(Ctx *c) {
         rt_fast_wr32(0x0815C880u + idx * 0x1D4CCu, 0u);
     }
 
-    /* Call 0x5f8170(ebx=terr, arg0=cam_va) */
+    /* Call 0x5f8170(ebx=terr, arg0=cam_va) — populates frustum planes & fog constants */
     {
         uint32_t csp = call_sp - 8u;
         rt_fast_wr32(csp + 0u, 0x005F9AC5u);
@@ -3370,6 +3495,10 @@ static void hle_005F9950(Ctx *c) {
         c->r[4] = csp;
         hle_call_guest(c, 0x005F8170u);
     }
+
+    /* Snapshot all per-frame terrain constants AFTER 0x5f8170 has set frustum & fog */
+    TerrainFrameCache tc;
+    hle_terrain_init_cache(&tc, terr);
 
     /* 4 render-state callback tables */
     {
@@ -3408,7 +3537,7 @@ static void hle_005F9950(Ctx *c) {
     float cam_y = hle_rd_f32(cam_va + 4u);
     float cam_z = hle_rd_f32(cam_va + 8u);
 
-    int32_t w0 = (int32_t)rt_fast_rd32(terr + 0x59Cu);
+    int32_t w0 = tc.terr_w0;
     int32_t h0 = (int32_t)rt_fast_rd32(terr + 0x5A0u);
     float scale_x = hle_rd_f32(terr + 0xECu) / (float)w0;
     float scale_y = hle_rd_f32(terr + 0x114u) / (float)h0;
@@ -3445,9 +3574,9 @@ static void hle_005F9950(Ctx *c) {
     }
 
     static const int32_t corner_xy[4][2] = { {0, 0}, {1, 0}, {1, 1}, {0, 1} };
-    uint32_t vcnt = rt_fast_rd32(0x07EFF064u);
+    uint32_t vcnt = 0u;
     int32_t max_wh = (w0 > h0) ? w0 : h0;
-    uint32_t shift0 = rt_fast_rd32(terr + 0x524u);
+    uint32_t shift0 = (uint32_t)tc.sh0;
     float off_x0 = hle_rd_f32(terr + 0x5ECu);
     float off_y0 = hle_rd_f32(terr + 0x5F0u);
 
@@ -3472,11 +3601,11 @@ static void hle_005F9950(Ctx *c) {
         uint32_t base_v = (vcnt & 0xFFFFu) - 4u;
         for (uint32_t k = 0u; k < 4u; k++) {
             uint32_t vi = base_v + k;
-            hle_5f61d0_core(c, call_sp, vi, vi, vi, 1.0f);
+            hle_5f61d0_core(c, call_sp, &tc, vi, vi, vi, 1.0f);
         }
     }
 
-    hle_5f9950_push_quad(c, call_sp,
+    hle_5f9950_push_quad(c, call_sp, &tc,
                          0u, 0u, (uint32_t)(max_wh << shift0),
                          vcnt - 4u, vcnt - 3u, vcnt - 2u, vcnt - 1u,
                          0u, 1u, 2u, 3u,
@@ -3487,11 +3616,12 @@ static void hle_005F9950(Ctx *c) {
     float t1c = hle_rd_f32(terr + 0x1Cu);
     float t24 = hle_rd_f32(terr + 0x24u);
 
+    uint32_t quad_visits = 0u;
     uint32_t sp_cnt = rt_fast_rd32(0x07EFF068u);
     while (sp_cnt != 0u) {
         sp_cnt--;
         rt_fast_wr32(0x07EFF068u, sp_cnt);
-        rt_fast_wr32(0x083403D0u, rt_fast_rd32(0x083403D0u) + 1u);
+        quad_visits++;
 
         uint32_t qva = 0x08314468u + sp_cnt * 36u;
         uint32_t lod = (uint32_t)rt_fast_rd8(qva + 0x07u);
@@ -3503,9 +3633,13 @@ static void hle_005F9950(Ctx *c) {
 
         uint16_t qv[4];
         uint32_t qv_va[4];
+        uint32_t qe[4];
+        uint32_t qe_va[4];
         for (int i = 0; i < 4; i++) {
-            qv[i] = rt_fast_rd16(qva + 0x0Au + (uint32_t)i * 2u);
+            qv[i]    = rt_fast_rd16(qva + 0x0Au + (uint32_t)i * 2u);
             qv_va[i] = 0x07EFF0C0u + (uint32_t)qv[i] * 32u;
+            qe[i]    = rt_fast_rd32(qva + 0x14u + (uint32_t)i * 4u);
+            qe_va[i] = 0x07FE96C8u + qe[i] * 20u;
         }
         uint16_t qsize = rt_fast_rd16(qva + 0x04u);
 
@@ -3517,12 +3651,25 @@ static void hle_005F9950(Ctx *c) {
             int32_t base_gx = (int32_t)rt_fast_rd32(terr + 0x4D4u + lod * 8u);
             int32_t base_gy = (int32_t)rt_fast_rd32(terr + 0x4D8u + lod * 8u);
             uint32_t hmap_va = rt_fast_rd32(terr + 0x13Cu + lod * 4u);
+            float inv_denom = 1.0f / ((float)(uint32_t)(qsize >> lshift) * scale_x);
+
+            /* Read the 4 quad corners ONCE instead of 2-3x across the 5 edges */
+            float   qcx[4], qcy[4], qcz[4], qzo[4];
+            int32_t qgx[4], qgy[4];
+            for (int i = 0; i < 4; i++) {
+                uint32_t va = qv_va[i];
+                qcx[i] = hle_rd_f32(va + 0x00u);
+                qcy[i] = hle_rd_f32(va + 0x04u);
+                qcz[i] = hle_rd_f32(va + 0x08u);
+                qzo[i] = hle_rd_f32(va + 0x0Cu);
+                qgx[i] = (int32_t)rt_fast_rd32(va + 0x10u);
+                qgy[i] = (int32_t)rt_fast_rd32(va + 0x14u);
+            }
 
             for (int k = 0; k < 5; k++) {
                 uint32_t eva = 0u;
                 if (k < 4) {
-                    uint32_t eidx = rt_fast_rd32(qva + 0x14u + (uint32_t)k * 4u);
-                    eva = 0x07FE96C8u + eidx * 20u;
+                    eva = qe_va[k];
                     uint8_t fl = rt_fast_rd8(eva + 0x13u);
                     if (fl & 1u) {
                         morph_u16[k] = rt_fast_rd16(eva + 0x10u);
@@ -3535,73 +3682,68 @@ static void hle_005F9950(Ctx *c) {
                     }
                 }
 
-                uint32_t va0 = qv_va[pair_v[k][0]];
-                uint32_t va1 = qv_va[pair_v[k][1]];
-
-                float p0x = cam_x + hle_rd_f32(va0 + 0x00u);
-                float p0y = cam_y + hle_rd_f32(va0 + 0x04u);
-                float p0z = cam_z + hle_rd_f32(va0 + 0x08u);
-                float p1x = cam_x + hle_rd_f32(va1 + 0x00u);
-                float p1y = cam_y + hle_rd_f32(va1 + 0x04u);
-                float p1z = cam_z + hle_rd_f32(va1 + 0x08u);
+                int i0 = pair_v[k][0], i1 = pair_v[k][1];
+                float p0x = cam_x + qcx[i0], p0y = cam_y + qcy[i0], p0z = cam_z + qcz[i0];
+                float p1x = cam_x + qcx[i1], p1y = cam_y + qcy[i1], p1z = cam_z + qcz[i1];
 
                 float dx = p1x - p0x;
                 float dy = p1y - p0y;
                 float dz = p1z - p0z;
                 float len2 = dx * dx + dy * dy + dz * dz;
-                float t = -(p0x * dx + p0y * dy + p0z * dz) / len2;
-
-                float cx, cy, cz;
-                if (t <= 0.0f) {
-                    cx = p0x; cy = p0y; cz = p0z;
-                } else if (t >= 1.0f) {
-                    cx = p1x; cy = p1y; cz = p1z;
-                } else {
-                    cx = p0x + t * dx;
-                    cy = p0y + t * dy;
-                    cz = p0z + t * dz;
-                }
-                float dist2 = cx * cx + cy * cy + cz * cz;
-
-                int32_t gx0 = ((int32_t)rt_fast_rd32(va0 + 0x10u) - base_gx) >> lshift;
-                int32_t gy0 = ((int32_t)rt_fast_rd32(va0 + 0x14u) - base_gy) >> lshift;
-                int32_t gx1 = ((int32_t)rt_fast_rd32(va1 + 0x10u) - base_gx) >> lshift;
-                int32_t gy1 = ((int32_t)rt_fast_rd32(va1 + 0x14u) - base_gy) >> lshift;
-                int32_t mgx = (gx0 + gx1) >> 1;
-                int32_t mgy = (gy0 + gy1) >> 1;
-
-                float err_ratio = 0.0f;
-                if ((uint32_t)mgx < (uint32_t)lw && (uint32_t)mgy < (uint32_t)lh) {
-                    float hm = hle_rd_f32(hmap_va + (uint32_t)(mgy * lw + mgx) * 4u);
-                    float avg_z = (hle_rd_f32(va0 + 0x0Cu) + hle_rd_f32(va1 + 0x0Cu)) * 0.5f;
-                    float diff = hm - avg_z;
-                    if (diff < 0.0f) diff = -diff;
-                    float denom = (float)(uint32_t)(qsize >> lshift) * scale_x;
-                    err_ratio = diff / denom;
-                }
-
-                float s = t24 / (err_ratio * t1c * 0.5f + 1.0f);
-                float thresh2 = s * s * dist2;
-
                 float adx = (dx < 0.0f) ? -dx : dx;
                 float ady = (dy < 0.0f) ? -dy : dy;
                 float adz = (dz < 0.0f) ? -dz : dz;
 
                 int edge_subdiv = 0;
-                if ((adz <= c_6a6c1c * adx || adz <= c_6a6c1c * ady) &&
-                    len2 > thresh2 && len2 > c_6a6f60) {
-                    float m = (len2 / thresh2 - 1.0f) * morph_mul;
-                    if (m <= 0.0f) {
-                        morph_u16[k] = 0u;
-                        subdiv_cnt++;
+                if ((adz <= c_6a6c1c * adx || adz <= c_6a6c1c * ady) && len2 > c_6a6f60) {
+                    float t = -(p0x * dx + p0y * dy + p0z * dz) / len2;
+                    float cx, cy, cz;
+                    if (t <= 0.0f) {
+                        cx = p0x; cy = p0y; cz = p0z;
+                    } else if (t >= 1.0f) {
+                        cx = p1x; cy = p1y; cz = p1z;
                     } else {
-                        edge_subdiv = 1;
-                        if (m >= 1.0f) {
-                            morph_u16[k] = 0xFFFFu;
+                        cx = p0x + t * dx;
+                        cy = p0y + t * dy;
+                        cz = p0z + t * dz;
+                    }
+                    float dist2 = cx * cx + cy * cy + cz * cz;
+
+                    int32_t gx0 = (qgx[i0] - base_gx) >> lshift;
+                    int32_t gy0 = (qgy[i0] - base_gy) >> lshift;
+                    int32_t gx1 = (qgx[i1] - base_gx) >> lshift;
+                    int32_t gy1 = (qgy[i1] - base_gy) >> lshift;
+                    int32_t mgx = (gx0 + gx1) >> 1;
+                    int32_t mgy = (gy0 + gy1) >> 1;
+
+                    float err_ratio = 0.0f;
+                    if ((uint32_t)mgx < (uint32_t)lw && (uint32_t)mgy < (uint32_t)lh) {
+                        float hm = hle_rd_f32(hmap_va + (uint32_t)(mgy * lw + mgx) * 4u);
+                        float avg_z = (qzo[i0] + qzo[i1]) * 0.5f;
+                        float diff = hm - avg_z;
+                        if (diff < 0.0f) diff = -diff;
+                        err_ratio = diff * inv_denom;
+                    }
+
+                    float s = t24 / (err_ratio * t1c * 0.5f + 1.0f);
+                    float thresh2 = s * s * dist2;
+
+                    if (len2 > thresh2) {
+                        float m = (len2 / thresh2 - 1.0f) * morph_mul;
+                        if (m <= 0.0f) {
+                            morph_u16[k] = 0u;
+                            subdiv_cnt++;
                         } else {
-                            morph_u16[k] = (uint16_t)(int64_t)(m * c_6a7750);
+                            edge_subdiv = 1;
+                            if (m >= 1.0f) {
+                                morph_u16[k] = 0xFFFFu;
+                            } else {
+                                morph_u16[k] = (uint16_t)(int64_t)(m * c_6a7750);
+                            }
+                            subdiv_cnt++;
                         }
-                        subdiv_cnt++;
+                    } else {
+                        morph_u16[k] = 0u;
                     }
                 } else {
                     morph_u16[k] = 0u;
@@ -3617,12 +3759,12 @@ static void hle_005F9950(Ctx *c) {
             if (subdiv_cnt != 0u) {
                 /* Create midpoint vertices (4 edges + 1 center) */
                 for (int k = 0; k < 5; k++) {
-                    uint16_t v_a = qv[pair_v[k][0]];
-                    uint16_t v_b = qv[pair_v[k][1]];
+                    int i0 = pair_v[k][0], i1 = pair_v[k][1];
+                    uint16_t v_a = qv[i0];
+                    uint16_t v_b = qv[i1];
                     uint32_t eva = 0u;
                     if (k < 4) {
-                        uint32_t eidx = rt_fast_rd32(qva + 0x14u + (uint32_t)k * 4u);
-                        eva = 0x07FE96C8u + eidx * 20u;
+                        eva = qe_va[k];
                         uint16_t existing = rt_fast_rd16(eva + 0x0Cu);
                         if (existing != 0xFFFFu) {
                             mid_v[k] = existing;
@@ -3633,25 +3775,21 @@ static void hle_005F9950(Ctx *c) {
                     uint32_t new_vi = rt_fast_rd32(0x07EFF064u);
                     rt_fast_wr32(0x07EFF064u, new_vi + 1u);
                     uint32_t nva = 0x07EFF0C0u + (new_vi & 0xFFFFu) * 32u;
-                    uint32_t vaa = 0x07EFF0C0u + (uint32_t)v_a * 32u;
-                    uint32_t vab = 0x07EFF0C0u + (uint32_t)v_b * 32u;
 
-                    hle_wr_f32(nva + 0x00u, (hle_rd_f32(vaa + 0x00u) + hle_rd_f32(vab + 0x00u)) * 0.5f);
-                    hle_wr_f32(nva + 0x04u, (hle_rd_f32(vaa + 0x04u) + hle_rd_f32(vab + 0x04u)) * 0.5f);
-                    hle_wr_f32(nva + 0x08u, (hle_rd_f32(vaa + 0x08u) + hle_rd_f32(vab + 0x08u)) * 0.5f);
-                    int32_t ngx = ((int32_t)rt_fast_rd32(vaa + 0x10u) + (int32_t)rt_fast_rd32(vab + 0x10u)) >> 1;
-                    int32_t ngy = ((int32_t)rt_fast_rd32(vaa + 0x14u) + (int32_t)rt_fast_rd32(vab + 0x14u)) >> 1;
+                    hle_wr_f32(nva + 0x00u, (qcx[i0] + qcx[i1]) * 0.5f);
+                    hle_wr_f32(nva + 0x04u, (qcy[i0] + qcy[i1]) * 0.5f);
+                    hle_wr_f32(nva + 0x08u, (qcz[i0] + qcz[i1]) * 0.5f);
+                    int32_t ngx = (qgx[i0] + qgx[i1]) >> 1;
+                    int32_t ngy = (qgy[i0] + qgy[i1]) >> 1;
                     rt_fast_wr32(nva + 0x10u, (uint32_t)ngx);
                     rt_fast_wr32(nva + 0x14u, (uint32_t)ngy);
 
-                    {
-                        hle_5f9860_core(terr, lod, (ngx - base_gx) >> lshift, (ngy - base_gy) >> lshift, nva + 0x08u, nva + 0x1Cu);
-                    }
+                    hle_5f9860_core(terr, lod, (ngx - base_gx) >> lshift, (ngy - base_gy) >> lshift, nva + 0x08u, nva + 0x1Cu);
                     rt_fast_wr32(nva + 0x0Cu, rt_fast_rd32(nva + 0x08u));
 
                     {
                         float mf = (float)(uint32_t)morph_u16[k] * c_6a76f0;
-                        hle_5f61d0_core(c, call_sp, new_vi & 0xFFFFu, (uint32_t)v_a, (uint32_t)v_b, mf);
+                        hle_5f61d0_core(c, call_sp, &tc, new_vi & 0xFFFFu, (uint32_t)v_a, (uint32_t)v_b, mf);
                     }
 
                     mid_v[k] = (uint16_t)new_vi;
@@ -3689,13 +3827,12 @@ static void hle_005F9950(Ctx *c) {
                 /* Update edge center_v + trigger T-junction crack fix 0x5f8600 if bit 2 set */
                 uint16_t ctr_v = mid_v[4];
                 for (int k = 0; k < 4; k++) {
-                    uint32_t eidx = rt_fast_rd32(qva + 0x14u + (uint32_t)k * 4u);
-                    uint32_t eva = 0x07FE96C8u + eidx * 20u;
+                    uint32_t eva = qe_va[k];
                     rt_fast_wr16(eva + 0x0Eu, ctr_v);
                     if (rt_fast_rd8(eva + 0x13u) & 4u) {
                         uint32_t csp = call_sp - 12u;
                         rt_fast_wr32(csp + 0u, 0x005FA7FCu);
-                        rt_fast_wr32(csp + 4u, eidx);
+                        rt_fast_wr32(csp + 4u, qe[k]);
                         rt_fast_wr32(csp + 8u, terr);
                         c->r[4] = csp;
                         hle_call_guest(c, 0x005F8600u);
@@ -3721,15 +3858,10 @@ static void hle_005F9950(Ctx *c) {
                 }
                 rt_fast_wr32(0x07EFF0B8u, ecnt);
 
-                uint32_t e0va = 0x07FE96C8u + rt_fast_rd32(qva + 0x14u) * 20u;
-                uint32_t e1va = 0x07FE96C8u + rt_fast_rd32(qva + 0x18u) * 20u;
-                uint32_t e2va = 0x07FE96C8u + rt_fast_rd32(qva + 0x1Cu) * 20u;
-                uint32_t e3va = 0x07FE96C8u + rt_fast_rd32(qva + 0x20u) * 20u;
-
-                uint32_t e0c0 = rt_fast_rd32(e0va + 0u), e0c1 = rt_fast_rd32(e0va + 4u);
-                uint32_t e1c0 = rt_fast_rd32(e1va + 0u), e1c1 = rt_fast_rd32(e1va + 4u);
-                uint32_t e2c0 = rt_fast_rd32(e2va + 0u), e2c1 = rt_fast_rd32(e2va + 4u);
-                uint32_t e3c0 = rt_fast_rd32(e3va + 0u), e3c1 = rt_fast_rd32(e3va + 4u);
+                uint32_t e0c0 = rt_fast_rd32(qe_va[0] + 0u), e0c1 = rt_fast_rd32(qe_va[0] + 4u);
+                uint32_t e1c0 = rt_fast_rd32(qe_va[1] + 0u), e1c1 = rt_fast_rd32(qe_va[1] + 4u);
+                uint32_t e2c0 = rt_fast_rd32(qe_va[2] + 0u), e2c1 = rt_fast_rd32(qe_va[2] + 4u);
+                uint32_t e3c0 = rt_fast_rd32(qe_va[3] + 0u), e3c1 = rt_fast_rd32(qe_va[3] + 4u);
 
                 uint32_t cv[4][4] = {
                     { qv[0],    mid_v[0], ctr_v,    mid_v[3] },
@@ -3750,7 +3882,7 @@ static void hle_005F9950(Ctx *c) {
                 uint32_t child_lvl = (uint32_t)rt_fast_rd8(qva + 0x06u) - 1u;
 
                 for (int q = 0; q < 4; q++) {
-                    hle_5f9950_push_quad(c, call_sp,
+                    hle_5f9950_push_quad(c, call_sp, &tc,
                                          nx + (uint32_t)corner_xy[q][0] * half_sz,
                                          ny + (uint32_t)corner_xy[q][1] * half_sz,
                                          half_sz,
@@ -3766,28 +3898,27 @@ static void hle_005F9950(Ctx *c) {
 
         /* Leaf quad: fix T-junctions if bit 3 set, mark bit 2, emit 2 triangles */
         for (int k = 0; k < 4; k++) {
-            uint32_t eidx = rt_fast_rd32(qva + 0x14u + (uint32_t)k * 4u);
-            uint32_t eva = 0x07FE96C8u + eidx * 20u;
-            if (rt_fast_rd8(eva + 0x13u) & 8u) {
+            uint32_t eva = qe_va[k];
+            uint8_t fl = rt_fast_rd8(eva + 0x13u);
+            if (fl & 8u) {
                 uint32_t csp = call_sp - 12u;
                 rt_fast_wr32(csp + 0u, 0x005FABE0u);
-                rt_fast_wr32(csp + 4u, eidx);
+                rt_fast_wr32(csp + 4u, qe[k]);
                 rt_fast_wr32(csp + 8u, terr);
                 c->r[4] = csp;
                 hle_call_guest(c, 0x005F8600u);
+                fl = rt_fast_rd8(eva + 0x13u);
             }
-            uint8_t fl = rt_fast_rd8(eva + 0x13u);
             fl |= (uint8_t)(edge_flag_tbl[(k - 2) & 3] | 4u);
             rt_fast_wr8(eva + 0x13u, fl);
         }
 
-        {
-            hle_5f71e0_core(c, call_sp, qv[0], qv[1], qv[3]);
-            hle_5f71e0_core(c, call_sp, qv[3], qv[1], qv[2]);
-        }
+        hle_5f71e0_core(c, call_sp, &tc, qv[0], qv[1], qv[3]);
+        hle_5f71e0_core(c, call_sp, &tc, qv[3], qv[1], qv[2]);
 
         sp_cnt = rt_fast_rd32(0x07EFF068u);
     }
+    rt_fast_wr32(0x083403D0u, quad_visits);
 
     /* Accumulate vertex count + flush 6 terrain pass batches */
     rt_fast_wr32(0x083403F4u, rt_fast_rd32(0x083403F4u) + rt_fast_rd32(0x07EFF064u));
@@ -3821,7 +3952,7 @@ static void hle_005F9950(Ctx *c) {
     }
 
     if (g_hle_5F9950_hits == 0u) {
-        igi2_logf("HLE", "0x005F9950 native C terrain CLOD tessellator active! (v31+6inline, verts=%u)",
+        igi2_logf("HLE", "0x005F9950 native C terrain CLOD tessellator active! (v43-cached, verts=%u)",
                   (unsigned)rt_fast_rd32(0x07EFF064u));
     }
     g_hle_5F9950_hits++;
