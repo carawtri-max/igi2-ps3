@@ -8617,6 +8617,79 @@ static void hle_005A9520(Ctx *c) {
 
 /* v46: Native C HLE for 0x0055FB50 (#2, 5.6ms self, character skeletal mesh skinning) */
 static uint32_t g_hle_55FB50_hits = 0u;
+/* v53: Fast direct-page helpers (no page-table lookup inside tight vertex loops) */
+static inline uint8_t *hle_try_page_ptr(uint32_t va, uint32_t bytes) {
+    uint32_t pg  = va >> RT_PAGE_SHIFT;
+    uint32_t off = va & RT_PAGE_MASK;
+    if (__builtin_expect(pg < RT_NUM_PAGES && bytes <= RT_PAGE_SIZE && off <= (RT_PAGE_SIZE - bytes), 1)) {
+        return g_guest_pages[pg] ? (g_guest_pages[pg] + off) : NULL;
+    }
+    return NULL;
+}
+
+static inline uint32_t hle_le_rd32(const uint8_t *p) {
+#if defined(__lv2ppu__) || defined(__powerpc64__) || defined(__powerpc__)
+    uint32_t v;
+    __asm__ ("lwbrx %0, 0, %1" : "=r"(v) : "r"(p));
+    return v;
+#else
+    uint32_t v;
+    memcpy(&v, p, 4u);
+    return v;
+#endif
+}
+
+static inline float hle_le_rdf32(const uint8_t *p) {
+    uint32_t u = hle_le_rd32(p);
+    float f;
+    memcpy(&f, &u, 4u);
+    return f;
+}
+
+static inline void hle_le_wr32(uint8_t *p, uint32_t v) {
+#if defined(__lv2ppu__) || defined(__powerpc64__) || defined(__powerpc__)
+    __asm__ ("stwbrx %0, 0, %1" : : "r"(v), "r"(p) : "memory");
+#else
+    memcpy(p, &v, 4u);
+#endif
+}
+
+static inline void hle_le_wrf32(uint8_t *p, float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4u);
+    hle_le_wr32(p, u);
+}
+
+/* v53: Lazy per-mesh bone matrix cache (pre-bakes bind_orig into translation) */
+static float    g_55fb50_bmat[256][12];
+static uint32_t g_55fb50_bgen[256];
+static uint32_t g_55fb50_cur_gen = 0u;
+
+static inline const float *hle_55fb50_get_bone(uint32_t bid, uint32_t bind_orig, uint32_t bones) {
+    float *m = g_55fb50_bmat[bid];
+    if (__builtin_expect(g_55fb50_bgen[bid] != g_55fb50_cur_gen, 0)) {
+        uint32_t bp = bind_orig + bid * 12u;
+        uint32_t bm = bones + bid * 0x50u;
+        float bx  = rt_fast_rdf32(bp + 0x00u);
+        float by  = rt_fast_rdf32(bp + 0x04u);
+        float bz  = rt_fast_rdf32(bp + 0x08u);
+        float tx  = rt_fast_rdf32(bm + 0x00u);
+        float ty  = rt_fast_rdf32(bm + 0x04u);
+        float tz  = rt_fast_rdf32(bm + 0x08u);
+        float m00 = rt_fast_rdf32(bm + 0x10u), m01 = rt_fast_rdf32(bm + 0x14u), m02 = rt_fast_rdf32(bm + 0x18u);
+        float m10 = rt_fast_rdf32(bm + 0x1Cu), m11 = rt_fast_rdf32(bm + 0x20u), m12 = rt_fast_rdf32(bm + 0x24u);
+        float m20 = rt_fast_rdf32(bm + 0x28u), m21 = rt_fast_rdf32(bm + 0x2Cu), m22 = rt_fast_rdf32(bm + 0x30u);
+        m[0]  = m00; m[1]  = m01; m[2]  = m02;
+        m[3]  = m10; m[4]  = m11; m[5]  = m12;
+        m[6]  = m20; m[7]  = m21; m[8]  = m22;
+        m[9]  = tx - (bx * m00 + by * m01 + bz * m02);
+        m[10] = ty - (bx * m10 + by * m11 + bz * m12);
+        m[11] = tz - (bx * m20 + by * m21 + bz * m22);
+        g_55fb50_bgen[bid] = g_55fb50_cur_gen;
+    }
+    return m;
+}
+
 static void hle_0055FB50(Ctx *c) {
     uint32_t orig_esp  = c->r[4];
     uint32_t saved_ebx = c->r[3];
@@ -8633,7 +8706,7 @@ static void hle_0055FB50(Ctx *c) {
     static uint32_t g_hle_55FB50_rigid_hits = 0u;
     if (use_rigid && g_hle_55FB50_rigid_hits == 0u) {
         g_hle_55FB50_rigid_hits = 1u;
-        igi2_logf("HLE", "0x0055FB50 rigid=1 enter (v48, nv=%d mesh=0x%08X)", (int)nverts, mesh_ptr);
+        igi2_logf("HLE", "0x0055FB50 rigid=1 enter (v53, nv=%d mesh=0x%08X)", (int)nverts, mesh_ptr);
     }
 
     uint32_t call_sp     = (orig_esp - 0x40u) & ~0xFu;
@@ -8658,6 +8731,7 @@ static void hle_0055FB50(Ctx *c) {
 
     uint32_t out_vb     = rt_fast_rd32(slot_vb_ptr);
     uint32_t out_handle = rt_fast_rd32(slot_handle);
+    uint32_t used_fast  = 0u;
 
     if (nverts > 0 && out_vb != 0u) {
         uint32_t geom      = rt_fast_rd32(mesh_ptr + 0x18u);
@@ -8665,86 +8739,162 @@ static void hle_0055FB50(Ctx *c) {
         uint32_t bind_orig = rt_fast_rd32(geom + 0x08u);
         uint32_t bones     = rt_fast_rd32(skel_ptr + 0x13Cu);
 
+        if (++g_55fb50_cur_gen == 0u) {
+            memset(g_55fb50_bgen, 0, sizeof(g_55fb50_bgen));
+            g_55fb50_cur_gen = 1u;
+        }
+
+        uint32_t nv_u = (uint32_t)nverts;
         if (use_rigid) {
-            uint32_t dst = out_vb;
-            uint32_t sv  = src_verts;
-            for (int32_t i = 0; i < nverts; i++, sv += 0x28u, dst += 0x20u) {
-                uint32_t bid = rt_fast_rd32(sv + 0x20u) & 0xFFu;
-                uint32_t bp  = bind_orig + bid * 12u;
-                uint32_t bm  = bones + bid * 0x50u;
-                float dx = rt_fast_rdf32(sv + 0x00u) - rt_fast_rdf32(bp + 0x00u);
-                float dy = rt_fast_rdf32(sv + 0x04u) - rt_fast_rdf32(bp + 0x04u);
-                float dz = rt_fast_rdf32(sv + 0x08u) - rt_fast_rdf32(bp + 0x08u);
+            const uint8_t *sv_p  = hle_try_page_ptr(src_verts, nv_u * 0x28u);
+            uint8_t       *dst_p = hle_try_page_ptr(out_vb,    nv_u * 0x20u);
+            if (__builtin_expect(sv_p != NULL && dst_p != NULL, 1)) {
+                used_fast = 1u;
+                for (int32_t i = 0; i < nverts; i++, sv_p += 0x28u, dst_p += 0x20u) {
+                    uint32_t bid = hle_le_rd32(sv_p + 0x20u) & 0xFFu;
+                    const float *m = hle_55fb50_get_bone(bid, bind_orig, bones);
+                    float vx = hle_le_rdf32(sv_p + 0x00u);
+                    float vy = hle_le_rdf32(sv_p + 0x04u);
+                    float vz = hle_le_rdf32(sv_p + 0x08u);
+                    hle_le_wrf32(dst_p + 0x00u, vx * m[0] + vy * m[1] + vz * m[2] + m[9]);
+                    hle_le_wrf32(dst_p + 0x04u, vx * m[3] + vy * m[4] + vz * m[5] + m[10]);
+                    hle_le_wrf32(dst_p + 0x08u, vx * m[6] + vy * m[7] + vz * m[8] + m[11]);
 
-                float m00 = rt_fast_rdf32(bm + 0x10u), m01 = rt_fast_rdf32(bm + 0x14u), m02 = rt_fast_rdf32(bm + 0x18u);
-                float m10 = rt_fast_rdf32(bm + 0x1Cu), m11 = rt_fast_rdf32(bm + 0x20u), m12 = rt_fast_rdf32(bm + 0x24u);
-                float m20 = rt_fast_rdf32(bm + 0x28u), m21 = rt_fast_rdf32(bm + 0x2Cu), m22 = rt_fast_rdf32(bm + 0x30u);
+                    float nx = hle_le_rdf32(sv_p + 0x0Cu);
+                    float ny = hle_le_rdf32(sv_p + 0x10u);
+                    float nz = hle_le_rdf32(sv_p + 0x14u);
+                    hle_le_wrf32(dst_p + 0x0Cu, nx * m[0] + ny * m[1] + nz * m[2]);
+                    hle_le_wrf32(dst_p + 0x10u, nx * m[3] + ny * m[4] + nz * m[5]);
+                    hle_le_wrf32(dst_p + 0x14u, nx * m[6] + ny * m[7] + nz * m[8]);
 
-                rt_fast_wrf32(dst + 0x00u, dx * m00 + dy * m01 + dz * m02 + rt_fast_rdf32(bm + 0x00u));
-                rt_fast_wrf32(dst + 0x04u, dx * m10 + dy * m11 + dz * m12 + rt_fast_rdf32(bm + 0x04u));
-                rt_fast_wrf32(dst + 0x08u, dx * m20 + dy * m21 + dz * m22 + rt_fast_rdf32(bm + 0x08u));
+                    hle_le_wr32(dst_p + 0x18u, hle_le_rd32(sv_p + 0x18u));
+                    hle_le_wr32(dst_p + 0x1Cu, hle_le_rd32(sv_p + 0x1Cu));
+                }
+            } else {
+                uint32_t dst = out_vb;
+                uint32_t sv  = src_verts;
+                for (int32_t i = 0; i < nverts; i++, sv += 0x28u, dst += 0x20u) {
+                    uint32_t bid = rt_fast_rd32(sv + 0x20u) & 0xFFu;
+                    const float *m = hle_55fb50_get_bone(bid, bind_orig, bones);
+                    float vx = rt_fast_rdf32(sv + 0x00u);
+                    float vy = rt_fast_rdf32(sv + 0x04u);
+                    float vz = rt_fast_rdf32(sv + 0x08u);
+                    rt_fast_wrf32(dst + 0x00u, vx * m[0] + vy * m[1] + vz * m[2] + m[9]);
+                    rt_fast_wrf32(dst + 0x04u, vx * m[3] + vy * m[4] + vz * m[5] + m[10]);
+                    rt_fast_wrf32(dst + 0x08u, vx * m[6] + vy * m[7] + vz * m[8] + m[11]);
 
-                float nx = rt_fast_rdf32(sv + 0x0Cu);
-                float ny = rt_fast_rdf32(sv + 0x10u);
-                float nz = rt_fast_rdf32(sv + 0x14u);
-                rt_fast_wrf32(dst + 0x0Cu, nx * m00 + ny * m01 + nz * m02);
-                rt_fast_wrf32(dst + 0x10u, nx * m10 + ny * m11 + nz * m12);
-                rt_fast_wrf32(dst + 0x14u, nx * m20 + ny * m21 + nz * m22);
+                    float nx = rt_fast_rdf32(sv + 0x0Cu);
+                    float ny = rt_fast_rdf32(sv + 0x10u);
+                    float nz = rt_fast_rdf32(sv + 0x14u);
+                    rt_fast_wrf32(dst + 0x0Cu, nx * m[0] + ny * m[1] + nz * m[2]);
+                    rt_fast_wrf32(dst + 0x10u, nx * m[3] + ny * m[4] + nz * m[5]);
+                    rt_fast_wrf32(dst + 0x14u, nx * m[6] + ny * m[7] + nz * m[8]);
 
-                rt_fast_wr32(dst + 0x18u, rt_fast_rd32(sv + 0x18u));
-                rt_fast_wr32(dst + 0x1Cu, rt_fast_rd32(sv + 0x1Cu));
+                    rt_fast_wr32(dst + 0x18u, rt_fast_rd32(sv + 0x18u));
+                    rt_fast_wr32(dst + 0x1Cu, rt_fast_rd32(sv + 0x1Cu));
+                }
             }
         } else {
             uint32_t counts_arr = rt_fast_rd32(geom + 0x0Cu);
             uint32_t colors_arr = rt_fast_rd32(skel_ptr + 0x188u);
             float    w_scale    = rt_fast_rdf32(0x006A6ABCu);
             float    c_one      = rt_fast_rdf32(0x006A6AA8u);
-            uint32_t dst        = out_vb;
-            uint32_t sv         = src_verts;
-            for (int32_t i = 0; i < nverts; i++, sv += 0x28u, dst += 0x24u) {
-                uint32_t cword     = rt_fast_rd32(counts_arr + ((uint32_t)i >> 4) * 4u);
-                uint32_t last_bone = (cword >> (((uint32_t)i & 15u) * 2u)) & 3u;
-                uint32_t bids      = rt_fast_rd32(sv + 0x20u);
-                uint32_t wts       = rt_fast_rd32(sv + 0x24u);
-                float    vx        = rt_fast_rdf32(sv + 0x00u);
-                float    vy        = rt_fast_rdf32(sv + 0x04u);
-                float    vz        = rt_fast_rdf32(sv + 0x08u);
+            uint32_t cnt_bytes  = ((nv_u + 15u) >> 4) * 4u;
+            const uint8_t *sv_p  = hle_try_page_ptr(src_verts,  nv_u * 0x28u);
+            uint8_t       *dst_p = hle_try_page_ptr(out_vb,     nv_u * 0x24u);
+            const uint8_t *cnt_p = hle_try_page_ptr(counts_arr, cnt_bytes);
+            const uint8_t *col_p = hle_try_page_ptr(colors_arr, nv_u * 4u);
+            if (__builtin_expect(sv_p != NULL && dst_p != NULL && cnt_p != NULL && col_p != NULL, 1)) {
+                used_fast = 1u;
+                uint32_t cword = 0u;
+                for (int32_t i = 0; i < nverts; i++, sv_p += 0x28u, dst_p += 0x24u, col_p += 4u) {
+                    if (((uint32_t)i & 15u) == 0u) {
+                        cword = hle_le_rd32(cnt_p + ((uint32_t)i >> 4) * 4u);
+                    }
+                    uint32_t last_bone = (cword >> (((uint32_t)i & 15u) * 2u)) & 3u;
+                    uint32_t bids      = hle_le_rd32(sv_p + 0x20u);
+                    float    vx        = hle_le_rdf32(sv_p + 0x00u);
+                    float    vy        = hle_le_rdf32(sv_p + 0x04u);
+                    float    vz        = hle_le_rdf32(sv_p + 0x08u);
+                    const float *m0    = hle_55fb50_get_bone(bids & 0xFFu, bind_orig, bones);
 
-                float ox = 0.0f, oy = 0.0f, oz = 0.0f;
-                float w_sum = 0.0f;
-                for (uint32_t b = 0u; b <= last_bone; b++) {
-                    uint32_t sh  = b * 8u;
-                    uint32_t bid = (bids >> sh) & 0xFFu;
-                    float    w   = (b == last_bone) ? (c_one - w_sum) : ((float)((wts >> sh) & 0xFFu) * w_scale);
-                    w_sum += w;
-                    uint32_t bp = bind_orig + bid * 12u;
-                    uint32_t bm = bones + bid * 0x50u;
-                    float dx = vx - rt_fast_rdf32(bp + 0x00u);
-                    float dy = vy - rt_fast_rdf32(bp + 0x04u);
-                    float dz = vz - rt_fast_rdf32(bp + 0x08u);
-                    float tx = dx * rt_fast_rdf32(bm + 0x10u) + dy * rt_fast_rdf32(bm + 0x14u) + dz * rt_fast_rdf32(bm + 0x18u) + rt_fast_rdf32(bm + 0x00u);
-                    float ty = dx * rt_fast_rdf32(bm + 0x1Cu) + dy * rt_fast_rdf32(bm + 0x20u) + dz * rt_fast_rdf32(bm + 0x24u) + rt_fast_rdf32(bm + 0x04u);
-                    float tz = dx * rt_fast_rdf32(bm + 0x28u) + dy * rt_fast_rdf32(bm + 0x2Cu) + dz * rt_fast_rdf32(bm + 0x30u) + rt_fast_rdf32(bm + 0x08u);
-                    ox += tx * w;
-                    oy += ty * w;
-                    oz += tz * w;
+                    if (__builtin_expect(last_bone == 0u, 1)) {
+                        hle_le_wrf32(dst_p + 0x00u, vx * m0[0] + vy * m0[1] + vz * m0[2] + m0[9]);
+                        hle_le_wrf32(dst_p + 0x04u, vx * m0[3] + vy * m0[4] + vz * m0[5] + m0[10]);
+                        hle_le_wrf32(dst_p + 0x08u, vx * m0[6] + vy * m0[7] + vz * m0[8] + m0[11]);
+                    } else {
+                        uint32_t wts = hle_le_rd32(sv_p + 0x24u);
+                        float w0 = (float)(wts & 0xFFu) * w_scale;
+                        float ox = (vx * m0[0] + vy * m0[1] + vz * m0[2] + m0[9])  * w0;
+                        float oy = (vx * m0[3] + vy * m0[4] + vz * m0[5] + m0[10]) * w0;
+                        float oz = (vx * m0[6] + vy * m0[7] + vz * m0[8] + m0[11]) * w0;
+                        float w_sum = w0;
+                        for (uint32_t b = 1u; b <= last_bone; b++) {
+                            uint32_t sh  = b * 8u;
+                            uint32_t bid = (bids >> sh) & 0xFFu;
+                            float    w   = (b == last_bone) ? (c_one - w_sum) : ((float)((wts >> sh) & 0xFFu) * w_scale);
+                            w_sum += w;
+                            const float *mb = hle_55fb50_get_bone(bid, bind_orig, bones);
+                            ox += (vx * mb[0] + vy * mb[1] + vz * mb[2] + mb[9])  * w;
+                            oy += (vx * mb[3] + vy * mb[4] + vz * mb[5] + mb[10]) * w;
+                            oz += (vx * mb[6] + vy * mb[7] + vz * mb[8] + mb[11]) * w;
+                        }
+                        hle_le_wrf32(dst_p + 0x00u, ox);
+                        hle_le_wrf32(dst_p + 0x04u, oy);
+                        hle_le_wrf32(dst_p + 0x08u, oz);
+                    }
+
+                    float nx = hle_le_rdf32(sv_p + 0x0Cu);
+                    float ny = hle_le_rdf32(sv_p + 0x10u);
+                    float nz = hle_le_rdf32(sv_p + 0x14u);
+                    hle_le_wrf32(dst_p + 0x0Cu, nx * m0[0] + ny * m0[1] + nz * m0[2]);
+                    hle_le_wrf32(dst_p + 0x10u, nx * m0[3] + ny * m0[4] + nz * m0[5]);
+                    hle_le_wrf32(dst_p + 0x14u, nx * m0[6] + ny * m0[7] + nz * m0[8]);
+
+                    hle_le_wr32(dst_p + 0x18u, hle_le_rd32(col_p));
+                    hle_le_wr32(dst_p + 0x1Cu, hle_le_rd32(sv_p + 0x18u));
+                    hle_le_wr32(dst_p + 0x20u, hle_le_rd32(sv_p + 0x1Cu));
                 }
-                rt_fast_wrf32(dst + 0x00u, ox);
-                rt_fast_wrf32(dst + 0x04u, oy);
-                rt_fast_wrf32(dst + 0x08u, oz);
+            } else {
+                uint32_t dst = out_vb;
+                uint32_t sv  = src_verts;
+                for (int32_t i = 0; i < nverts; i++, sv += 0x28u, dst += 0x24u) {
+                    uint32_t cword     = rt_fast_rd32(counts_arr + ((uint32_t)i >> 4) * 4u);
+                    uint32_t last_bone = (cword >> (((uint32_t)i & 15u) * 2u)) & 3u;
+                    uint32_t bids      = rt_fast_rd32(sv + 0x20u);
+                    uint32_t wts       = rt_fast_rd32(sv + 0x24u);
+                    float    vx        = rt_fast_rdf32(sv + 0x00u);
+                    float    vy        = rt_fast_rdf32(sv + 0x04u);
+                    float    vz        = rt_fast_rdf32(sv + 0x08u);
+                    const float *m0    = hle_55fb50_get_bone(bids & 0xFFu, bind_orig, bones);
 
-                uint32_t b0 = bids & 0xFFu;
-                uint32_t bm0 = bones + b0 * 0x50u;
-                float nx = rt_fast_rdf32(sv + 0x0Cu);
-                float ny = rt_fast_rdf32(sv + 0x10u);
-                float nz = rt_fast_rdf32(sv + 0x14u);
-                rt_fast_wrf32(dst + 0x0Cu, nx * rt_fast_rdf32(bm0 + 0x10u) + ny * rt_fast_rdf32(bm0 + 0x14u) + nz * rt_fast_rdf32(bm0 + 0x18u));
-                rt_fast_wrf32(dst + 0x10u, nx * rt_fast_rdf32(bm0 + 0x1Cu) + ny * rt_fast_rdf32(bm0 + 0x20u) + nz * rt_fast_rdf32(bm0 + 0x24u));
-                rt_fast_wrf32(dst + 0x14u, nx * rt_fast_rdf32(bm0 + 0x28u) + ny * rt_fast_rdf32(bm0 + 0x2Cu) + nz * rt_fast_rdf32(bm0 + 0x30u));
+                    float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+                    float w_sum = 0.0f;
+                    for (uint32_t b = 0u; b <= last_bone; b++) {
+                        uint32_t sh  = b * 8u;
+                        uint32_t bid = (bids >> sh) & 0xFFu;
+                        float    w   = (b == last_bone) ? (c_one - w_sum) : ((float)((wts >> sh) & 0xFFu) * w_scale);
+                        w_sum += w;
+                        const float *mb = hle_55fb50_get_bone(bid, bind_orig, bones);
+                        ox += (vx * mb[0] + vy * mb[1] + vz * mb[2] + mb[9])  * w;
+                        oy += (vx * mb[3] + vy * mb[4] + vz * mb[5] + mb[10]) * w;
+                        oz += (vx * mb[6] + vy * mb[7] + vz * mb[8] + mb[11]) * w;
+                    }
+                    rt_fast_wrf32(dst + 0x00u, ox);
+                    rt_fast_wrf32(dst + 0x04u, oy);
+                    rt_fast_wrf32(dst + 0x08u, oz);
 
-                rt_fast_wr32(dst + 0x18u, rt_fast_rd32(colors_arr + (uint32_t)i * 4u));
-                rt_fast_wr32(dst + 0x1Cu, rt_fast_rd32(sv + 0x18u));
-                rt_fast_wr32(dst + 0x20u, rt_fast_rd32(sv + 0x1Cu));
+                    float nx = rt_fast_rdf32(sv + 0x0Cu);
+                    float ny = rt_fast_rdf32(sv + 0x10u);
+                    float nz = rt_fast_rdf32(sv + 0x14u);
+                    rt_fast_wrf32(dst + 0x0Cu, nx * m0[0] + ny * m0[1] + nz * m0[2]);
+                    rt_fast_wrf32(dst + 0x10u, nx * m0[3] + ny * m0[4] + nz * m0[5]);
+                    rt_fast_wrf32(dst + 0x14u, nx * m0[6] + ny * m0[7] + nz * m0[8]);
+
+                    rt_fast_wr32(dst + 0x18u, rt_fast_rd32(colors_arr + (uint32_t)i * 4u));
+                    rt_fast_wr32(dst + 0x1Cu, rt_fast_rd32(sv + 0x18u));
+                    rt_fast_wr32(dst + 0x20u, rt_fast_rd32(sv + 0x1Cu));
+                }
             }
         }
     }
@@ -8759,7 +8909,8 @@ static void hle_0055FB50(Ctx *c) {
     }
 
     if (g_hle_55FB50_hits == 0u)
-        igi2_logf("HLE", "0x0055FB50 native C character skinning active! (v51, nv=%d rigid=%u vb=0x%08X)", (int)nverts, use_rigid, out_vb);
+        igi2_logf("HLE", "0x0055FB50 native C character skinning active! (v53, nv=%d rigid=%u fast=%u vb=0x%08X)",
+                  (int)nverts, use_rigid, used_fast, out_vb);
     g_hle_55FB50_hits++;
 
     c->r[0] = out_handle;
