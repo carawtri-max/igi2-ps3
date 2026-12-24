@@ -1686,8 +1686,8 @@ static void hle_005AB030(Ctx *c) {
 
             float sort_z = (pz * fz + py * fy + px * fx) + base_dot;
 
-            /* v59 Option B: Cull distant billboards/foliage (>55m) and thin mid-range (>25m) by 50% */
-            if (sort_z > 55.0f || (sort_z > 25.0f && (i & 1))) continue;
+            /* v60 Option B: Unit-independent 50% foliage/billboard thinning */
+            if (i & 1) continue;
 
             uint32_t sort_ent = ebx_list + 8u + edx_cnt * 12u;
             edx_cnt++;
@@ -4404,13 +4404,20 @@ static inline uint32_t hle_sphere_cull_core(Ctx *c, uint32_t sp, uint32_t obj, u
     float cy = hle_rd_f32(0x08624ECCu) * wx + hle_rd_f32(0x08624ED0u) * wy + hle_rd_f32(0x08624ED4u) * wz;
     float cz = hle_rd_f32(0x08624ED8u) * wx + hle_rd_f32(0x08624EDCu) * wy + hle_rd_f32(0x08624EE0u) * wz;
 
-    /* v59 Option B: Engine-level angular/distance cull for distant small/medium static props
-     * Skips entire mesh/LOD/D3D8/RSX pipeline before draw submission.
-     * Guards: !is_580aa0 (never culls enemies/actors), f74 != 0, radius < 14m (never culls buildings/terrain/skybox),
-     * dist > 40m (never culls anything close/medium range). */
-    if (!is_580aa0 && f74 != 0u && radius > 0.0f && radius < 14.0f) {
+    /* v60 Option B: Unit-independent angular screen-size cull for distant static props.
+     * radius/dist < 0.055 (~9.5% of screen height) works regardless of IGI 2 world units.
+     * Guards: !is_580aa0 (never culls enemies/actors), f74 != 0, radius > 0. */
+    if (!is_580aa0 && f74 != 0u && radius > 0.0f) {
         float dist2 = cx * cx + cy * cy + cz * cz;
-        if (dist2 > 1600.0f && (radius * radius) < (dist2 * 0.003025f)) {
+        int do_cull = (dist2 > 0.0001f && (radius * radius) < (dist2 * 0.003025f));
+        static uint32_t s_cull_log = 0u;
+        if (__builtin_expect(s_cull_log < 8u && dist2 > 0.0001f, 0)) {
+            s_cull_log++;
+            igi2_logf("CULL", "#%u %s r=%.2f d=%.2f ratio=%.4f",
+                      (unsigned)s_cull_log, do_cull ? "SKIP" : "KEEP",
+                      (double)radius, (double)sqrtf(dist2), (double)(radius / sqrtf(dist2)));
+        }
+        if (do_cull) {
             if (out_va) rt_fast_wr32(out_va, 1u);
             return 1u;
         }
