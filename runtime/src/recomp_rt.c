@@ -174,6 +174,12 @@ typedef struct ProfFrame {
     uint64_t child_tb;
 } ProfFrame;
 
+/* v58: Disable runtime profiler in release builds for zero branch overhead on hot loops */
+#ifndef IGI2_ENABLE_PROF
+#define IGI2_ENABLE_PROF 0
+#endif
+
+#if IGI2_ENABLE_PROF
 int              igi2_prof_active = 0;
 #define g_prof_active igi2_prof_active
 static uint32_t  g_prof_reports = 0;
@@ -394,6 +400,25 @@ static void prof_on_present(void) {
         g_prof_active = 1;
     }
 }
+#else
+int igi2_prof_active = 0;
+#define g_prof_active 0
+static inline int prof_push(uint32_t key, const char *label) {
+    (void)key; (void)label;
+    return -1;
+}
+static inline void prof_pop(int sp) {
+    (void)sp;
+}
+int igi2_prof_enter_fn(uint32_t va) {
+    (void)va;
+    return -1;
+}
+void igi2_prof_exit_fn(int sp) {
+    (void)sp;
+}
+static inline void prof_on_present(void) {}
+#endif
 
 /* Flat base pointer symbol expected by recomp.h (unused when sparse macros are active) */
 uint8_t *g_mem = NULL;
@@ -1055,52 +1080,58 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
                              const GuestFunc **ic) {
     /* Ultra-fast gameplay hot path (post-BeginScene): zero boot-debug branches */
     if (__builtin_expect(g_seen_begin_scene, 1)) {
-        /* v54: Check inline cache FIRST (HLE targets never populate *ic, skips 37 branches on ~10k icalls/f) */
+        /* v54: Check inline cache FIRST (HLE targets never populate *ic, skips branches on ~10k icalls/f) */
         if (__builtin_expect(!g_prof_active && ic && *ic && (*ic)->addr == target && (*ic)->fast, 1)) {
             return (*ic)->fast(c, esp, ecx, eax);
         }
-        if (__builtin_expect(target == 0x00579490u || target == 0x0057A660u || target == 0x005AB030u || target == 0x005BAD60u || target == 0x00588050u || target == 0x005BC940u || target == 0x005BB910u || target == 0x005BAFC0u || target == 0x005F9950u || target == 0x005921F0u || target == 0x005F9860u || target == 0x005F95F0u || target == 0x005F61D0u || target == 0x005FC1A0u || target == 0x005F71E0u || target == 0x005F8790u || target == 0x00591780u || target == 0x005E6FE0u || target == 0x005830D0u || target == 0x00580AA0u || target == 0x00509850u || target == 0x0059E0B0u || target == 0x00468D90u || target == 0x004E0A60u || target == 0x005351B0u || target == 0x0058E380u || target == 0x005FDF50u || target == 0x005CD2D0u || target == 0x004F6280u || target == 0x0058E5B0u || target == 0x004EEF00u || target == 0x004C3EE0u || target == 0x0055A790u || target == 0x0055A810u || target == 0x00564B30u || target == 0x005A9520u || target == 0x0055FB50u, 0)) {
+        /* v58: Direct D3D8 COM fast-path BEFORE HLE switch (skips 37 compares on ~17,500 D3D8 calls/f!) */
+        if (__builtin_expect(!g_prof_active && (target & 0xFFF00000u) == 0x7F100000u, 1)) {
             c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax;
-            int psp = g_prof_active ? prof_push(target, NULL) : -1;
-            if (target == 0x00579490u)      hle_00579490(c);
-            else if (target == 0x0057A660u) { hle_0057A660_inner(c, c->r[7]); c->r[4] += 4u; }
-            else if (target == 0x005AB030u) hle_005AB030(c);
-            else if (target == 0x005BAD60u) hle_005BAD60(c);
-            else if (target == 0x00588050u) hle_00588050(c);
-            else if (target == 0x005BC940u) hle_005BC940(c);
-            else if (target == 0x005BB910u) hle_005BB910(c);
-            else if (target == 0x005BAFC0u) hle_005BAFC0(c);
-            else if (target == 0x005F9950u) hle_005F9950(c);
-            else if (target == 0x005921F0u) hle_005921F0(c);
-            else if (target == 0x005F9860u) hle_005F9860(c);
-            else if (target == 0x005F95F0u) hle_005F95F0(c);
-            else if (target == 0x005F61D0u) hle_005F61D0(c);
-            else if (target == 0x005FC1A0u) hle_005FC1A0(c);
-            else if (target == 0x005F71E0u) hle_005F71E0(c);
-            else if (target == 0x005F8790u) hle_005F8790(c);
-            else if (target == 0x00591780u) hle_00591780(c);
-            else if (target == 0x005E6FE0u) hle_005E6FE0(c);
-            else if (target == 0x005830D0u) hle_005830D0(c);
-            else if (target == 0x00580AA0u) hle_00580AA0(c);
-            else if (target == 0x00509850u) hle_00509850(c);
-            else if (target == 0x0059E0B0u) hle_0059E0B0(c);
-            else if (target == 0x00468D90u) hle_00468D90(c);
-            else if (target == 0x004E0A60u) hle_004E0A60(c);
-            else if (target == 0x005351B0u) hle_005351B0(c);
-            else if (target == 0x0058E380u) hle_0058E380(c);
-            else if (target == 0x005FDF50u) hle_005FDF50(c);
-            else if (target == 0x005CD2D0u) hle_005CD2D0(c);
-            else if (target == 0x004F6280u) hle_004F6280(c);
-            else if (target == 0x0058E5B0u) hle_0058E5B0(c);
-            else if (target == 0x004EEF00u) hle_004EEF00(c);
-            else if (target == 0x004C3EE0u) hle_004C3EE0(c);
-            else if (target == 0x0055A790u) hle_0055A790(c);
-            else if (target == 0x0055A810u) hle_0055A810(c);
-            else if (target == 0x00564B30u) hle_00564B30(c);
-            else if (target == 0x005A9520u) hle_005A9520(c);
-            else                            hle_0055FB50(c);
-            if (psp >= 0) prof_pop(psp);
+            d3d8_com_dispatch(target, &c->r[4], &c->r[0]);
             return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+        }
+        /* v58: Range-gated binary-searchable switch for 37 active HLE targets */
+        if (__builtin_expect(target >= 0x00468D90u && target <= 0x005FDF50u, 0)) {
+            switch (target) {
+                case 0x00579490u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_00579490(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x0057A660u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_0057A660_inner(c, c->r[7]); c->r[4] += 4u; if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005AB030u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005AB030(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005BAD60u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005BAD60(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x00588050u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_00588050(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005BC940u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005BC940(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005BB910u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005BB910(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005BAFC0u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005BAFC0(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005F9950u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005F9950(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005921F0u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005921F0(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005F9860u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005F9860(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005F95F0u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005F95F0(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005F61D0u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005F61D0(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005FC1A0u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005FC1A0(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005F71E0u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005F71E0(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005F8790u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005F8790(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x00591780u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_00591780(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005E6FE0u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005E6FE0(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005830D0u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005830D0(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x00580AA0u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_00580AA0(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x00509850u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_00509850(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x0059E0B0u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_0059E0B0(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x00468D90u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_00468D90(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x004E0A60u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_004E0A60(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005351B0u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005351B0(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x0058E380u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_0058E380(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005FDF50u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005FDF50(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005CD2D0u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005CD2D0(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x004F6280u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_004F6280(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x0058E5B0u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_0058E5B0(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x004EEF00u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_004EEF00(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x004C3EE0u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_004C3EE0(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x0055A790u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_0055A790(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x0055A810u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_0055A810(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x00564B30u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_00564B30(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x005A9520u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_005A9520(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                case 0x0055FB50u: c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax; { int psp = g_prof_active ? prof_push(target, NULL) : -1; hle_0055FB50(c); if (psp >= 0) prof_pop(psp); } return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+                default: break;
+            }
         }
         if (__builtin_expect(!g_prof_active, 1)) {
             if (__builtin_expect(ic && *ic && (*ic)->addr == target && (*ic)->fast, 1)) {

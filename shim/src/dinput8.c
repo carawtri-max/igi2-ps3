@@ -6,7 +6,7 @@
  *   - Keyboard (GUID_SysKeyboard): immediate 256-byte DIK state + buffered GetDeviceData
  *   - Mouse    (GUID_SysMouse):    DIMOUSESTATE (16B) & DIMOUSESTATE2 (20B) + buffered events
  *   - Full DualShock 3 -> WASD + Mouse Aim + Weapon/Action fallback alongside USB KBM
- *   - v53: Real ps3_get_ticks_ms() dwTimeStamp + capped [DI8] fire press/release diagnostic trace
+ *   - v58: Clean release build with real ps3_get_ticks_ms() dwTimeStamp
  */
 
 #include "recomp.h"
@@ -15,7 +15,6 @@
 
 extern uint32_t guest_virt_alloc(uint32_t size);
 extern uint32_t ps3_get_ticks_ms(void);
-extern void     igi2_logf(const char *tag, const char *fmt, ...);
 
 /* ---- Synthetic COM Thunk VA Range (0x7F200000 .. 0x7F2FFFFF) ---- */
 #define DI8_THUNK_BASE  0x7F200000u
@@ -108,10 +107,6 @@ static uint8_t   g_mouse_btn_hw[8];
 static uint8_t   g_mouse_btn_ds3[8];
 static uint32_t  g_seq = 1;
 
-/* v53: Capped diagnostic log counter for stuck-fire investigation */
-static uint32_t  g_di8_diag_cnt = 0;
-static uint8_t   g_di8_last_state_btn0 = 0;
-
 static DI8Event  g_kb_ring[DI8_RING_CAP];
 static uint32_t  g_kb_head = 0, g_kb_tail = 0;
 static DI8Event  g_ms_ring[DI8_RING_CAP];
@@ -151,10 +146,6 @@ void dinput8_set_mouse_button(int btn_idx, int down) {
     if (g_mouse_btn_hw[btn_idx] != v) {
         g_mouse_btn_hw[btn_idx] = v;
         ring_push(g_ms_ring, &g_ms_head, &g_ms_tail, (uint32_t)(12 + btn_idx), (uint32_t)v);
-        if (btn_idx == 0 && g_di8_diag_cnt < 30u) {
-            g_di8_diag_cnt++;
-            igi2_logf("DI8", "HW_BTN0 -> 0x%02X (ts=%u)", (unsigned)v, (unsigned)ps3_get_ticks_ms());
-        }
     }
 }
 
@@ -194,10 +185,6 @@ void dinput8_update_ds3(float lx, float ly, float rx, float ry, uint32_t buttons
     if (g_mouse_btn_ds3[0] != fire) {
         g_mouse_btn_ds3[0] = fire;
         ring_push(g_ms_ring, &g_ms_head, &g_ms_tail, 12u, (uint32_t)fire);
-        if (g_di8_diag_cnt < 30u) {
-            g_di8_diag_cnt++;
-            igi2_logf("DI8", "DS3_R2 -> 0x%02X (ts=%u)", (unsigned)fire, (unsigned)ps3_get_ticks_ms());
-        }
     }
     if (g_mouse_btn_ds3[1] != aim) {
         g_mouse_btn_ds3[1] = aim;
@@ -323,15 +310,6 @@ static uint32_t dispatch_dev(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
                     uint32_t nb = (a1 >= 20u) ? 8u : 4u;
                     for (uint32_t i = 0; i < nb; i++)
                         WR8(a2 + 12u + i, g_mouse_btn_hw[i] | g_mouse_btn_ds3[i]);
-                    uint8_t b0 = g_mouse_btn_hw[0] | g_mouse_btn_ds3[0];
-                    if (b0 != g_di8_last_state_btn0) {
-                        g_di8_last_state_btn0 = b0;
-                        if (g_di8_diag_cnt < 30u) {
-                            g_di8_diag_cnt++;
-                            igi2_logf("DI8", "STATE_MS btn0=0x%02X (hw=0x%02X ds3=0x%02X cb=%u)",
-                                      (unsigned)b0, (unsigned)g_mouse_btn_hw[0], (unsigned)g_mouse_btn_ds3[0], (unsigned)a1);
-                        }
-                    }
                 }
             } else {
                 for (uint32_t i = 0; i < a1; i++) WR8(a2 + i, 0);
@@ -356,11 +334,6 @@ static uint32_t dispatch_dev(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
                     WR32(dst +  8u, ring[cur].dwTimeStamp);
                     WR32(dst + 12u, ring[cur].dwSequence);
                     if (a1 >= 20u) WR32(dst + 16u, 0u);
-                    if (is_ms && ring[cur].dwOfs == 12u && g_di8_diag_cnt < 30u) {
-                        g_di8_diag_cnt++;
-                        igi2_logf("DI8", "DATA_MS ofs=12 data=0x%02X ts=%u flags=0x%X",
-                                  (unsigned)ring[cur].dwData, (unsigned)ring[cur].dwTimeStamp, (unsigned)a4);
-                    }
                 }
                 cur = (cur + 1u) % DI8_RING_CAP;
                 count++;
