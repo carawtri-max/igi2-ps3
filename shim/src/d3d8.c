@@ -2473,10 +2473,86 @@ static uint32_t dispatch_d3d(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
     }
 }
 
+static inline uint32_t d3d8_fast_rd32(uint32_t addr) {
+    uint32_t pg  = addr >> GUEST_PAGE_SHIFT;
+    uint32_t off = addr & GUEST_PAGE_MASK;
+    if (__builtin_expect(pg < GUEST_NUM_PAGES && off <= (GUEST_PAGE_SIZE - 4u), 1)) {
+        const uint8_t *base = g_guest_pages[pg];
+        if (__builtin_expect(base != NULL, 1)) return fast_le32(base + off);
+    }
+    return RD32(addr);
+}
+
 static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
-    uint32_t a1 = RD32(esp +  8u), a2 = RD32(esp + 12u), a3 = RD32(esp + 16u);
-    uint32_t a4 = RD32(esp + 20u), a5 = RD32(esp + 24u), a6 = RD32(esp + 28u);
-    uint32_t a7 = RD32(esp + 32u), a8 = RD32(esp + 36u);
+    /* v54: Ultra-fast paths for the 4 hottest D3D8 calls (~14,000+ calls/frame) — avoid 8x RD32 */
+    if (__builtin_expect(slot == 50u, 0)) { /* SetRenderState(state, val) */
+        *out_pop = 12u;
+        uint32_t s = d3d8_fast_rd32(esp + 8u);
+        uint32_t v = d3d8_fast_rd32(esp + 12u);
+        if (s < D3D8_MAX_RS) {
+            if (g_recording_sb >= 0) {
+                g_sblocks[g_recording_sb].rs[s] = v;
+                g_sblocks[g_recording_sb].rs_mask[s] = 1;
+            } else {
+                g_st.rs[s] = v;
+            }
+        }
+        return D3D_OK;
+    }
+    if (__builtin_expect(slot == 63u, 0)) { /* SetTextureStageState(stage, type, val) */
+        *out_pop = 16u;
+        uint32_t stg = d3d8_fast_rd32(esp + 8u);
+        uint32_t typ = d3d8_fast_rd32(esp + 12u);
+        uint32_t val = d3d8_fast_rd32(esp + 16u);
+        if (stg < D3D8_MAX_STAGES && typ < D3D8_MAX_TSS) {
+            if (g_recording_sb >= 0) {
+                g_sblocks[g_recording_sb].tss[stg][typ] = val;
+                g_sblocks[g_recording_sb].tss_mask[stg][typ] = 1;
+            } else {
+                g_st.tss[stg][typ] = val;
+            }
+        }
+        return D3D_OK;
+    }
+    if (__builtin_expect(slot == 61u, 0)) { /* SetTexture(stage, pTex) */
+        *out_pop = 12u;
+        uint32_t stg = d3d8_fast_rd32(esp + 8u);
+        uint32_t tex = d3d8_fast_rd32(esp + 12u);
+        if (stg < D3D8_MAX_STAGES) {
+            g_st.bound_tex[stg] = tex ? find_tex(tex) : -1;
+        }
+        return D3D_OK;
+    }
+    if (__builtin_expect(slot == 37u, 0)) { /* SetTransform(state, pMatrix) */
+        *out_pop = 12u;
+        uint32_t st_id = d3d8_fast_rd32(esp + 8u);
+        uint32_t mptr  = d3d8_fast_rd32(esp + 12u);
+        if (mptr) {
+            float *dst = NULL;
+            if (st_id == D3DTS_WORLD)           dst = g_st.mat_world;
+            else if (st_id == D3DTS_VIEW)       dst = g_st.mat_view;
+            else if (st_id == D3DTS_PROJECTION) dst = g_st.mat_proj;
+            if (dst) {
+                uint32_t pg  = mptr >> GUEST_PAGE_SHIFT;
+                uint32_t off = mptr & GUEST_PAGE_MASK;
+                if (__builtin_expect(pg < GUEST_NUM_PAGES && off <= (GUEST_PAGE_SIZE - 64u) && g_guest_pages[pg] != NULL, 1)) {
+                    const uint8_t *mp = g_guest_pages[pg] + off;
+                    for (int i = 0; i < 16; i++, mp += 4u) {
+                        uint32_t u = fast_le32(mp);
+                        memcpy(&dst[i], &u, 4u);
+                    }
+                } else {
+                    for (int i = 0; i < 16; i++) dst[i] = rd_f32(mptr + (uint32_t)i * 4u);
+                }
+                g_mvp_dirty = 1;
+            }
+        }
+        return D3D_OK;
+    }
+
+    uint32_t a1 = d3d8_fast_rd32(esp +  8u), a2 = d3d8_fast_rd32(esp + 12u), a3 = d3d8_fast_rd32(esp + 16u);
+    uint32_t a4 = d3d8_fast_rd32(esp + 20u), a5 = d3d8_fast_rd32(esp + 24u), a6 = d3d8_fast_rd32(esp + 28u);
+    uint32_t a7 = d3d8_fast_rd32(esp + 32u), a8 = d3d8_fast_rd32(esp + 36u);
 
     switch (slot) {
         case 0:  *out_pop = 12u; if (a2) WR32(a2, RD32(esp + 4u)); return D3D_OK;
