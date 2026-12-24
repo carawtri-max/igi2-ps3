@@ -8442,7 +8442,28 @@ uint64_t igi2_hle_fast_00564B30(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax
     return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
 }
 
-/* v46: Native C HLE for 0x005A9520 (#3, 4.1-4.4ms self, 920-987 calls/f, water wave height+foam+normal) */
+/* v52: Ultra-fast branchless sinf/cosf for water wave HLE (avoids slow PS3 libm sinf/cosf) */
+static inline float hle_fast_sinf(float x) {
+    const float INV_2PI = 0.15915494309f;
+    const float TWO_PI  = 6.28318530718f;
+    const float PI      = 3.14159265359f;
+    const float B       = 1.27323954474f;   /* 4 / pi */
+    const float C       = -0.40528473457f;  /* -4 / pi^2 */
+    const float P       = 0.225f;
+    /* Range-reduce to [-pi, pi] without libm fmodf */
+    float k = (float)(int32_t)(x * INV_2PI + (x >= 0.0f ? 0.5f : -0.5f));
+    x -= k * TWO_PI;
+    if (x > PI) x -= TWO_PI;
+    else if (x < -PI) x += TWO_PI;
+    float y = B * x + C * x * (x < 0.0f ? -x : x);
+    y = P * (y * (y < 0.0f ? -y : y) - y) + y;
+    return y;
+}
+static inline float hle_fast_cosf(float x) {
+    return hle_fast_sinf(x + 1.57079632679f);
+}
+
+/* v52: Native C HLE for 0x005A9520 (water wave height+foam+normal — fast trig + float norm) */
 static uint32_t g_hle_5A9520_hits = 0u;
 static void hle_005A9520(Ctx *c) {
     uint32_t orig_esp  = c->r[4];
@@ -8484,9 +8505,9 @@ static void hle_005A9520(Ctx *c) {
             float t_ph    = wtime * rt_fast_rdf32(wp + 0x38u);
             float u0      = px * dir_x;
             float v0      = py * dir_y;
-            h0 += sinf((u0 + v0 + base_ph) * freq + t_ph) * amp_d;
-            h1 += sinf((px_d * dir_x + v0 + base_ph) * freq + t_ph) * amp_d;
-            h2 += sinf((u0 + py_d * dir_y + base_ph) * freq + t_ph) * amp_d;
+            h0 += hle_fast_sinf((u0 + v0 + base_ph) * freq + t_ph) * amp_d;
+            h1 += hle_fast_sinf((px_d * dir_x + v0 + base_ph) * freq + t_ph) * amp_d;
+            h2 += hle_fast_sinf((u0 + py_d * dir_y + base_ph) * freq + t_ph) * amp_d;
         }
     }
 
@@ -8518,17 +8539,17 @@ static void hle_005A9520(Ctx *c) {
             float dx0 = px - rcx, dy0 = py - rcy;
             float d0 = sqrtf(dx0 * dx0 + dy0 * dy0);
             if (d0 < rmax && d0 > rmin && d0 > rcut) {
-                h0 += (c_one - cosf((d0 - rmin) * rinv)) * ramp;
+                h0 += (c_one - hle_fast_cosf((d0 - rmin) * rinv)) * ramp;
             }
             float dx1 = px_d - rcx;
             float d1 = sqrtf(dx1 * dx1 + dy0 * dy0);
             if (d1 < rmax && d1 > rmin && d1 > rcut) {
-                h1 += (c_one - cosf((d1 - rmin) * rinv)) * ramp;
+                h1 += (c_one - hle_fast_cosf((d1 - rmin) * rinv)) * ramp;
             }
             float dy2 = py_d - rcy;
             float d2 = sqrtf(dx0 * dx0 + dy2 * dy2);
             if (d2 < rmax && d2 > rmin && d2 > rcut) {
-                h2 += (c_one - cosf((d2 - rmin) * rinv)) * ramp;
+                h2 += (c_one - hle_fast_cosf((d2 - rmin) * rinv)) * ramp;
             }
         }
     }
@@ -8573,19 +8594,19 @@ static void hle_005A9520(Ctx *c) {
     float nx = -(step_d * dh_x);
     float ny = -(step_d * dh_y);
     float nz = step_d * step_d;
-    if (nx != c_zer || ny != c_zer || nz != c_zer) {
-        double c_one_d = rt_fast_rdf64(0x006A6AD0u);
-        double inv_len = c_one_d / sqrt((double)nx * (double)nx + (double)ny * (double)ny + (double)nz * (double)nz);
-        nx = (float)((double)nx * inv_len);
-        ny = (float)((double)ny * inv_len);
-        nz = (float)((double)nz * inv_len);
+    float len2 = nx * nx + ny * ny + nz * nz;
+    if (len2 > 0.0f) {
+        float inv_len = 1.0f / sqrtf(len2);
+        nx *= inv_len;
+        ny *= inv_len;
+        nz *= inv_len;
     }
     rt_fast_wrf32(out_norm_ptr + 0x00u, nx);
     rt_fast_wrf32(out_norm_ptr + 0x04u, ny);
     rt_fast_wrf32(out_norm_ptr + 0x08u, nz);
 
     if (g_hle_5A9520_hits == 0u)
-        igi2_logf("HLE", "0x005A9520 native C water wave evaluator active! (v51)");
+        igi2_logf("HLE", "0x005A9520 fast-trig water wave evaluator active! (v52)");
     g_hle_5A9520_hits++;
 
     c->r[0] = out_norm_ptr;
