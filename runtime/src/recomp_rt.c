@@ -1686,6 +1686,9 @@ static void hle_005AB030(Ctx *c) {
 
             float sort_z = (pz * fz + py * fy + px * fx) + base_dot;
 
+            /* v59 Option B: Cull distant billboards/foliage (>55m) and thin mid-range (>25m) by 50% */
+            if (sort_z > 55.0f || (sort_z > 25.0f && (i & 1))) continue;
+
             uint32_t sort_ent = ebx_list + 8u + edx_cnt * 12u;
             edx_cnt++;
             uint32_t out_ent = 0x07BDD3F8u + ebp_off;
@@ -4400,6 +4403,18 @@ static inline uint32_t hle_sphere_cull_core(Ctx *c, uint32_t sp, uint32_t obj, u
     float cx = hle_rd_f32(0x08624EC0u) * wx + hle_rd_f32(0x08624EC4u) * wy + hle_rd_f32(0x08624EC8u) * wz;
     float cy = hle_rd_f32(0x08624ECCu) * wx + hle_rd_f32(0x08624ED0u) * wy + hle_rd_f32(0x08624ED4u) * wz;
     float cz = hle_rd_f32(0x08624ED8u) * wx + hle_rd_f32(0x08624EDCu) * wy + hle_rd_f32(0x08624EE0u) * wz;
+
+    /* v59 Option B: Engine-level angular/distance cull for distant small/medium static props
+     * Skips entire mesh/LOD/D3D8/RSX pipeline before draw submission.
+     * Guards: !is_580aa0 (never culls enemies/actors), f74 != 0, radius < 14m (never culls buildings/terrain/skybox),
+     * dist > 40m (never culls anything close/medium range). */
+    if (!is_580aa0 && f74 != 0u && radius > 0.0f && radius < 14.0f) {
+        float dist2 = cx * cx + cy * cy + cz * cz;
+        if (dist2 > 1600.0f && (radius * radius) < (dist2 * 0.003025f)) {
+            if (out_va) rt_fast_wr32(out_va, 1u);
+            return 1u;
+        }
+    }
 
     uint32_t scratch = (sp - 16u) & ~7u;
     hle_wr_f32(scratch + 0u, cx);
