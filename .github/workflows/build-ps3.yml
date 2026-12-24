@@ -76,7 +76,7 @@ jobs:
         id: recomp-cache
         with:
           path: recomp_cache
-          key: igi2-recomp-v24-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v25-${{ hashFiles('igi2.exe') }}
 
       - name: Build libigi2_recomp.a (v11 Per-Function Hot-Inline FastMem)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
@@ -496,9 +496,10 @@ jobs:
               "484630", "5351B0", "5FDF50", "550610", "550420", "52BF80",
               "5FE0B0", "5E21F0", "5BF3E0", "564B30", "55A920", "574660",
               "5E0530", "49B770", "544530",
+              "563B90", "581BA0", "5A5690", "5E3390", "57D700", "4AC350", "5833F0",
           ]
           MAX_DEPTH = 3
-          MAX_HOT_FNS = 200
+          MAX_HOT_FNS = 280
 
           any_def_re = re.compile(
               r'^[^\s#/][^\n;]*?\b([A-Za-z_][A-Za-z0-9_]*?([0-9A-Fa-f]{6,8}))\s*\([^;\n]*\)'
@@ -638,7 +639,7 @@ jobs:
           # Pass 2b (v14): Direct-Callee Pinpoint Profiler BFS from 554740 & 5AB030 (depth 1..3)
           PROF_SEEDS = ["554740", "5AB030"]
           MAX_PROF_DEPTH = 3
-          MAX_PROF_FNS = 80
+          MAX_PROF_FNS = 0
           prof_set = {}
           pq = collections.deque()
           p_seen = set()
@@ -726,7 +727,7 @@ jobs:
           find recomp_out -maxdepth 1 -name '*.c' | sort | xargs -P"$(nproc)" -I{} bash -c '
             src="$1"
             base=$(basename "$src" .c)
-            "$PS3DEV/ppu/bin/ppu-gcc" -O2 -mcpu=cell -mtune=cell -fno-math-errno -fno-trapping-math -fno-strict-aliasing -std=c11 -Wno-unused-variable -Wno-unused-function -Wno-unused-label -I./recomp_cache/include -I./recomp_out -c "$src" -o "recomp_obj/${base}.o"
+            "$PS3DEV/ppu/bin/ppu-gcc" -Os -mcpu=cell -mtune=cell -mno-multiple -mno-update -freorder-blocks-and-partition -fno-math-errno -fno-trapping-math -fno-strict-aliasing -std=c11 -Wno-unused-variable -Wno-unused-function -Wno-unused-label -I./recomp_cache/include -I./recomp_out -c "$src" -o "recomp_obj/${base}.o"
           ' _ {}
 
           "$PS3DEV/ppu/bin/ppu-ar" rcs recomp_cache/libigi2_recomp.a recomp_obj/*.o
@@ -737,7 +738,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: recomp_cache
-          key: igi2-recomp-v24-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v25-${{ hashFiles('igi2.exe') }}
 
       - name: Verify recomp_cache
         run: |
