@@ -155,6 +155,24 @@ static RsxDeferFree    g_defer_free[RSX_DEFER_FREE_MAX];
 
 /* Shaders, 1x1 White Texture & Dynamic VRAM Vertex Ring */
 static rsxVertexProgram   *g_vp = NULL;
+static rsxProgramConst    *g_vp_mvp_const = NULL;
+static float               g_c_vp_mvp[16];
+static int                 g_vp_mvp_valid = 0;
+static const float         g_id_mvp[16] = {
+    1.0f, 0.0f, 0.0f, 0.0f,
+    0.0f, 1.0f, 0.0f, 0.0f,
+    0.0f, 0.0f, 1.0f, 0.0f,
+    0.0f, 0.0f, 0.0f, 1.0f
+};
+
+static inline void rsx_set_vp_mvp(const float *m16) {
+    if (!g_vp_mvp_const) return;
+    if (!g_vp_mvp_valid || memcmp(g_c_vp_mvp, m16, 64u) != 0) {
+        memcpy(g_c_vp_mvp, m16, 64u);
+        g_vp_mvp_valid = 1;
+        rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_mvp_const, g_c_vp_mvp);
+    }
+}
 static void               *g_vp_ucode = NULL;
 static rsxFragmentProgram *g_fp = NULL;
 static void               *g_fp_vram = NULL;
@@ -420,6 +438,7 @@ static void rsx_bind_render_target(u8 idx) {
     rsxSetShadeModel(g_ctx, 0x1D01u);    /* GCM_SHADE_MODEL_SMOOTH */
     if (g_shaders_ready && g_vp && g_vp_ucode && g_fp) {
         rsxLoadVertexProgram(g_ctx, g_vp, g_vp_ucode);
+        g_vp_mvp_valid = 0;
         rsxLoadFragmentProgramLocation(g_ctx, g_fp, g_fp_offset, GCM_LOCATION_RSX);
         g_c_fp_mode = 0;
     }
@@ -465,6 +484,8 @@ static void rsx_init_shaders_and_ring(void) {
     g_vp = (rsxVertexProgram *)(void *)igi2_vp_vpo;
     g_fp = (rsxFragmentProgram *)(void *)igi2_fp_fpo;
     rsxVertexProgramGetUCode(g_vp, &g_vp_ucode, &vp_size);
+    g_vp_mvp_const = rsxVertexProgramGetConst(g_vp, "mvp");
+    igi2_logf("RSX", "v55 GPU MVP Vertex Shader: %s", g_vp_mvp_const ? "ACTIVE (HW transform)" : "fallback (CPU)");
     rsxFragmentProgramGetUCode(g_fp, &fp_ucode, &fp_size);
 
     if (g_vp_ucode && fp_ucode && fp_size > 0u) {
@@ -947,6 +968,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     pack_ctx_init(&pctx, st, color_mode, want_2x);
 
     /* Native indexed path: pack unique vertices ONCE directly to VRAM + stream 16-bit index buffer */
+    int used_gpu_mvp = 0;
     if (use_indexed) {
         if (verts[0].is_rhw == 0u && !pctx.scale_2x && !pctx.use_u1_0) {
             const int u1_on = pctx.use_u1_1;
@@ -956,18 +978,38 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
             const float m8 = m[8],  m9 = m[9],  m11 = m[11], mz2 = m[10] * 2.0f - m11;
             const float m12 = m[12], m13 = m[13], m15 = m[15], mz3 = m[14] * 2.0f - m15;
             if (pctx.color_mode == 0 && verts[0].has_diffuse) {
-                for (uint32_t v = 0; v < num_verts; v++) {
-                    const D3D8Vert *sv = &verts[v];
-                    RsxGpuVert *dv = &out[v];
-                    float x = sv->px, y = sv->py, z = sv->pz;
-                    uint32_t d = sv->diffuse;
-                    dv->x    = x * m0  + y * m4  + z * m8  + m12;
-                    dv->y    = x * m1  + y * m5  + z * m9  + m13;
-                    dv->z    = x * mz0 + y * mz1 + z * mz2 + mz3;
-                    dv->w    = x * m3  + y * m7  + z * m11 + m15;
-                    dv->rgba = (d << 8) | (d >> 24);
-                    dv->u    = sv->u0; dv->v  = sv->v0;
-                    dv->u1   = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
+                if (g_vp_mvp_const) {
+                    const float gpu_mvp[16] = {
+                        m0, m4, m8,  m12,
+                        m1, m5, m9,  m13,
+                        mz0, mz1, mz2, mz3,
+                        m3, m7, m11, m15
+                    };
+                    rsx_set_vp_mvp(gpu_mvp);
+                    used_gpu_mvp = 1;
+                    for (uint32_t v = 0; v < num_verts; v++) {
+                        const D3D8Vert *sv = &verts[v];
+                        RsxGpuVert *dv = &out[v];
+                        uint32_t d = sv->diffuse;
+                        dv->x    = sv->px; dv->y = sv->py; dv->z = sv->pz; dv->w = 1.0f;
+                        dv->rgba = (d << 8) | (d >> 24);
+                        dv->u    = sv->u0; dv->v  = sv->v0;
+                        dv->u1   = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
+                    }
+                } else {
+                    for (uint32_t v = 0; v < num_verts; v++) {
+                        const D3D8Vert *sv = &verts[v];
+                        RsxGpuVert *dv = &out[v];
+                        float x = sv->px, y = sv->py, z = sv->pz;
+                        uint32_t d = sv->diffuse;
+                        dv->x    = x * m0  + y * m4  + z * m8  + m12;
+                        dv->y    = x * m1  + y * m5  + z * m9  + m13;
+                        dv->z    = x * mz0 + y * mz1 + z * mz2 + mz3;
+                        dv->w    = x * m3  + y * m7  + z * m11 + m15;
+                        dv->rgba = (d << 8) | (d >> 24);
+                        dv->u    = sv->u0; dv->v  = sv->v0;
+                        dv->u1   = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
+                    }
                 }
             } else if (pctx.color_mode == 2 || !verts[0].has_diffuse) {
                 uint32_t c_rgba;
@@ -978,17 +1020,36 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                 } else {
                     c_rgba = 0xFFFFFFFFu;
                 }
-                for (uint32_t v = 0; v < num_verts; v++) {
-                    const D3D8Vert *sv = &verts[v];
-                    RsxGpuVert *dv = &out[v];
-                    float x = sv->px, y = sv->py, z = sv->pz;
-                    dv->x    = x * m0  + y * m4  + z * m8  + m12;
-                    dv->y    = x * m1  + y * m5  + z * m9  + m13;
-                    dv->z    = x * mz0 + y * mz1 + z * mz2 + mz3;
-                    dv->w    = x * m3  + y * m7  + z * m11 + m15;
-                    dv->rgba = c_rgba;
-                    dv->u    = sv->u0; dv->v  = sv->v0;
-                    dv->u1   = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
+                if (g_vp_mvp_const) {
+                    const float gpu_mvp[16] = {
+                        m0, m4, m8,  m12,
+                        m1, m5, m9,  m13,
+                        mz0, mz1, mz2, mz3,
+                        m3, m7, m11, m15
+                    };
+                    rsx_set_vp_mvp(gpu_mvp);
+                    used_gpu_mvp = 1;
+                    for (uint32_t v = 0; v < num_verts; v++) {
+                        const D3D8Vert *sv = &verts[v];
+                        RsxGpuVert *dv = &out[v];
+                        dv->x    = sv->px; dv->y = sv->py; dv->z = sv->pz; dv->w = 1.0f;
+                        dv->rgba = c_rgba;
+                        dv->u    = sv->u0; dv->v  = sv->v0;
+                        dv->u1   = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
+                    }
+                } else {
+                    for (uint32_t v = 0; v < num_verts; v++) {
+                        const D3D8Vert *sv = &verts[v];
+                        RsxGpuVert *dv = &out[v];
+                        float x = sv->px, y = sv->py, z = sv->pz;
+                        dv->x    = x * m0  + y * m4  + z * m8  + m12;
+                        dv->y    = x * m1  + y * m5  + z * m9  + m13;
+                        dv->z    = x * mz0 + y * mz1 + z * mz2 + mz3;
+                        dv->w    = x * m3  + y * m7  + z * m11 + m15;
+                        dv->rgba = c_rgba;
+                        dv->u    = sv->u0; dv->v  = sv->v0;
+                        dv->u1   = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
+                    }
                 }
             } else {
                 for (uint32_t v = 0; v < num_verts; v++) {
@@ -1118,6 +1179,8 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                       (unsigned)cop0, (unsigned)aop0);
         }
     }
+
+    if (!used_gpu_mvp) rsx_set_vp_mvp(g_id_mvp);
 
     /* Bind vertex streams: attr 0=POSITION(16B), 3=COLOR0(4B U8 norm), 8=TEX0(8B), 9=TEX1(8B) -> 36B */
     u8 stride = (u8)sizeof(RsxGpuVert);

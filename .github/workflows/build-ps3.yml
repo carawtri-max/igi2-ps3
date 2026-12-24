@@ -760,6 +760,8 @@ jobs:
 
           # 1) Compile 2-UV Vertex Program (POSITION + COLOR0 + TEXCOORD0 + TEXCOORD1)
           vp_candidates = [
+              ("vp20_mvp_2uv", ["-v", "-a"],
+               "!!VP2.0\n#profile vp40\n#var float4 pos : $vin.POSITION : ATTR0 : 0 : 1\n#var float4 col : $vin.COLOR0 : ATTR3 : 1 : 1\n#var float2 uv0 : $vin.TEXCOORD0 : ATTR8 : 2 : 1\n#var float2 uv1 : $vin.TEXCOORD1 : ATTR9 : 3 : 1\n#var float4x4 mvp : : c[0], 4 : 4 : 1\n#var float4 oPos : $vout.HPOS : HPOS : -1 : 1\n#var float4 oCol : $vout.COL0 : COL0 : -1 : 1\n#var float2 oUv0 : $vout.TEX0 : TEX0 : -1 : 1\n#var float2 oUv1 : $vout.TEX1 : TEX1 : -1 : 1\nDP4 o[HPOS].x, v[0], c[0];\nDP4 o[HPOS].y, v[0], c[1];\nDP4 o[HPOS].z, v[0], c[2];\nDP4 o[HPOS].w, v[0], c[3];\nMOV o[COL0], v[3];\nMOV o[TEX0], v[8];\nMOV o[TEX1], v[9];\nEND\n"),
               ("vp20_2uv", ["-v", "-a"],
                "!!VP2.0\n#profile vp40\n#var float4 pos : $vin.POSITION : ATTR0 : 0 : 1\n#var float4 col : $vin.COLOR0 : ATTR3 : 1 : 1\n#var float2 uv0 : $vin.TEXCOORD0 : ATTR8 : 2 : 1\n#var float2 uv1 : $vin.TEXCOORD1 : ATTR9 : 3 : 1\n#var float4 oPos : $vout.HPOS : HPOS : -1 : 1\n#var float4 oCol : $vout.COL0 : COL0 : -1 : 1\n#var float2 oUv0 : $vout.TEX0 : TEX0 : -1 : 1\n#var float2 oUv1 : $vout.TEX1 : TEX1 : -1 : 1\nMOV o[HPOS], v[0];\nMOV o[COL0], v[3];\nMOV o[TEX0], v[8];\nMOV o[TEX1], v[9];\nEND\n"),
               ("arbvp_2uv", ["-v", "-a"],
