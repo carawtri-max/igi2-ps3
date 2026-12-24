@@ -390,7 +390,7 @@ int dinput8_com_dispatch(uint32_t thunk_va, uint32_t *io_esp, uint32_t *out_eax)
     uint32_t ret   = DI_OK;
     if (iface == DI8_IFACE_DI)          ret = dispatch_di(slot, *io_esp, &pop);
     else if (iface == DI8_IFACE_DEVICE) ret = dispatch_dev(slot, *io_esp, &pop);
-    *io_esp += pop;
-    *out_eax = ret;
+    if (out_eax) *out_eax = ret;
+    *io_esp += 4u + pop; /* stdcall: pop return address + args */
     return 1;
 }
