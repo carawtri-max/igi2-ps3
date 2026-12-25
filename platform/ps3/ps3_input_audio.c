@@ -343,14 +343,15 @@ void ps3_poll_input(void) {
                 g_kb_cfg_done[kp] = 1u;
                 igi2_logf("KB", "USB Keyboard connected on port %u (RAW+PACKET)", (unsigned)kp);
             }
-            static uint32_t g_prev_mkey[4] = { 0u, 0u, 0u, 0u };
             KbData kd;
             memset(&kd, 0, sizeof(kd));
             if (ioKbRead(kp, &kd) == 0) {
                 uint32_t mkey_bits = 0u;
                 memcpy(&mkey_bits, &kd.mkey, sizeof(mkey_bits) < sizeof(kd.mkey) ? sizeof(mkey_bits) : sizeof(kd.mkey));
-                if (kd.nb_keycode > 0 || mkey_bits != g_prev_mkey[kp]) {
-                    g_prev_mkey[kp] = mkey_bits;
+                /* v68: Only update key state when an actual packet arrived (nb_keycode > 0).
+                 * On empty polls (nb_keycode == 0), kd.mkey is 0 from memset; treating that as a
+                 * change immediately released held Shift/Ctrl/Alt on the next frame! */
+                if (kd.nb_keycode > 0) {
                     uint8_t cur_hid[256];
                     memset(cur_hid, 0, sizeof(cur_hid));
                     for (s32 i = 0; i < kd.nb_keycode && i < 64; i++) {

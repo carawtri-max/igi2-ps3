@@ -1145,7 +1145,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         g_f_draws_3d++;
         {
             static uint32_t s_dark_log = 0u;
-            if (s_dark_log < 8u && !bl_en && tri_add >= 8u) {
+            if (s_dark_log < 8u && !bl_en && tri_add >= 8u && t0 >= 0 && cop0 >= 4u && g_frame_count > 1200u) {
                 uint32_t c0 = out[0].rgba;
                 uint32_t lum = ((c0 >> 24) & 0xFFu) + ((c0 >> 16) & 0xFFu) + ((c0 >> 8) & 0xFFu);
                 uint32_t amb_v = st->rs[D3DRS_AMBIENT];
