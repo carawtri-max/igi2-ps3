@@ -15,6 +15,7 @@
 
 extern uint32_t guest_virt_alloc(uint32_t size);
 extern uint32_t win32_get_vclk_ms(void);
+extern void     igi2_logf(const char *tag, const char *fmt, ...);
 
 /* ---- Synthetic COM Thunk VA Range (0x7F200000 .. 0x7F2FFFFF) ---- */
 #define DI8_THUNK_BASE  0x7F200000u
@@ -113,12 +114,16 @@ static uint32_t  g_kb_head = 0, g_kb_tail = 0;
 static DI8Event  g_ms_ring[DI8_RING_CAP];
 static uint32_t  g_ms_head = 0, g_ms_tail = 0;
 
+static uint32_t g_last_ts = 0u;
 static void ring_push(DI8Event *ring, uint32_t *head, uint32_t *tail, uint32_t ofs, uint32_t data) {
     uint32_t next = (*head + 1u) % DI8_RING_CAP;
     if (next == *tail) *tail = (*tail + 1u) % DI8_RING_CAP;
+    uint32_t ts = win32_get_vclk_ms();
+    if (ts <= g_last_ts) ts = g_last_ts + 1u;
+    g_last_ts = ts;
     ring[*head].dwOfs       = ofs;
     ring[*head].dwData      = data;
-    ring[*head].dwTimeStamp = win32_get_vclk_ms();
+    ring[*head].dwTimeStamp = ts;
     ring[*head].dwSequence  = g_seq++;
     *head = next;
 }
@@ -328,6 +333,15 @@ static uint32_t dispatch_dev(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
             uint32_t *tail = is_ms ? &g_ms_tail : &g_kb_tail;
             uint32_t cur = *tail;
             while (cur != *head && count < max_out) {
+                if (is_ms && ring[cur].dwOfs == 12u) {
+                    static uint32_t s_ms_btn_log = 0u;
+                    if (s_ms_btn_log < 12u) {
+                        s_ms_btn_log++;
+                        igi2_logf("DI8_MS", "GetDeviceData btn0=0x%02X ts=%u seq=%u cb=%u fl=0x%X a2=0x%X",
+                                  (unsigned)ring[cur].dwData, (unsigned)ring[cur].dwTimeStamp,
+                                  (unsigned)ring[cur].dwSequence, (unsigned)a1, (unsigned)a4, (unsigned)a2);
+                    }
+                }
                 if (a2) {
                     uint32_t dst = a2 + count * a1;
                     WR32(dst +  0u, ring[cur].dwOfs);
