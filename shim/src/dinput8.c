@@ -14,7 +14,7 @@
 #include <string.h>
 
 extern uint32_t guest_virt_alloc(uint32_t size);
-extern uint32_t ps3_get_ticks_ms(void);
+extern uint32_t win32_get_vclk_ms(void);
 
 /* ---- Synthetic COM Thunk VA Range (0x7F200000 .. 0x7F2FFFFF) ---- */
 #define DI8_THUNK_BASE  0x7F200000u
@@ -118,7 +118,7 @@ static void ring_push(DI8Event *ring, uint32_t *head, uint32_t *tail, uint32_t o
     if (next == *tail) *tail = (*tail + 1u) % DI8_RING_CAP;
     ring[*head].dwOfs       = ofs;
     ring[*head].dwData      = data;
-    ring[*head].dwTimeStamp = ps3_get_ticks_ms();
+    ring[*head].dwTimeStamp = win32_get_vclk_ms();
     ring[*head].dwSequence  = g_seq++;
     *head = next;
 }
@@ -167,7 +167,6 @@ void dinput8_update_ds3(float lx, float ly, float rx, float ry, uint32_t buttons
     ds3_sync_key(DIK_SPACE,  (buttons & DS3_CROSS)    != 0u);
     ds3_sync_key(DIK_C,      (buttons & DS3_CIRCLE)   != 0u);
     ds3_sync_key(DIK_E,      (buttons & DS3_SQUARE)   != 0u);
-    ds3_sync_key(DIK_RSHIFT, (buttons & DS3_SQUARE)   != 0u);
     ds3_sync_key(DIK_R,      (buttons & DS3_TRIANGLE) != 0u);
     ds3_sync_key(DIK_LSHIFT, (buttons & DS3_L3)       != 0u);
     ds3_sync_key(DIK_G,      (buttons & DS3_R1)       != 0u);

@@ -57,7 +57,7 @@ extern uint64_t ps3_get_qpc(void);
  * 7-9 catch-up ticks (~100-125ms). Menus/intros/loading (draws < 40) stay 100% real-time. */
 static uint64_t g_vclk_real_last = 0u;
 static uint64_t g_vclk_virt_ns   = 0u;
-static uint64_t g_vclk_budget_ns = 36000000ULL;
+static uint64_t g_vclk_budget_ns = 68000000ULL; /* v65: 68ms cap = 1.0x real-time at 15+ FPS, zero slow-motion */
 static int      g_vclk_clamp_on  = 0;
 
 void win32_on_present(uint32_t frame_draws) {
@@ -77,10 +77,10 @@ void win32_on_present(uint32_t frame_draws) {
     }
     if (frame_draws >= 40u) {
         g_vclk_clamp_on  = 1;
-        g_vclk_budget_ns = 36000000ULL; /* 36 ms max virtual advance per 3D frame */
+        g_vclk_budget_ns = 68000000ULL; /* v65: 68 ms max virtual advance per 3D frame (1.0x real-time, zero slow-mo) */
     } else {
         g_vclk_clamp_on  = 0;
-        g_vclk_budget_ns = 36000000ULL;
+        g_vclk_budget_ns = 68000000ULL;
     }
 }
 
@@ -105,6 +105,11 @@ static uint64_t win32_vclk_ns(void) {
 
 static uint32_t win32_vclk_ms(void) {
     return (uint32_t)(win32_vclk_ns() / 1000000ULL);
+}
+
+/* v65: Exported for dinput8.c so GetDeviceData dwTimeStamp matches GetTickCount/timeGetTime exactly */
+uint32_t win32_get_vclk_ms(void) {
+    return win32_vclk_ms();
 }
 
 extern void ps3_clean_exit(int code);
