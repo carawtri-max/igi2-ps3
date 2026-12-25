@@ -449,7 +449,7 @@ static int swap_out_lru_page_inner(uint32_t keep_page) {
         if (span == 0u) continue;
         uint32_t start = (g_clock_hand >= lo && g_clock_hand < hi) ? g_clock_hand : lo;
         for (uint32_t steps = 0u; steps < (span * 3u); steps++) {
-            uint32_t idx = start + (steps % span);
+            uint32_t idx = lo + ((start - lo + steps) % span);
             if (idx == 0u || idx == keep_page) continue;
             if (idx >= 0x04u && idx <= 0x06u) continue; /* PE .text/.rdata/.data */
             if (is_stack_page(idx)) continue;           /* active guest stack */
@@ -657,6 +657,7 @@ static uint32_t guest_mem_reclaim_pages(uint32_t keep_page, int emergency) {
         uint32_t nz = count_nonzero_qwords_capped(p, max_qw);
         if (nz == 0u) {
             discard_sparse_page(idx);
+            discard_vram_page(idx);
             discard_swap_page(idx);
             discard_zram_page(idx);
             free_1mb_page(idx);
