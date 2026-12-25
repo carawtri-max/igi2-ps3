@@ -414,12 +414,14 @@ void ps3_poll_input(void) {
             }
             KbData kd;
             memset(&kd, 0, sizeof(kd));
-            /* v74b: Sentinel detects whether cellKbRead actually wrote a packet vs empty poll */
-            kd.mkey._KbMkeyU.mkeys = 0xFFFFFFFFu;
-            kd.led._KbLedU.leds    = 0xFFFFFFFFu;
+            /* v74c: Portable memset/memcpy sentinel (works across all PSL1GHT KbMkey/KbLed union layouts) */
+            memset(&kd.mkey, 0xFF, sizeof(kd.mkey));
+            memset(&kd.led,  0xFF, sizeof(kd.led));
             if (ioKbRead(kp, &kd) == 0) {
-                uint32_t mkey_bits = kd.mkey._KbMkeyU.mkeys;
-                uint32_t led_bits  = kd.led._KbLedU.leds;
+                uint32_t mkey_bits = 0xFFFFFFFFu;
+                uint32_t led_bits  = 0xFFFFFFFFu;
+                memcpy(&mkey_bits, &kd.mkey, sizeof(mkey_bits) < sizeof(kd.mkey) ? sizeof(mkey_bits) : sizeof(kd.mkey));
+                memcpy(&led_bits,  &kd.led,  sizeof(led_bits)  < sizeof(kd.led)  ? sizeof(led_bits)  : sizeof(kd.led));
                 int mkey_written   = (mkey_bits != 0xFFFFFFFFu);
                 int has_packet     = (kd.nb_keycode > 0) ||
                                      (mkey_written && (mkey_bits != 0u || led_bits != 0xFFFFFFFFu));
@@ -454,12 +456,12 @@ void ps3_poll_input(void) {
                     }
                     if (mkey_written) {
                         uint32_t mk = mkey_bits | (mkey_bits >> 24);
-                        if (kd.mkey._KbMkeyU._KbMkeyS.l_ctrl  || (mk & 0x01u)) cur_hid[0x1D] = 1u; /* L_CTRL */
-                        if (kd.mkey._KbMkeyU._KbMkeyS.l_shift || (mk & 0x02u)) cur_hid[0x2A] = 1u; /* L_SHIFT */
-                        if (kd.mkey._KbMkeyU._KbMkeyS.l_alt   || (mk & 0x04u)) cur_hid[0x38] = 1u; /* L_ALT */
-                        if (kd.mkey._KbMkeyU._KbMkeyS.r_ctrl  || (mk & 0x10u)) cur_hid[0x9D] = 1u; /* R_CTRL */
-                        if (kd.mkey._KbMkeyU._KbMkeyS.r_shift || (mk & 0x20u)) cur_hid[0x36] = 1u; /* R_SHIFT */
-                        if (kd.mkey._KbMkeyU._KbMkeyS.r_alt   || (mk & 0x40u)) cur_hid[0xB8] = 1u; /* R_ALT */
+                        if (mk & 0x01u) cur_hid[0x1D] = 1u; /* L_CTRL */
+                        if (mk & 0x02u) cur_hid[0x2A] = 1u; /* L_SHIFT */
+                        if (mk & 0x04u) cur_hid[0x38] = 1u; /* L_ALT */
+                        if (mk & 0x10u) cur_hid[0x9D] = 1u; /* R_CTRL */
+                        if (mk & 0x20u) cur_hid[0x36] = 1u; /* R_SHIFT */
+                        if (mk & 0x40u) cur_hid[0xB8] = 1u; /* R_ALT */
                     }
                     if (g_kb_log_cnt < 10u) {
                         g_kb_log_cnt++;
