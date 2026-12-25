@@ -8599,7 +8599,7 @@ uint64_t igi2_hle_fast_005E3390(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax
     return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
 }
 
-void * const g_igi2_hle_trampolines[78] = {
+__attribute__((used)) void * const g_igi2_hle_trampolines[78] = {
     (void *)(uintptr_t)igi2_hle_fn_00579490,
     (void *)(uintptr_t)igi2_hle_fast_00579490,
     (void *)(uintptr_t)igi2_hle_fn_0057A660,

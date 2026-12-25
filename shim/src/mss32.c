@@ -62,7 +62,7 @@ static void mss_mtx_init(void) {
     sys_mutex_attr_t attr;
     sysMutexAttrInitialize(attr);
     attr.attr_protocol = SYS_MUTEX_PROTOCOL_FIFO;
-    attr.attr_recursive = SYS_MUTEX_ATTR_NON_RECURSIVE;
+    attr.attr_recursive = SYS_MUTEX_ATTR_NOT_RECURSIVE;
     if (sysMutexCreate(&g_mss_mtx, &attr) == 0) g_mss_mtx_ready = 1;
 }
 static inline void mss_lock(void) {
