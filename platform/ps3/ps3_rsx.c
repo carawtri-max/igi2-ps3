@@ -1064,7 +1064,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     if (tex != g_c_tex0) {
         g_c_tex0 = tex;
         rsxLoadTexture(g_ctx, 0u, tex);
-        rsxTextureControl(g_ctx, 0u, GCM_TRUE, 0u, 12u << 8, 0u);
+        rsxTextureControl(g_ctx, 0u, GCM_TRUE, 0u, 12u << 8, 2u); /* v64: 4x HW Aniso (0ms CPU) */
         rsxTextureFilter(g_ctx, 0u, 0u, RSX_TEX_LINEAR, RSX_TEX_LINEAR, RSX_TEX_CONV_QUINCUNX);
         u8 wrap_st = RSX_TEX_WRAP_REPEAT;
         if (tex->width == 0u || tex->height == 0u ||
@@ -1078,7 +1078,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     if (tex1 != g_c_tex1) {
         g_c_tex1 = tex1;
         rsxLoadTexture(g_ctx, 1u, tex1);
-        rsxTextureControl(g_ctx, 1u, GCM_TRUE, 0u, 12u << 8, 0u);
+        rsxTextureControl(g_ctx, 1u, GCM_TRUE, 0u, 12u << 8, 2u); /* v64: 4x HW Aniso (0ms CPU) */
         rsxTextureFilter(g_ctx, 1u, 0u, RSX_TEX_LINEAR, RSX_TEX_LINEAR, RSX_TEX_CONV_QUINCUNX);
         u8 wrap1 = RSX_TEX_WRAP_REPEAT;
         if (tex1->width == 0u || tex1->height == 0u ||

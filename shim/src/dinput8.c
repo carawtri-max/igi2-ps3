@@ -51,6 +51,7 @@ enum {
 #define DIK_D           0x20
 #define DIK_G           0x22
 #define DIK_LSHIFT      0x2A
+#define DIK_RSHIFT      0x36
 #define DIK_C           0x2E
 #define DIK_M           0x32
 #define DIK_SPACE       0x39
@@ -166,6 +167,7 @@ void dinput8_update_ds3(float lx, float ly, float rx, float ry, uint32_t buttons
     ds3_sync_key(DIK_SPACE,  (buttons & DS3_CROSS)    != 0u);
     ds3_sync_key(DIK_C,      (buttons & DS3_CIRCLE)   != 0u);
     ds3_sync_key(DIK_E,      (buttons & DS3_SQUARE)   != 0u);
+    ds3_sync_key(DIK_RSHIFT, (buttons & DS3_SQUARE)   != 0u);
     ds3_sync_key(DIK_R,      (buttons & DS3_TRIANGLE) != 0u);
     ds3_sync_key(DIK_LSHIFT, (buttons & DS3_L3)       != 0u);
     ds3_sync_key(DIK_G,      (buttons & DS3_R1)       != 0u);

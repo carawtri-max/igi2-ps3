@@ -3699,8 +3699,8 @@ static void hle_005F9950(Ctx *c) {
     static const uint8_t edge_flag_tbl[4] = { 0x00u, 0x00u, 0x10u, 0x10u };
     static const int pair_v[5][2] = { {0, 1}, {1, 2}, {2, 3}, {3, 0}, {1, 3} };
     /* v62: Terrain LOD distance/error bias (cuts distant quadtree subdivision ~45-55% with zero T-junction cracks) */
-    float t1c = hle_rd_f32(terr + 0x1Cu) * 0.70f;
-    float t24 = hle_rd_f32(terr + 0x24u) * 1.75f;
+    float t1c = hle_rd_f32(terr + 0x1Cu) * 0.60f;
+    float t24 = hle_rd_f32(terr + 0x24u) * 2.05f;
 
     uint32_t quad_visits = 0u;
     uint32_t sp_cnt = rt_fast_rd32(0x07EFF068u);
