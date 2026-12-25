@@ -77,7 +77,7 @@ jobs:
         id: recomp-cache
         with:
           path: recomp_cache
-          key: igi2-recomp-v26-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v70-ilp32-${{ hashFiles('igi2.exe') }}
 
       - name: Build libigi2_recomp.a (v11 Per-Function Hot-Inline FastMem)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
@@ -739,7 +739,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: recomp_cache
-          key: igi2-recomp-v26-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v70-ilp32-${{ hashFiles('igi2.exe') }}
 
       - name: Verify recomp_cache
         run: |
