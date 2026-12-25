@@ -21,7 +21,9 @@ target_include_directories(igi2.elf PRIVATE
     "/opt/ps3dk-src/stage/ps3dev/ps3dk/ppu/include"
 )
 
-target_compile_options(igi2.elf PRIVATE -O3 -mcpu=cell -mtune=cell -mno-multiple -mno-update -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -fassociative-math -fomit-frame-pointer -DNDEBUG -Wall -Wextra)
+target_compile_options(igi2.elf PRIVATE -O3 -mcpu=cell -mtune=cell -mno-multiple -mno-update -fno-strict-aliasing -ffunction-sections -fdata-sections -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -fassociative-math -fomit-frame-pointer -DNDEBUG -Wall -Wextra)
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/recomp_rt.c" PROPERTIES COMPILE_OPTIONS "-fno-associative-math;-fno-reciprocal-math;-fsigned-zeros")
+target_link_options(igi2.elf PRIVATE -Wl,--gc-sections)
 
 if(PREBUILT_RECOMP_LIB AND EXISTS "${PREBUILT_RECOMP_LIB}")
     message(STATUS "Linking prebuilt recompiled library: ${PREBUILT_RECOMP_LIB}")

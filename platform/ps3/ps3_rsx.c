@@ -203,35 +203,37 @@ static inline void rsx_mem_barrier(void) {
 #endif
 }
 
+static u32 g_defer_head = 0u;
+static u32 g_defer_tail = 0u;
+
 static void rsx_defer_vram_free(void *ptr) {
     if (!ptr) return;
-    for (u32 i = 0; i < RSX_DEFER_FREE_MAX; i++) {
-        if (!g_defer_free[i].ptr) {
-            g_defer_free[i].ptr = ptr;
-            g_defer_free[i].retire_frame = g_frame_count + 4u;
-            return;
+    u32 next_tail = (g_defer_tail + 1u) & (RSX_DEFER_FREE_MAX - 1u);
+    if (next_tail == g_defer_head) {
+        /* v73: O(1) FIFO ring full: sync GPU once and drain cleanly */
+        if (g_ctx) rsxFinish(g_ctx, 0u);
+        while (g_defer_head != g_defer_tail) {
+            if (g_defer_free[g_defer_head].ptr) {
+                rsxFree(g_defer_free[g_defer_head].ptr);
+                g_defer_free[g_defer_head].ptr = NULL;
+            }
+            g_defer_head = (g_defer_head + 1u) & (RSX_DEFER_FREE_MAX - 1u);
         }
+        next_tail = (g_defer_tail + 1u) & (RSX_DEFER_FREE_MAX - 1u);
     }
-    /* v69: Queue full (2048): sync GPU once and flush all deferred frees safely */
-    if (g_ctx) rsxFinish(g_ctx, 0u);
-    for (u32 i = 0; i < RSX_DEFER_FREE_MAX; i++) {
-        if (g_defer_free[i].ptr) {
-            rsxFree(g_defer_free[i].ptr);
-            g_defer_free[i].ptr = NULL;
-            g_defer_free[i].retire_frame = 0;
-        }
-    }
-    g_defer_free[0].ptr = ptr;
-    g_defer_free[0].retire_frame = g_frame_count + 4u;
+    g_defer_free[g_defer_tail].ptr = ptr;
+    g_defer_free[g_defer_tail].retire_frame = g_frame_count + 4u;
+    g_defer_tail = next_tail;
 }
 
 static void rsx_pump_deferred_frees(void) {
-    for (u32 i = 0; i < RSX_DEFER_FREE_MAX; i++) {
-        if (g_defer_free[i].ptr && g_frame_count >= g_defer_free[i].retire_frame) {
-            rsxFree(g_defer_free[i].ptr);
-            g_defer_free[i].ptr = NULL;
-            g_defer_free[i].retire_frame = 0;
+    while (g_defer_head != g_defer_tail) {
+        if (g_frame_count < g_defer_free[g_defer_head].retire_frame) break;
+        if (g_defer_free[g_defer_head].ptr) {
+            rsxFree(g_defer_free[g_defer_head].ptr);
+            g_defer_free[g_defer_head].ptr = NULL;
         }
+        g_defer_head = (g_defer_head + 1u) & (RSX_DEFER_FREE_MAX - 1u);
     }
 }
 
@@ -571,7 +573,7 @@ static inline uint32_t rgba_scale_2x(uint32_t rgba) {
 }
 
 static inline void pack_ctx_init(RsxPackCtx *ctx, const D3D8StateSnapshot *st,
-                                 int color_mode, int want_2x) {
+                                 int color_mode, int want_2x, int want_4x) {
     ctx->m          = st->mat_mvp;
     ctx->color_mode = color_mode;
     ctx->lit_amb    = (st->rs[D3DRS_LIGHTING] != 0u) ? 1 : 0;
@@ -586,7 +588,7 @@ static inline void pack_ctx_init(RsxPackCtx *ctx, const D3D8StateSnapshot *st,
     ctx->amb_rgba   = (ar << 24) | (ag << 16) | (ab << 8) | 0xFFu;
     int is_add      = (st->rs[D3DRS_ALPHABLENDENABLE] != 0u && st->rs[D3DRS_DESTBLEND] == 2u);
     ctx->diff_floor = (!is_add) ? 104u : 0u;
-    ctx->scale_2x   = (want_2x && !g_fp2x_is_real) ? 1 : 0;
+    ctx->scale_2x   = ((want_2x && !g_fp2x_is_real) || (want_4x && !g_fp4x_is_real && g_fp2x_is_real)) ? 1 : 0;
 }
 
 static inline void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src, const RsxPackCtx *ctx) {
@@ -757,7 +759,7 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
     }
 
     int is_dxt = (d3dfmt == D3DFMT_DXT1 || d3dfmt == D3DFMT_DXT3 || d3dfmt == D3DFMT_DXT5);
-    int use_16 = (!is_dxt && w > 0u && h > 0u && (w * h) >= 65536u && byte_size >= w * h * 4u);
+    int use_16 = (!is_dxt && w > 0u && h > 0u && (w * h) > 65536u && byte_size >= w * h * 4u);
     u8 gcm_fmt = (u8)(0x85u | 0x20u);
     u32 pitch  = w * 4u;
     if (d3dfmt == D3DFMT_DXT1) {
@@ -783,8 +785,12 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
         uint32_t np = w * h;
         for (uint32_t i = 0u; i < np; i++) {
             uint32_t c = sp[i];
-            dp[i] = (uint16_t)(((c >> 16) & 0xF000u) | ((c >> 12) & 0x0F00u) |
-                               ((c >>  8) & 0x00F0u) | ((c >>  4) & 0x000Fu));
+            uint32_t a = ((c >> 24) & 0xFFu) + 8u; if (a > 255u) a = 255u;
+            uint32_t r = ((c >> 16) & 0xFFu) + 8u; if (r > 255u) r = 255u;
+            uint32_t g = ((c >>  8) & 0xFFu) + 8u; if (g > 255u) g = 255u;
+            uint32_t b = ( c        & 0xFFu) + 8u; if (b > 255u) b = 255u;
+            dp[i] = (uint16_t)(((a & 0xF0u) << 8) | ((r & 0xF0u) << 4) |
+                               (g & 0xF0u) | (b >> 4));
         }
     } else {
         memcpy(rt->vram_ptr, pixels, byte_size);
@@ -983,10 +989,12 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     const gcmTexture *tex  = use_tex0 ? &g_rsx_texs[t0].gcm_tex : &g_white_tex.gcm_tex;
     const gcmTexture *tex1 = use_tex1 ? &g_rsx_texs[t1].gcm_tex : &g_white_tex.gcm_tex;
 
+    int is_2pass_lm = (st->rs[D3DRS_ALPHABLENDENABLE] != 0u &&
+                       st->rs[D3DRS_SRCBLEND] == 9u && st->rs[D3DRS_DESTBLEND] == 1u) ? 1 : 0;
     int want_4x = (cop0 == 6u || cop1 == 6u) ? 1 : 0;
-    int want_2x = (want_4x || cop0 == 5u || cop1 == 5u) ? 1 : 0;
+    int want_2x = (want_4x || cop0 == 5u || cop1 == 5u || is_2pass_lm) ? 1 : 0;
     RsxPackCtx pctx;
-    pack_ctx_init(&pctx, st, color_mode, want_2x);
+    pack_ctx_init(&pctx, st, color_mode, want_2x, want_4x);
 
     /* Native indexed path: pack unique vertices ONCE directly to VRAM + stream 16-bit index buffer */
     if (use_indexed) {
@@ -1413,7 +1421,6 @@ static void rsx_on_present(void) {
         g_err_z_fight = 0;
     }
 
-    cellSysutilCheckCallback();
     ps3_poll_input();
 }
 

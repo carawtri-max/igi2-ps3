@@ -52,16 +52,35 @@ static void mss_log(const char *msg) {
     igi2_logf("MSS", "%s", msg ? msg : "");
 }
 
-/* Lightweight atomic spinlock protecting voice/stream state between main & audio threads */
+/* v73: Cell LV2 mutex (eliminates PPU SMT spinlock starvation between main & audio threads) */
+#ifdef __lv2ppu__
+#include <sys/mutex.h>
+static sys_mutex_t g_mss_mtx = 0;
+static volatile int g_mss_mtx_ready = 0;
+static void mss_mtx_init(void) {
+    if (g_mss_mtx_ready) return;
+    sys_mutex_attr_t attr;
+    sysMutexAttrInitialize(attr);
+    attr.attr_protocol = SYS_MUTEX_PROTOCOL_FIFO;
+    attr.attr_recursive = SYS_MUTEX_ATTR_NON_RECURSIVE;
+    if (sysMutexCreate(&g_mss_mtx, &attr) == 0) g_mss_mtx_ready = 1;
+}
+static inline void mss_lock(void) {
+    if (!g_mss_mtx_ready) mss_mtx_init();
+    if (g_mss_mtx_ready) sysMutexLock(g_mss_mtx, 0);
+}
+static inline void mss_unlock(void) {
+    if (g_mss_mtx_ready) sysMutexUnlock(g_mss_mtx);
+}
+#else
 static volatile int g_mss_spin = 0;
 static inline void mss_lock(void) {
-    while (__sync_lock_test_and_set(&g_mss_spin, 1)) {
-        /* spin briefly */
-    }
+    while (__sync_lock_test_and_set(&g_mss_spin, 1)) {}
 }
 static inline void mss_unlock(void) {
     __sync_lock_release(&g_mss_spin);
 }
+#endif
 
 /* Miles Sound System (mss32.dll) status & format constants */
 #define MSS_SMP_FREE       1u
@@ -1541,7 +1560,7 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
     } else if (!strcmp(name, "_AIL_set_named_sample_file@20") || !strcmp(name, "_AIL_set_sample_file@12")) {
         uint32_t uva = 0, ulen = 0;
         uint32_t src_va  = (name[9] == 'n') ? a[2] : a[1];
-        uint32_t src_len = (name[9] == 'n') ? a[3] : 0x400000u;
+        uint32_t src_len = (name[9] == 'n') ? a[3] : 0x40000u; /* v73: 256KB safe cap instead of 4MB over-pin */
         MssVoice *v = get_2d(a[0]);
         if (v) {
             MssVoice tmp;
@@ -1720,7 +1739,8 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
     } else if (!strcmp(name, "_AIL_3D_sample_offset@4")) {
         MssVoice *v = get_3d(a[0]);
         r = v ? (uint32_t)v->pos_frames : 0u;
-    } else if (!strcmp(name, "_AIL_resume_3D_sample@4")) {
+    } else if (!strcmp(name, "_AIL_start_3D_sample@4") || !strcmp(name, "_AIL_resume_3D_sample@4")) {
+        int is_start_3d = (name[5] == 's');
         MssVoice *v = get_3d(a[0]);
         if (v) {
             uint32_t pin_va = 0, pin_len = 0;
@@ -1736,6 +1756,7 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
             voice_unpin_locked(v, &old_va, &old_len);
             v->pinned_addr = pin_va;
             v->pinned_len  = pin_len;
+            if (is_start_3d) v->pos_frames = 0.0;
             if (g_diag_plays < 8u) {
                 g_diag_plays++;
                 do_log = 1;

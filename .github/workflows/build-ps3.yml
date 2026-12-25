@@ -77,7 +77,7 @@ jobs:
         id: recomp-cache
         with:
           path: recomp_cache
-          key: igi2-recomp-v70-ilp32-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v25-${{ hashFiles('igi2.exe') }}
 
       - name: Build libigi2_recomp.a (v11 Per-Function Hot-Inline FastMem)
         if: steps.recomp-cache.outputs.cache-hit != 'true'
@@ -499,8 +499,8 @@ jobs:
               "5E0530", "49B770", "544530",
               "563B90", "581BA0", "5A5690", "5E3390", "57D700", "4AC350", "5833F0",
           ]
-          MAX_DEPTH = 4
-          MAX_HOT_FNS = 700
+          MAX_DEPTH = 3
+          MAX_HOT_FNS = 280
 
           any_def_re = re.compile(
               r'^[^\s#/][^\n;]*?\b([A-Za-z_][A-Za-z0-9_]*?([0-9A-Fa-f]{6,8}))\s*\([^;\n]*\)'
@@ -575,7 +575,7 @@ jobs:
 
           HOT_BEGIN = (
               '#pragma GCC push_options\n'
-              '#pragma GCC optimize ("O3", "unroll-loops")\n'
+              '#pragma GCC optimize ("O3")\n'
               '#undef GRD8\n#undef GRD16\n#undef GRD32\n#undef GRD64\n#undef GRDF32\n#undef GRDF64\n'
               '#undef GWR8\n#undef GWR16\n#undef GWR32\n#undef GWR64\n#undef GWRF32\n#undef GWRF64\n'
               '#undef PRD8\n#undef PRD16\n#undef PRD32\n#undef PRD64\n#undef PRDF32\n#undef PRDF64\n'
@@ -728,7 +728,7 @@ jobs:
           find recomp_out -maxdepth 1 -name '*.c' | sort | xargs -P"$(nproc)" -I{} bash -c '
             src="$1"
             base=$(basename "$src" .c)
-            "$PS3DEV/ppu/bin/ppu-gcc" -O2 -mcpu=cell -mtune=cell -mno-multiple -mno-update -freorder-blocks-and-partition -fno-math-errno -fno-trapping-math -fno-strict-aliasing -std=c11 -Wno-unused-variable -Wno-unused-function -Wno-unused-label -I./recomp_cache/include -I./recomp_out -c "$src" -o "recomp_obj/${base}.o"
+            "$PS3DEV/ppu/bin/ppu-gcc" -Os -mcpu=cell -mtune=cell -mno-multiple -mno-update -freorder-blocks-and-partition -fno-math-errno -fno-trapping-math -fno-strict-aliasing -std=c11 -Wno-unused-variable -Wno-unused-function -Wno-unused-label -I./recomp_cache/include -I./recomp_out -c "$src" -o "recomp_obj/${base}.o"
           ' _ {}
 
           "$PS3DEV/ppu/bin/ppu-ar" rcs recomp_cache/libigi2_recomp.a recomp_obj/*.o
@@ -739,7 +739,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: recomp_cache
-          key: igi2-recomp-v70-ilp32-${{ hashFiles('igi2.exe') }}
+          key: igi2-recomp-v25-${{ hashFiles('igi2.exe') }}
 
       - name: Verify recomp_cache
         run: |
@@ -829,17 +829,17 @@ jobs:
           print(f"[FP_SELECTED] {chosen_fp[0]} -> build/igi2_fp.fpo")
           open("build/igi2_fp.fpo", "wb").write(open(chosen_fp[1], "rb").read())
 
-          # 3) Compile 2-Stage MODULATE2X Fragment Program (5-insn 80B ucode)
+          # 3) Compile 2-Stage MODULATE2X Fragment Program (v73: RGB-only .xyz preserves alpha!)
           fp1x_len = os.path.getsize("build/igi2_fp.fpo")
           fp2x_candidates = [
-              ("fp20_2tex_2x_5i", ["-f", "-a"],
-               "!!FP2.0\n#profile fp40\n#var float4 col : $vin.COLOR0 : COL0 : 0 : 1\n#var float2 uv0 : $vin.TEXCOORD0 : TEX0 : 1 : 1\n#var float2 uv1 : $vin.TEXCOORD1 : TEX1 : 2 : 1\n#var sampler2D tex0 : TEXUNIT0 : texunit 0 : 3 : 1\n#var sampler2D tex1 : TEXUNIT1 : texunit 1 : 4 : 1\n#var float4 main : $vout.COLOR : COL : -1 : 1\nTEX   R0, f[TEX0].xyxx, TEX0, 2D;\nTEX   R1, f[TEX1].xyxx, TEX1, 2D;\nMULR  R0, R0, R1;\nMULR  R0, R0, f[COL0];\nADDR  o[COLR], R0, R0;\nEND\n"),
-              ("arbfp_2tex_2x_nv2", ["-f", "-a"],
-               "!!ARBfp1.0\nOPTION NV_fragment_program2;\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL R0, R0, fragment.color.primary;\nADD result.color, R0, R0;\nEND\n"),
-              ("arbfp_2tex_2x_std", ["-f", "-a"],
-               "!!ARBfp1.0\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL R0, R0, fragment.color.primary;\nADD result.color, R0, R0;\nEND\n"),
+              ("fp20_2tex_2x_rgb", ["-f", "-a"],
+               "!!FP2.0\n#profile fp40\n#var float4 col : $vin.COLOR0 : COL0 : 0 : 1\n#var float2 uv0 : $vin.TEXCOORD0 : TEX0 : 1 : 1\n#var float2 uv1 : $vin.TEXCOORD1 : TEX1 : 2 : 1\n#var sampler2D tex0 : TEXUNIT0 : texunit 0 : 3 : 1\n#var sampler2D tex1 : TEXUNIT1 : texunit 1 : 4 : 1\n#var float4 main : $vout.COLOR : COL : -1 : 1\nTEX   R0, f[TEX0].xyxx, TEX0, 2D;\nTEX   R1, f[TEX1].xyxx, TEX1, 2D;\nMULR  R0, R0, R1;\nMULR  R0, R0, f[COL0];\nADDR  o[COLR].xyz, R0, R0;\nMOVR  o[COLR].w, R0.w;\nEND\n"),
+              ("arbfp_2tex_2x_rgb_nv2", ["-f", "-a"],
+               "!!ARBfp1.0\nOPTION NV_fragment_program2;\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL R0, R0, fragment.color.primary;\nADD R0.xyz, R0, R0;\nMOV result.color, R0;\nEND\n"),
               ("arbfp_2tex_2x_rgb", ["-f", "-a"],
                "!!ARBfp1.0\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL R0, R0, fragment.color.primary;\nADD R0.xyz, R0, R0;\nMOV result.color, R0;\nEND\n"),
+              ("fp20_2tex_2x_5i", ["-f", "-a"],
+               "!!FP2.0\n#profile fp40\n#var float4 col : $vin.COLOR0 : COL0 : 0 : 1\n#var float2 uv0 : $vin.TEXCOORD0 : TEX0 : 1 : 1\n#var float2 uv1 : $vin.TEXCOORD1 : TEX1 : 2 : 1\n#var sampler2D tex0 : TEXUNIT0 : texunit 0 : 3 : 1\n#var sampler2D tex1 : TEXUNIT1 : texunit 1 : 4 : 1\n#var float4 main : $vout.COLOR : COL : -1 : 1\nTEX   R0, f[TEX0].xyxx, TEX0, 2D;\nTEX   R1, f[TEX1].xyxx, TEX1, 2D;\nMULR  R0, R0, R1;\nMULR  R0, R0, f[COL0];\nADDR  o[COLR], R0, R0;\nEND\n"),
           ]
           chosen_fp2x = None
           for name, flags, src in fp2x_candidates:
@@ -866,14 +866,18 @@ jobs:
               print("[FP2X_FALLBACK] Using 1x FP as fallback")
               open("build/igi2_fp2x.fpo", "wb").write(open("build/igi2_fp.fpo", "rb").read())
 
-          # 4) Compile 2-Stage MODULATE4X Fragment Program (6-insn 96B ucode for indoor lightmaps)
+          # 4) Compile 2-Stage MODULATE4X Fragment Program (v73: RGB-only .xyz preserves alpha + strict size > fp2x!)
+          fp2x_len = os.path.getsize("build/igi2_fp2x.fpo")
+          fp4x_min = max(fp1x_len + 32, fp2x_len + 16)
           fp4x_candidates = [
+              ("fp20_2tex_4x_rgb", ["-f", "-a"],
+               "!!FP2.0\n#profile fp40\n#var float4 col : $vin.COLOR0 : COL0 : 0 : 1\n#var float2 uv0 : $vin.TEXCOORD0 : TEX0 : 1 : 1\n#var float2 uv1 : $vin.TEXCOORD1 : TEX1 : 2 : 1\n#var sampler2D tex0 : TEXUNIT0 : texunit 0 : 3 : 1\n#var sampler2D tex1 : TEXUNIT1 : texunit 1 : 4 : 1\n#var float4 main : $vout.COLOR : COL : -1 : 1\nTEX   R0, f[TEX0].xyxx, TEX0, 2D;\nTEX   R1, f[TEX1].xyxx, TEX1, 2D;\nMULR  R0, R0, R1;\nMULR  R0, R0, f[COL0];\nADDR  R0.xyz, R0, R0;\nADDR  o[COLR].xyz, R0, R0;\nMOVR  o[COLR].w, R0.w;\nEND\n"),
+              ("arbfp_2tex_4x_rgb_nv2", ["-f", "-a"],
+               "!!ARBfp1.0\nOPTION NV_fragment_program2;\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL R0, R0, fragment.color.primary;\nADD R0.xyz, R0, R0;\nADD R0.xyz, R0, R0;\nMOV result.color, R0;\nEND\n"),
+              ("arbfp_2tex_4x_rgb", ["-f", "-a"],
+               "!!ARBfp1.0\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL R0, R0, fragment.color.primary;\nADD R0.xyz, R0, R0;\nADD R0.xyz, R0, R0;\nMOV result.color, R0;\nEND\n"),
               ("fp20_2tex_4x_6i", ["-f", "-a"],
                "!!FP2.0\n#profile fp40\n#var float4 col : $vin.COLOR0 : COL0 : 0 : 1\n#var float2 uv0 : $vin.TEXCOORD0 : TEX0 : 1 : 1\n#var float2 uv1 : $vin.TEXCOORD1 : TEX1 : 2 : 1\n#var sampler2D tex0 : TEXUNIT0 : texunit 0 : 3 : 1\n#var sampler2D tex1 : TEXUNIT1 : texunit 1 : 4 : 1\n#var float4 main : $vout.COLOR : COL : -1 : 1\nTEX   R0, f[TEX0].xyxx, TEX0, 2D;\nTEX   R1, f[TEX1].xyxx, TEX1, 2D;\nMULR  R0, R0, R1;\nMULR  R0, R0, f[COL0];\nADDR  R0, R0, R0;\nADDR  o[COLR], R0, R0;\nEND\n"),
-              ("arbfp_2tex_4x_nv2", ["-f", "-a"],
-               "!!ARBfp1.0\nOPTION NV_fragment_program2;\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL R0, R0, fragment.color.primary;\nADD R0, R0, R0;\nADD result.color, R0, R0;\nEND\n"),
-              ("arbfp_2tex_4x_std", ["-f", "-a"],
-               "!!ARBfp1.0\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL R0, R0, fragment.color.primary;\nADD R0, R0, R0;\nADD result.color, R0, R0;\nEND\n"),
           ]
           chosen_fp4x = None
           for name, flags, src in fp4x_candidates:
@@ -885,8 +889,8 @@ jobs:
                   print(f"[FP4X_TEST] {name}: rc={r.returncode} err={r.stderr.strip()}")
                   continue
               data = open(tmp_out, "rb").read()
-              if len(data) < fp1x_len + 32:
-                  print(f"[FP4X_TEST] {name}: file={len(data)}B (need >= {fp1x_len + 32}B)")
+              if len(data) < fp4x_min:
+                  print(f"[FP4X_TEST] {name}: file={len(data)}B (need >= {fp4x_min}B)")
                   continue
               last_op, last_end, _ = decode_insn(data[-16:])
               is_valid = (last_end == 1 and last_op != 0)
@@ -1035,7 +1039,7 @@ jobs:
               return code, toc
 
           # Match HenryKun55/igi-recomp symbols: f_00579490 (GuestFastFn) and w_00579490 (GuestFn wrapper)
-          pat = re.compile(r'^\.?(f|w)_0*(579490|57A660|5AB030|5BAD60|588050|5BC940|5BB910|5BAFC0|5F9950|5921F0|5F9860|5F95F0|5F61D0|5FC1A0|5F71E0|5F8790|591780|5E6FE0|5830D0|580AA0|509850|59E0B0|468D90|4E0A60|5351B0|58E380|5FDF50|5CD2D0|4F6280|58E5B0|4EEF00|4C3EE0|55A790|55A810|564B30|5A9520|55FB50)$', re.IGNORECASE)
+          pat = re.compile(r'^\.?(f|w)_0*(579490|57A660|5AB030|5BAD60|588050|5BC940|5BB910|5BAFC0|5F9950|5921F0|5F9860|5F95F0|5F61D0|5FC1A0|5F71E0|5F8790|591780|5E6FE0|5830D0|580AA0|509850|59E0B0|468D90|4E0A60|5351B0|58E380|5FDF50|5CD2D0|4F6280|58E5B0|4EEF00|4C3EE0|55A790|55A810|564B30|5A9520|55FB50|57D700|5E3390)$', re.IGNORECASE)
           targets = {}
           for sname in syms:
               m = pat.match(sname)

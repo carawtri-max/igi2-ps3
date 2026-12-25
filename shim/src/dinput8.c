@@ -14,7 +14,7 @@
 #include <string.h>
 
 extern uint32_t guest_virt_alloc(uint32_t size);
-extern uint32_t win32_get_vclk_ms(void);
+extern uint32_t win32_peek_vclk_ms(void);
 extern void     igi2_logf(const char *tag, const char *fmt, ...);
 
 /* ---- Synthetic COM Thunk VA Range (0x7F200000 .. 0x7F2FFFFF) ---- */
@@ -107,6 +107,7 @@ static int32_t   g_mouse_dy = 0;
 static int32_t   g_mouse_dz = 0;
 static uint8_t   g_mouse_btn_hw[8];
 static uint8_t   g_mouse_btn_ds3[8];
+static uint8_t   g_mouse_btn_eff[8];   /* v73: unified effective button state */
 static uint8_t   g_mouse_btn_latch[8]; /* v69: 1-frame click latch for 15 FPS responsiveness */
 static uint32_t  g_seq = 1;
 
@@ -119,8 +120,8 @@ static uint32_t g_last_ts = 0u;
 static void ring_push(DI8Event *ring, uint32_t *head, uint32_t *tail, uint32_t ofs, uint32_t data) {
     uint32_t next = (*head + 1u) % DI8_RING_CAP;
     if (next == *tail) *tail = (*tail + 1u) % DI8_RING_CAP;
-    uint32_t ts = win32_get_vclk_ms();
-    if (ts <= g_last_ts) ts = g_last_ts + 1u;
+    uint32_t ts = win32_peek_vclk_ms();
+    if ((int32_t)(ts - g_last_ts) <= 0) ts = g_last_ts + 1u;
     g_last_ts = ts;
     ring[*head].dwOfs       = ofs;
     ring[*head].dwData      = data;
@@ -147,13 +148,21 @@ void dinput8_add_mouse_delta(int32_t dx, int32_t dy, int32_t dz) {
     if (dz != 0) ring_push(g_ms_ring, &g_ms_head, &g_ms_tail, 8u, (uint32_t)dz);
 }
 
+static void mouse_btn_sync(int btn_idx) {
+    uint8_t eff = g_mouse_btn_hw[btn_idx] | g_mouse_btn_ds3[btn_idx];
+    if (g_mouse_btn_eff[btn_idx] != eff) {
+        g_mouse_btn_eff[btn_idx] = eff;
+        ring_push(g_ms_ring, &g_ms_head, &g_ms_tail, (uint32_t)(12 + btn_idx), (uint32_t)eff);
+    }
+}
+
 void dinput8_set_mouse_button(int btn_idx, int down) {
     if (btn_idx < 0 || btn_idx >= 8) return;
     uint8_t v = down ? 0x80u : 0x00u;
     if (down) g_mouse_btn_latch[btn_idx] = 0x80u;
     if (g_mouse_btn_hw[btn_idx] != v) {
         g_mouse_btn_hw[btn_idx] = v;
-        ring_push(g_ms_ring, &g_ms_head, &g_ms_tail, (uint32_t)(12 + btn_idx), (uint32_t)v);
+        mouse_btn_sync(btn_idx);
     }
 }
 
@@ -192,16 +201,16 @@ void dinput8_update_ds3(float lx, float ly, float rx, float ry, uint32_t buttons
     uint8_t aim  = (buttons & DS3_L2) ? 0x80u : 0x00u;
     if (g_mouse_btn_ds3[0] != fire) {
         g_mouse_btn_ds3[0] = fire;
-        ring_push(g_ms_ring, &g_ms_head, &g_ms_tail, 12u, (uint32_t)fire);
+        mouse_btn_sync(0);
         static uint32_t s_r2_log = 0u;
         if (s_r2_log < 12u) {
             s_r2_log++;
-            igi2_logf("DI8_R2", "R2 fire=0x%02X ts=%u", (unsigned)fire, (unsigned)win32_get_vclk_ms());
+            igi2_logf("DI8_R2", "R2 fire=0x%02X ts=%u", (unsigned)fire, (unsigned)win32_peek_vclk_ms());
         }
     }
     if (g_mouse_btn_ds3[1] != aim) {
         g_mouse_btn_ds3[1] = aim;
-        ring_push(g_ms_ring, &g_ms_head, &g_ms_tail, 13u, (uint32_t)aim);
+        mouse_btn_sync(1);
     }
 }
 
@@ -219,6 +228,7 @@ void dinput8_init(void) {
     memset(g_keys_ds3, 0, sizeof(g_keys_ds3));
     memset(g_mouse_btn_hw, 0, sizeof(g_mouse_btn_hw));
     memset(g_mouse_btn_ds3, 0, sizeof(g_mouse_btn_ds3));
+    memset(g_mouse_btn_eff, 0, sizeof(g_mouse_btn_eff));
     memset(g_mouse_btn_latch, 0, sizeof(g_mouse_btn_latch));
     g_vtbl_di  = build_vtable(DI8_IFACE_DI,     11u);
     g_vtbl_dev = build_vtable(DI8_IFACE_DEVICE, 32u);
@@ -324,7 +334,7 @@ static uint32_t dispatch_dev(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
                     g_mouse_dx = g_mouse_dy = g_mouse_dz = 0;
                     uint32_t nb = (a1 >= 20u) ? 8u : 4u;
                     for (uint32_t i = 0; i < nb; i++) {
-                        WR8(a2 + 12u + i, g_mouse_btn_hw[i] | g_mouse_btn_ds3[i] | g_mouse_btn_latch[i]);
+                        WR8(a2 + 12u + i, g_mouse_btn_eff[i] | g_mouse_btn_latch[i]);
                         g_mouse_btn_latch[i] = 0u;
                     }
                 }
@@ -344,6 +354,7 @@ static uint32_t dispatch_dev(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
             uint32_t *tail = is_ms ? &g_ms_tail : &g_kb_tail;
             uint32_t cur = *tail;
             while (cur != *head && count < max_out) {
+                if (is_ms && ring[cur].dwOfs >= 12u && ring[cur].dwOfs < 20u) g_mouse_btn_latch[ring[cur].dwOfs - 12u] = 0u;
                 if (is_ms && ring[cur].dwOfs == 12u) {
                     static uint32_t s_ms_btn_log = 0u;
                     if (s_ms_btn_log < 12u) {

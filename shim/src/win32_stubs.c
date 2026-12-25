@@ -84,11 +84,14 @@ void win32_on_present(uint32_t frame_draws) {
     }
 }
 
+static uint64_t g_vclk_epoch_ns = 0u;
+
 static uint64_t win32_vclk_ns(void) {
     uint64_t now = ps3_get_qpc();
     if (g_vclk_real_last == 0u) {
         g_vclk_real_last = now;
-        g_vclk_virt_ns   = now;
+        g_vclk_epoch_ns  = now;
+        g_vclk_virt_ns   = 1000000000ULL; /* v73: boot-relative 1s base */
         return g_vclk_virt_ns;
     }
     uint64_t dt = (now > g_vclk_real_last) ? (now - g_vclk_real_last) : 0u;
@@ -107,7 +110,15 @@ static uint32_t win32_vclk_ms(void) {
     return (uint32_t)(win32_vclk_ns() / 1000000ULL);
 }
 
-/* v65: Exported for dinput8.c so GetDeviceData dwTimeStamp matches GetTickCount/timeGetTime exactly */
+/* v73: Non-mutating virtual clock peek for dinput8.c (does not drain frame budget) */
+uint32_t win32_peek_vclk_ms(void) {
+    if (g_vclk_real_last == 0u) return win32_vclk_ms();
+    uint64_t now = ps3_get_qpc();
+    uint64_t dt  = (now > g_vclk_real_last) ? (now - g_vclk_real_last) : 0u;
+    uint64_t add = !g_vclk_clamp_on ? dt : ((dt < g_vclk_budget_ns) ? dt : g_vclk_budget_ns);
+    return (uint32_t)((g_vclk_virt_ns + add) / 1000000ULL);
+}
+
 uint32_t win32_get_vclk_ms(void) {
     return win32_vclk_ms();
 }
@@ -730,7 +741,7 @@ static uint32_t win32_create_file(uint32_t lpFileName, uint32_t dwAccess, uint32
     }
     FILE *fp = fopen(ps3_path, mode);
     if (fp && !want_write) {
-        setvbuf(fp, NULL, _IOFBF, 262144u);
+        setvbuf(fp, NULL, _IOFBF, 32768u); /* v73: 32KB buffer (8MB vs 64MB worst-case RAM) */
     }
     fs_log("CreateFileA", wname, ps3_path, fp != NULL);
     if (!fp) {
@@ -775,7 +786,7 @@ static void fill_find_data(uint32_t lpFindData, const char *name, const char *fu
         ft = ((uint64_t)st.st_mtime * 10000000ULL) + 116444736000000000ULL;
 #endif
     }
-    for (uint32_t i = 0; i < 320u; i++) WR8(lpFindData + i, 0);
+    guest_mem_zero(lpFindData, 320u);
     WR32(lpFindData +  0u, attrs);
     WR32(lpFindData + 20u, (uint32_t)(ft & 0xFFFFFFFFu));
     WR32(lpFindData + 24u, (uint32_t)(ft >> 32));

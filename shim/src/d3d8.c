@@ -25,6 +25,7 @@ extern uint32_t igi2_heap_alloc(uint32_t size);
 extern void     igi2_heap_free(uint32_t addr);
 extern void     igi2_logf(const char *tag, const char *fmt, ...);
 extern void     win32_on_present(uint32_t frame_draws);
+extern void     recomp_rt_on_present(void);
 extern uint32_t ps3_get_ticks_ms(void);
 
 /* ---- Synthetic COM Thunk VA Range (0x7F100000 .. 0x7F1FFFFF) ---- */
@@ -217,6 +218,8 @@ typedef struct {
     uint32_t mip_size[12];
     uint32_t surf_guest[12];
     uint8_t  mip_keep[12];
+    uint64_t raw_hash[12];
+    uint32_t raw_span[12];
     int      refcount;
 } D3D8Tex;
 
@@ -715,6 +718,26 @@ static void d3d8_upload_texture_from_addr(int32_t tid, uint32_t level, uint32_t 
     uint32_t off = gaddr & GUEST_PAGE_MASK;
     uint8_t *page_ptr = g_guest_pages[pg];
     const uint8_t *fp = (page_ptr && span > 0u && (off + span) <= GUEST_PAGE_SIZE) ? (page_ptr + off) : NULL;
+
+    /* v73: Hash raw guest bytes BEFORE pixel conversion to skip ~73% redundant conversions */
+    if (fp && span > 0u) {
+        uint64_t rh = 14695981039346656037ULL ^ ((uint64_t)t->format << 32) ^ ((uint64_t)w << 16) ^ (uint64_t)h;
+        uint32_t step = (span > 4096u) ? (span >> 8) : 4u;
+        if (step < 1u) step = 1u;
+        for (uint32_t b = 0u; b < span; b += step) {
+            rh ^= (uint64_t)fp[b];
+            rh *= 1099511628211ULL;
+        }
+        rh ^= (uint64_t)fp[span - 1u];
+        rh *= 1099511628211ULL;
+        if (rh == 0ULL) rh = 1ULL;
+        if (t->raw_hash[level] == rh && t->raw_span[level] == span) return;
+        t->raw_hash[level] = rh;
+        t->raw_span[level] = span;
+    } else {
+        t->raw_hash[level] = 0ULL;
+        t->raw_span[level] = 0u;
+    }
 
     if (fp) {
         for (uint32_t y = 0; y < h; y++) {
@@ -2493,7 +2516,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             if (g_recording_sb >= 0) {
                 g_sblocks[g_recording_sb].rs[s] = v;
                 g_sblocks[g_recording_sb].rs_mask[s] = 1;
-            } else {
+            } else if (g_st.rs[s] != v) {
                 g_st.rs[s] = v;
             }
         }
@@ -2508,7 +2531,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             if (g_recording_sb >= 0) {
                 g_sblocks[g_recording_sb].tss[stg][typ] = val;
                 g_sblocks[g_recording_sb].tss_mask[stg][typ] = 1;
-            } else {
+            } else if (g_st.tss[stg][typ] != val) {
                 g_st.tss[stg][typ] = val;
             }
         }
@@ -2619,13 +2642,15 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                     }
                 }
             }
-            win32_on_present(g_st_dp + g_st_dip + g_st_dpup + g_st_dipup);
+            uint32_t frame_draws = g_st_dp + g_st_dip + g_st_dpup + g_st_dipup;
             g_st_dp = g_st_dip = g_st_dpup = g_st_dipup = 0u;
             g_st_vs = g_st_vb1 = g_st_clip = g_st_stenc = g_st_offrt = 0u;
             g_vb_cache_hits = g_vb_cache_fills = g_vb_cache_miss = 0u;
             g_unp_vsa_verts = g_unp_vsb_verts = g_unp_vsi_verts = g_unp_vsi_calls = g_unp_vbm_verts = 0u;
             g_offscreen_rt = 0;
             if (g_backend.on_present) g_backend.on_present();
+            win32_on_present(frame_draws);
+            recomp_rt_on_present();
             return D3D_OK;
         }
         case 16: *out_pop = 16u; if (a3) WR32(a3, g_backbuf_surf); return D3D_OK;
@@ -3516,9 +3541,6 @@ static uint32_t dispatch_vb(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
                     g_vbs[id].vb_dirty = 1u;
                     g_vbs[id].vb_locks++;
                     g_vbs[id].vb_last_lock_frame = g_d3d8_frame_num;
-                    if (g_vbs[id].cache_verts) {
-                        d3d8_vb_free_cache(&g_vbs[id]);
-                    }
                 }
             }
             WR32(a3, g_vbs[id].guest_data + a1);

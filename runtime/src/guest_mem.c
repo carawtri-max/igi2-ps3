@@ -55,7 +55,7 @@ void guest_mem_log_stats(const char *tag);
 #else
 #define IGI2_SWAP_SOFT_MB     166u        /* v62: 166 MiB dynamic cap (+6 MB freed by -Os EBOOT shrink) */
 #define IGI2_PHYS_CAP_MB      186u        /* hard upper safety cap */
-#define IGI2_RECLAIM_TRIG_MB  164u        /* v70: defer proactive scan until near soft cap (faster mission load) */
+#define IGI2_RECLAIM_TRIG_MB  154u        /* v73: reclaim sparse pages early before hitting VRAM/HDD swap */
 #endif
 
 #define IGI2_STACK_PAGE_MIN   0x91u       /* protect 0x09100000..0x093FFFFF guest stack */
@@ -198,7 +198,6 @@ static void discard_vram_page(uint32_t idx) {
     int16_t vslot = g_page_vram_slot[idx];
     if (vslot >= 0 && (uint32_t)vslot < IGI2_VRAM_SWAP_SLOTS) {
         g_vram_slot_used[vslot] = 0u;
-        g_vram_alloc_failed = 0;
         g_page_vram_slot[idx] = -1;
         if (g_vram_swapped_pages > 0u) g_vram_swapped_pages--;
     }
@@ -367,6 +366,7 @@ static int try_zram_compress(uint32_t idx, const uint8_t *p) {
             g_zram_scratch[out++] = (uint32_t)(v & 0xFFFFFFFFULL);
             g_zram_scratch[out++] = (uint32_t)(v >> 32);
             i += run;
+            if (i >= 4096u && out > (i * 5u) / 8u) return 0; /* v73: early bailout on poor ratio */
         } else {
             uint32_t lit_start = i;
             i++;
@@ -376,7 +376,7 @@ static int try_zram_compress(uint32_t idx, const uint8_t *p) {
             }
             uint32_t lcnt = i - lit_start;
             if (out + 1u + lcnt * 2u > max_u32) return 0;
-            if (i >= 4096u && out > (i * 15u) / 8u) return 0; /* Early bailout on dense/incompressible page */
+            if (i >= 4096u && out > (i * 5u) / 8u) return 0; /* v73: strict 31.25% bailout on dense page */
             g_zram_scratch[out++] = lcnt;
             for (uint32_t k = 0u; k < lcnt; k++) {
                 uint64_t lv = q[lit_start + k];
@@ -439,23 +439,31 @@ static int swap_out_lru_page_inner(uint32_t keep_page) {
      * g_page_ref[idx] is set to 1 on every igi2_rd32/wr32 and page fault.
      * Hot active pages (0x007..0x0C5 engine/.bss AND 0x1DF..0x1FF mission)
      * get a second chance and stay in RAM, while genuinely cold pages are evicted. */
-    for (uint32_t steps = 0u; steps < (IGI2_VM_PAGES * 4u); steps++) {
-        uint32_t idx = g_clock_hand;
-        g_clock_hand++;
-        if (g_clock_hand >= IGI2_VM_PAGES) g_clock_hand = 1u;
+    /* v73: 3-Tier Clock LRU (evict cold .res 0x100..0x1FF first, then heap 0x094..0x0FF, then .bss 0x007..0x093) */
+    static const uint32_t tier_lo[3] = { 0x100u, 0x094u, 0x007u };
+    static const uint32_t tier_hi[3] = { IGI2_VM_PAGES, 0x100u, 0x094u };
+    for (int pass = 0; pass < 3 && best_idx == 0u; pass++) {
+        uint32_t lo = tier_lo[pass];
+        uint32_t hi = tier_hi[pass];
+        uint32_t span = (hi > lo) ? (hi - lo) : 0u;
+        if (span == 0u) continue;
+        uint32_t start = (g_clock_hand >= lo && g_clock_hand < hi) ? g_clock_hand : lo;
+        for (uint32_t steps = 0u; steps < (span * 3u); steps++) {
+            uint32_t idx = start + (steps % span);
+            if (idx == 0u || idx == keep_page) continue;
+            if (idx >= 0x04u && idx <= 0x06u) continue; /* PE .text/.rdata/.data */
+            if (is_stack_page(idx)) continue;           /* active guest stack */
+            if (g_page_pinned[idx] > 0u) continue;      /* active audio sample buffer */
+            if (!g_guest_pages[idx]) continue;
 
-        if (idx == 0u || idx == keep_page) continue;
-        if (idx >= 0x04u && idx <= 0x06u) continue; /* PE .text/.rdata/.data */
-        if (is_stack_page(idx)) continue;           /* active guest stack */
-        if (g_page_pinned[idx] > 0u) continue;      /* active audio sample buffer */
-        if (!g_guest_pages[idx]) continue;
-
-        if (g_page_ref[idx] != 0u) {
-            g_page_ref[idx]--;                      /* multi-chance heat decay */
-            continue;
+            if (g_page_ref[idx] != 0u) {
+                g_page_ref[idx]--;
+                continue;
+            }
+            best_idx = idx;
+            g_clock_hand = (idx + 1u < hi) ? (idx + 1u) : lo;
+            break;
         }
-        best_idx = idx;
-        break;
     }
     if (best_idx == 0u) return 0;
 
@@ -648,6 +656,9 @@ static uint32_t guest_mem_reclaim_pages(uint32_t keep_page, int emergency) {
 
         uint32_t nz = count_nonzero_qwords_capped(p, max_qw);
         if (nz == 0u) {
+            discard_sparse_page(idx);
+            discard_swap_page(idx);
+            discard_zram_page(idx);
             free_1mb_page(idx);
             freed_zero++;
         } else if (nz <= max_qw) {
@@ -829,7 +840,9 @@ uint8_t *guest_page_fault(uint32_t page_idx) {
     g_page_ref[page_idx] = 1u;
 
     /* 1. Proactive zero + sparse-page reclaim before swap starts */
-    if ((g_vram_outs_total + g_swap_outs_total) == 0u && g_committed_pages >= g_reclaim_next_mb) {
+    static uint32_t s_last_proact_tick = 0u;
+    if (g_committed_pages >= g_reclaim_next_mb && (s_last_proact_tick == 0u || (g_fault_tick - s_last_proact_tick) >= 128u)) {
+        s_last_proact_tick = g_fault_tick;
         uint32_t freed = guest_mem_reclaim_pages(page_idx, 0);
         if (freed > 0u) {
             g_reclaim_next_mb = g_committed_pages + 32u;
@@ -1014,6 +1027,11 @@ void guest_mem_log_stats(const char *tag) {
  * On Cell PPU (Big-Endian PowerPC), GCC -O2 lowers memcpy + __builtin_bswap32/16
  * directly into single hardware lwbrx/stwbrx/lhbrx/sthbrx instructions! */
 static inline uint16_t gm_le16_rd(const uint8_t *p) {
+#if defined(__PPU__) || defined(__powerpc__) || defined(__powerpc64__)
+    uint16_t v;
+    __asm__ ("lhbrx %0, 0, %1" : "=r"(v) : "r"(p), "m"(*(const uint16_t *)p));
+    return v;
+#else
     uint16_t v;
     memcpy(&v, p, 2u);
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
@@ -1021,9 +1039,15 @@ static inline uint16_t gm_le16_rd(const uint8_t *p) {
 #else
     return v;
 #endif
+#endif
 }
 
 static inline uint32_t gm_le32_rd(const uint8_t *p) {
+#if defined(__PPU__) || defined(__powerpc__) || defined(__powerpc64__)
+    uint32_t v;
+    __asm__ ("lwbrx %0, 0, %1" : "=r"(v) : "r"(p), "m"(*(const uint32_t *)p));
+    return v;
+#else
     uint32_t v;
     memcpy(&v, p, 4u);
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
@@ -1031,20 +1055,29 @@ static inline uint32_t gm_le32_rd(const uint8_t *p) {
 #else
     return v;
 #endif
+#endif
 }
 
 static inline void gm_le16_wr(uint8_t *p, uint16_t v) {
+#if defined(__PPU__) || defined(__powerpc__) || defined(__powerpc64__)
+    __asm__ ("sthbrx %1, 0, %2" : "=m"(*(uint16_t *)p) : "r"(v), "r"(p));
+#else
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
     v = __builtin_bswap16(v);
 #endif
     memcpy(p, &v, 2u);
+#endif
 }
 
 static inline void gm_le32_wr(uint8_t *p, uint32_t v) {
+#if defined(__PPU__) || defined(__powerpc__) || defined(__powerpc64__)
+    __asm__ ("stwbrx %1, 0, %2" : "=m"(*(uint32_t *)p) : "r"(v), "r"(p));
+#else
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
     v = __builtin_bswap32(v);
 #endif
     memcpy(p, &v, 4u);
+#endif
 }
 
 /* Cold slow paths kept noinline so hot igi2_rd/wr compile as zero-stack-frame leaf functions! */
@@ -1163,7 +1196,7 @@ uint32_t igi2_rd32(uint32_t addr) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     uint8_t *p = g_guest_pages[idx];
     if (__builtin_expect(p != NULL && off <= GUEST_PAGE_SIZE - 4u, 1)) {
-        if (!g_page_ref[idx]) g_page_ref[idx] = 1u;
+        g_page_ref[idx] |= 1u;
         return gm_le32_rd(p + off);
     }
     return igi2_rd32_slow(addr);
@@ -1204,7 +1237,7 @@ void igi2_wr32(uint32_t addr, uint32_t val) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     uint8_t *p = g_guest_pages[idx];
     if (__builtin_expect(p != NULL && off <= GUEST_PAGE_SIZE - 4u, 1)) {
-        if (!g_page_ref[idx]) g_page_ref[idx] = 1u;
+        g_page_ref[idx] |= 1u;
         gm_le32_wr(p + off, val);
         return;
     }
