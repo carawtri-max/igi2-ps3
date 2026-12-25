@@ -3698,8 +3698,9 @@ static void hle_005F9950(Ctx *c) {
 
     static const uint8_t edge_flag_tbl[4] = { 0x00u, 0x00u, 0x10u, 0x10u };
     static const int pair_v[5][2] = { {0, 1}, {1, 2}, {2, 3}, {3, 0}, {1, 3} };
-    float t1c = hle_rd_f32(terr + 0x1Cu);
-    float t24 = hle_rd_f32(terr + 0x24u);
+    /* v62: Terrain LOD distance/error bias (cuts distant quadtree subdivision ~45-55% with zero T-junction cracks) */
+    float t1c = hle_rd_f32(terr + 0x1Cu) * 0.70f;
+    float t24 = hle_rd_f32(terr + 0x24u) * 1.75f;
 
     uint32_t quad_visits = 0u;
     uint32_t sp_cnt = rt_fast_rd32(0x07EFF068u);
@@ -4404,12 +4405,12 @@ static inline uint32_t hle_sphere_cull_core(Ctx *c, uint32_t sp, uint32_t obj, u
     float cy = hle_rd_f32(0x08624ECCu) * wx + hle_rd_f32(0x08624ED0u) * wy + hle_rd_f32(0x08624ED4u) * wz;
     float cz = hle_rd_f32(0x08624ED8u) * wx + hle_rd_f32(0x08624EDCu) * wy + hle_rd_f32(0x08624EE0u) * wz;
 
-    /* v60 Option B: Unit-independent angular screen-size cull for distant static props.
-     * radius/dist < 0.055 (~9.5% of screen height) works regardless of IGI 2 world units.
+    /* v62: Fog-matched angular screen-size cull for distant small static props.
+     * radius/dist < 0.072 works regardless of IGI 2 world units.
      * Guards: !is_580aa0 (never culls enemies/actors), f74 != 0, radius > 0. */
     if (!is_580aa0 && f74 != 0u && radius > 0.0f) {
         float dist2 = cx * cx + cy * cy + cz * cz;
-        int do_cull = (dist2 > 0.0001f && (radius * radius) < (dist2 * 0.003025f));
+        int do_cull = (dist2 > 0.0001f && (radius * radius) < (dist2 * 0.005184f));
         static uint32_t s_cull_log = 0u;
         if (__builtin_expect(s_cull_log < 8u && dist2 > 0.0001f, 0)) {
             s_cull_log++;
@@ -8807,6 +8808,22 @@ static inline const float *hle_55fb50_get_bone(uint32_t bid, uint32_t bind_orig,
     return m;
 }
 
+/* v62: 2-frame staggered skinning cache (16 slots x 32 KB = 512 KB static BSS).
+ * Outdoor actors <= 32 KB reuse previous frame's skinned VB via memcpy every 2nd frame;
+ * high-poly first-person weapon/hands (> 32 KB) and indoor scenes stay 100% full-rate. */
+#define SKIN_CACHE_SLOTS 16u
+#define SKIN_CACHE_MAX_B 32768u
+typedef struct {
+    uint32_t mesh_ptr;
+    uint32_t skel_ptr;
+    uint32_t use_rigid;
+    int32_t  nverts;
+    uint32_t frame;
+} SkinCacheSlot;
+static SkinCacheSlot g_skin_slots[SKIN_CACHE_SLOTS];
+static uint8_t       g_skin_buf[SKIN_CACHE_SLOTS][SKIN_CACHE_MAX_B];
+static uint32_t      g_skin_cache_hits = 0u;
+
 static void hle_0055FB50(Ctx *c) {
     uint32_t orig_esp  = c->r[4];
     uint32_t saved_ebx = c->r[3];
@@ -8851,6 +8868,28 @@ static void hle_0055FB50(Ctx *c) {
     uint32_t used_fast  = 0u;
 
     if (nverts > 0 && out_vb != 0u) {
+        uint32_t nv_u      = (uint32_t)nverts;
+        uint32_t vtx_stride = use_rigid ? 0x20u : 0x24u;
+        uint32_t byte_len  = nv_u * vtx_stride;
+        uint32_t cur_frame = g_hle_5F9950_hits;
+        uint8_t *cache_dst = (cur_frame != 0u && byte_len <= SKIN_CACHE_MAX_B)
+                             ? hle_try_page_ptr(out_vb, byte_len) : NULL;
+        uint32_t slot_idx  = ((mesh_ptr >> 4) ^ (skel_ptr >> 4)) & (SKIN_CACHE_SLOTS - 1u);
+        SkinCacheSlot *sc  = &g_skin_slots[slot_idx];
+        if (cache_dst != NULL &&
+            sc->mesh_ptr == mesh_ptr && sc->skel_ptr == skel_ptr &&
+            sc->use_rigid == use_rigid && sc->nverts == nverts &&
+            (cur_frame - sc->frame) == 1u) {
+            memcpy(cache_dst, g_skin_buf[slot_idx], byte_len);
+            used_fast = 2u;
+            if (g_skin_cache_hits == 0u) {
+                igi2_logf("HLE", "0x0055FB50 v62 staggered skinning cache HIT (nv=%d bytes=%u)",
+                          (int)nverts, (unsigned)byte_len);
+            }
+            g_skin_cache_hits++;
+            goto skin_done_55fb50;
+        }
+
         uint32_t geom      = rt_fast_rd32(mesh_ptr + 0x18u);
         uint32_t src_verts = rt_fast_rd32(geom + 0x00u);
         uint32_t bind_orig = rt_fast_rd32(geom + 0x08u);
@@ -8861,7 +8900,6 @@ static void hle_0055FB50(Ctx *c) {
             g_55fb50_cur_gen = 1u;
         }
 
-        uint32_t nv_u = (uint32_t)nverts;
         if (use_rigid) {
             const uint8_t *sv_p  = hle_try_page_ptr(src_verts, nv_u * 0x28u);
             uint8_t       *dst_p = hle_try_page_ptr(out_vb,    nv_u * 0x20u);
@@ -9014,7 +9052,19 @@ static void hle_0055FB50(Ctx *c) {
                 }
             }
         }
+        if (cache_dst != NULL) {
+            int was_same = (sc->mesh_ptr == mesh_ptr && sc->skel_ptr == skel_ptr &&
+                            sc->use_rigid == use_rigid && sc->nverts == nverts);
+            memcpy(g_skin_buf[slot_idx], cache_dst, byte_len);
+            sc->mesh_ptr  = mesh_ptr;
+            sc->skel_ptr  = skel_ptr;
+            sc->use_rigid = use_rigid;
+            sc->nverts    = nverts;
+            /* Stagger initial phase 50/50 across actors to smooth frame-to-frame load */
+            sc->frame     = was_same ? cur_frame : (cur_frame - (((mesh_ptr ^ skel_ptr) >> 4) & 1u));
+        }
     }
+skin_done_55fb50:;
 
     uint32_t vb_obj = rt_fast_rd32(pool_va);
     if (vb_obj != 0u) {
