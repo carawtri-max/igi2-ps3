@@ -191,6 +191,11 @@ void dinput8_update_ds3(float lx, float ly, float rx, float ry, uint32_t buttons
     if (g_mouse_btn_ds3[0] != fire) {
         g_mouse_btn_ds3[0] = fire;
         ring_push(g_ms_ring, &g_ms_head, &g_ms_tail, 12u, (uint32_t)fire);
+        static uint32_t s_r2_log = 0u;
+        if (s_r2_log < 12u) {
+            s_r2_log++;
+            igi2_logf("DI8_R2", "R2 fire=0x%02X ts=%u", (unsigned)fire, (unsigned)win32_get_vclk_ms());
+        }
     }
     if (g_mouse_btn_ds3[1] != aim) {
         g_mouse_btn_ds3[1] = aim;
@@ -260,6 +265,7 @@ static uint32_t dispatch_di(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
                     g_devs[i].guest_obj = guest_virt_alloc(16u);
                     WR32(g_devs[i].guest_obj, g_vtbl_dev);
                     if (a2) WR32(a2, g_devs[i].guest_obj);
+                    igi2_logf("DI8_DEV", "CreateDevice id=%d kind=%d g0=0x%08X", i, kind, (unsigned)(a1 ? RD32(a1) : 0u));
                     return DI_OK;
                 }
             }
@@ -314,6 +320,16 @@ static uint32_t dispatch_dev(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
                     WR32(a2 + 8u, (uint32_t)g_mouse_dz);
                     g_mouse_dx = g_mouse_dy = g_mouse_dz = 0;
                     uint32_t nb = (a1 >= 20u) ? 8u : 4u;
+                    uint8_t b0 = g_mouse_btn_hw[0] | g_mouse_btn_ds3[0];
+                    static uint8_t s_prev_st_b0 = 0xFFu;
+                    static uint32_t s_st_log = 0u;
+                    if (b0 != s_prev_st_b0 && s_st_log < 12u) {
+                        s_prev_st_b0 = b0;
+                        s_st_log++;
+                        igi2_logf("DI8_ST", "GetDeviceState cb=%u btn0=0x%02X hw=0x%02X ds3=0x%02X ts=%u",
+                                  (unsigned)a1, (unsigned)b0, (unsigned)g_mouse_btn_hw[0],
+                                  (unsigned)g_mouse_btn_ds3[0], (unsigned)win32_get_vclk_ms());
+                    }
                     for (uint32_t i = 0; i < nb; i++)
                         WR8(a2 + 12u + i, g_mouse_btn_hw[i] | g_mouse_btn_ds3[i]);
                 }

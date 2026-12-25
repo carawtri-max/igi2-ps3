@@ -542,9 +542,10 @@ static inline void pack_ctx_init(RsxPackCtx *ctx, const D3D8StateSnapshot *st,
     ctx->use_u1_1   = ((st->tss[1][11] & 0x0Fu) == 1u) ? 1 : 0;
     ctx->tf_rgba    = argb_to_be_rgba(st->rs[D3DRS_TEXTUREFACTOR]);
     uint32_t amb    = st->rs[D3DRS_AMBIENT];
-    uint32_t ar     = 31u + ((((amb >> 16) & 0xFFu) * 224u + 127u) / 255u);
-    uint32_t ag     = 31u + ((((amb >>  8) & 0xFFu) * 224u + 127u) / 255u);
-    uint32_t ab     = 31u + ((( amb        & 0xFFu) * 224u + 127u) / 255u);
+    /* v67: Lift indoor ambient floor (12% -> 46%) since D3D8 SetLight dynamic lights are unemulated */
+    uint32_t ar     = 118u + ((((amb >> 16) & 0xFFu) * 137u + 127u) / 255u);
+    uint32_t ag     = 118u + ((((amb >>  8) & 0xFFu) * 137u + 127u) / 255u);
+    uint32_t ab     = 118u + ((( amb        & 0xFFu) * 137u + 127u) / 255u);
     ctx->amb_rgba   = (ar << 24) | (ag << 16) | (ab << 8) | 0xFFu;
     ctx->scale_2x   = (want_2x && !g_fp2x_is_real) ? 1 : 0;
 }
@@ -1142,6 +1143,24 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         g_f_draws_2d++;
     } else {
         g_f_draws_3d++;
+        {
+            static uint32_t s_dark_log = 0u;
+            if (s_dark_log < 8u && !bl_en && tri_add >= 8u) {
+                uint32_t c0 = out[0].rgba;
+                uint32_t lum = ((c0 >> 24) & 0xFFu) + ((c0 >> 16) & 0xFFu) + ((c0 >> 8) & 0xFFu);
+                uint32_t amb_v = st->rs[D3DRS_AMBIENT];
+                uint32_t alum = ((amb_v >> 16) & 0xFFu) + ((amb_v >> 8) & 0xFFu) + (amb_v & 0xFFu);
+                if (lum < 150u || (st->rs[D3DRS_LIGHTING] && alum < 150u)) {
+                    s_dark_log++;
+                    igi2_logf("DARK_3D", "#%u f=%u tris=%u rhw=%u hd=%u lgt=%u amb=0x%08X diff=0x%08X out=0x%08X cop0=%u cop1=%u t0=%d t1=%d u1=%d",
+                              (unsigned)s_dark_log, (unsigned)g_frame_count, (unsigned)tri_add,
+                              (unsigned)verts[0].is_rhw, (unsigned)verts[0].has_diffuse,
+                              (unsigned)st->rs[D3DRS_LIGHTING], (unsigned)amb_v,
+                              (unsigned)verts[0].diffuse, (unsigned)c0,
+                              (unsigned)cop0, (unsigned)cop1, (int)t0, (int)t1, use_tex1);
+                }
+            }
+        }
         if (use_tex1) g_f_st1_draws++;
         if (!use_tex0 && !use_tex1) g_f_notex_draws++;
         if ((g_frame_count % 60u) == 0u && tri_add >= 4u) {
