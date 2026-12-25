@@ -66,7 +66,7 @@ void guest_mem_log_stats(const char *tag);
 #ifdef IGI2_TEST_VRAM_SLOTS
 #define IGI2_VRAM_SWAP_SLOTS  ((uint32_t)(IGI2_TEST_VRAM_SLOTS))
 #else
-#define IGI2_VRAM_SWAP_SLOTS  160u        /* Tier-1: 136 MB RSX GDDR3 VRAM swap (eliminates HDD swap!) */
+#define IGI2_VRAM_SWAP_SLOTS  120u        /* Tier-1: 136 MB RSX GDDR3 VRAM swap (eliminates HDD swap!) */
 #endif
 #define IGI2_MAX_SWAP_SLOTS   384u        /* Tier-2: up to 384 MB compact swap file on PS3 HDD */
 

@@ -1007,8 +1007,12 @@ static void v21_dump_bytes(FILE *dfp, const char *tag, uint32_t va, uint32_t len
     if (dfp) fflush(dfp);
 }
 
+/* v69: Forward-declare fast inline page-table helpers so all 285 hle_rd/wr_f32 sites inline */
+static inline uint32_t rt_fast_rd32(uint32_t addr);
+static inline void     rt_fast_wr32(uint32_t addr, uint32_t val);
+
 static inline float hle_rd_f32(uint32_t va) {
-    uint32_t u = igi2_rd32(va);
+    uint32_t u = rt_fast_rd32(va);
     float f;
     memcpy(&f, &u, sizeof(f));
     return f;
@@ -1017,12 +1021,12 @@ static inline float hle_rd_f32(uint32_t va) {
 static inline void hle_wr_f32(uint32_t va, float f) {
     uint32_t u;
     memcpy(&u, &f, sizeof(u));
-    igi2_wr32(va, u);
+    rt_fast_wr32(va, u);
 }
 
 static inline double hle_rd_f64(uint32_t va) {
-    uint64_t lo = (uint64_t)igi2_rd32(va);
-    uint64_t hi = (uint64_t)igi2_rd32(va + 4u);
+    uint64_t lo = (uint64_t)rt_fast_rd32(va);
+    uint64_t hi = (uint64_t)rt_fast_rd32(va + 4u);
     uint64_t u = lo | (hi << 32);
     double d;
     memcpy(&d, &u, sizeof(d));
@@ -1032,8 +1036,21 @@ static inline double hle_rd_f64(uint32_t va) {
 static inline void hle_wr_f64(uint32_t va, double d) {
     uint64_t u;
     memcpy(&u, &d, sizeof(u));
-    igi2_wr32(va,      (uint32_t)(u & 0xFFFFFFFFu));
-    igi2_wr32(va + 4u, (uint32_t)(u >> 32));
+    rt_fast_wr32(va,      (uint32_t)(u & 0xFFFFFFFFu));
+    rt_fast_wr32(va + 4u, (uint32_t)(u >> 32));
+}
+
+static inline float hle_fast_exp_neg(float d) {
+    if (d <= 0.0f) return 1.0f;
+    if (d >= 12.0f) return 0.0f;
+    float x = d * 1.44269504f;
+    int n = (int)x;
+    float f = x - (float)n;
+    float p = 1.0f + f * (-0.69314718f + f * (0.24022650f - 0.05550411f * f));
+    uint32_t bits = (uint32_t)(127 - n) << 23;
+    float pow2;
+    memcpy(&pow2, &bits, 4u);
+    return p * pow2;
 }
 
 static void hle_00579490(Ctx *c);
@@ -1395,7 +1412,7 @@ static inline void rt_fast_wr32(uint32_t addr, uint32_t val) {
         uint8_t *base = g_guest_pages[pg];
         if (__builtin_expect(base != NULL, 1)) {
 #if defined(__lv2ppu__) || defined(__powerpc64__) || defined(__powerpc__)
-            __asm__ ("stwbrx %0, 0, %1" :: "r"(val), "r"(base + off) : "memory");
+            __asm__ ("stwbrx %1, 0, %2" : "=m"(*(uint32_t *)(base + off)) : "r"(val), "r"(base + off));
             return;
 #else
             memcpy(base + off, &val, 4u);
@@ -1433,7 +1450,7 @@ static inline void rt_fast_wr16(uint32_t addr, uint16_t val) {
         uint8_t *base = g_guest_pages[pg];
         if (__builtin_expect(base != NULL, 1)) {
 #if defined(__lv2ppu__) || defined(__powerpc64__) || defined(__powerpc__)
-            __asm__ ("sthbrx %0, 0, %1" :: "r"(val), "r"(base + off) : "memory");
+            __asm__ ("sthbrx %1, 0, %2" : "=m"(*(uint16_t *)(base + off)) : "r"(val), "r"(base + off));
             return;
 #else
             memcpy(base + off, &val, 2u);
@@ -1488,7 +1505,7 @@ static inline float hle_le_rdf32(const uint8_t *p) {
 
 static inline void hle_le_wr32(uint8_t *p, uint32_t v) {
 #if defined(__lv2ppu__) || defined(__powerpc64__) || defined(__powerpc__)
-    __asm__ ("stwbrx %0, 0, %1" : : "r"(v), "r"(p) : "memory");
+    __asm__ ("stwbrx %1, 0, %2" : "=m"(*(uint32_t *)p) : "r"(v), "r"(p));
 #else
     memcpy(p, &v, 4u);
 #endif
@@ -1896,7 +1913,10 @@ static void hle_00579490(Ctx *c) {
         igi2_logf("HLE", "0x00579490 native C scene pass loop active! (v21)");
         FILE *dfp = fopen("/dev_hdd0/game/IGI200000/USRDIR/igi2_dumps.txt", "w");
         v21_dump_bytes(dfp, "DUMP_4AC350", 0x004AC350u, 2048u);
-        v21_dump_bytes(dfp, "DUMP_50C5C0", 0x0050C5C0u, 2048u);
+        v21_dump_bytes(dfp, "DUMP_5A5690", 0x005A5690u, 2048u);
+        v21_dump_bytes(dfp, "DUMP_5E3390", 0x005E3390u, 2048u);
+        v21_dump_bytes(dfp, "DUMP_57D700", 0x0057D700u, 2048u);
+        v21_dump_bytes(dfp, "DUMP_602000", 0x00602000u, 4096u);
         if (dfp) fclose(dfp);
     }
     g_hle_579490_hits++;
@@ -2966,7 +2986,7 @@ static inline void hle_5f9860_core(uint32_t terr, uint32_t lod,
             rt_fast_wr32(out_h_va, hle_f32_to_u32(h0 * k - hx - hy));
         }
     }
-    igi2_wr8(out_mat_va, igi2_rd8(m_arr + (uint32_t)idx));
+    rt_fast_wr8(out_mat_va, rt_fast_rd8(m_arr + (uint32_t)idx));
 }
 
 static void hle_005F9860(Ctx *c) {
@@ -3415,9 +3435,9 @@ static inline void hle_5f61d0_core(Ctx *c, uint32_t call_sp, const TerrainFrameC
     float fz = hle_rd_f32(v_cur + 8u);
 
     if (morph_in < c_aa8) {
-        float c_b18 = tc ? tc->c_b18 : hle_rd_f32(0x006A6B18u);
         float avg_z = (hle_rd_f32(v_vb + 8u) + hle_rd_f32(v_va + 8u)) * c_ab8;
-        float w     = (c_aa8 - cosf(morph_in * c_b18)) * c_ab8;
+        float mt    = (morph_in > 0.0f) ? morph_in : 0.0f;
+        float w     = mt * mt * (3.0f - 2.0f * mt); /* v69: Hermite smoothstep replaces cosf */
         fz = avg_z + (fz - avg_z) * w;
         rt_fast_wrf32(v_cur + 8u, fz);
     }
@@ -3442,7 +3462,7 @@ static inline void hle_5f61d0_core(Ctx *c, uint32_t call_sp, const TerrainFrameC
              hle_rd_f32(0x083403CCu)) * hle_rd_f32(0x0834DCBCu);
         ad0_f = (float)rt_fast_rdf64(0x006A6AD0u);
     }
-    float fog = ad0_f * expf(-d);
+    float fog = ad0_f * hle_fast_exp_neg(d); /* v69: fast exp(-d) replaces libm expf */
     rt_fast_wrf32(vb_cur + 0x0Cu, fog);
 
     uint32_t terr_g = tc ? tc->terr : rt_fast_rd32(0x083403ECu);

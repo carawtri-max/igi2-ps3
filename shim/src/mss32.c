@@ -497,7 +497,7 @@ static int decode_guest_ima_adpcm(MssVoice *v, uint32_t data_va, uint32_t data_l
 
     uint32_t blocks = (data_len + block_align - 1u) / block_align;
     uint32_t max_frames = blocks * (1u + (uint32_t)(block_align - channels * 4u) * 2u / channels) + 16u;
-    if (max_frames > 16u * 1024u * 1024u) return 0; /* safety cap */
+    if (max_frames > 2u * 1024u * 1024u) return 0; /* v69: 8MB safety cap */
 
     int16_t *out = (int16_t *)malloc((size_t)max_frames * channels * sizeof(int16_t));
     if (!out) return 0;
@@ -1195,6 +1195,10 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
             if (ulen) { unpin_va[n_unpin] = uva; unpin_len[n_unpin++] = ulen; }
             voice_free_host_pcm(&g_v3d[i]);
         }
+        for (int i = 0; i < MSS_MAX_STREAMS; i++) {
+            stream_free_mp3(&g_streams[i]);
+            if (g_streams[i].fp) fclose(g_streams[i].fp);
+        }
         memset(g_v2d, 0, sizeof(g_v2d));
         memset(g_v3d, 0, sizeof(g_v3d));
         memset(g_streams, 0, sizeof(g_streams));
@@ -1670,6 +1674,7 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
             uint32_t ch   = RD32(a[1] + 20u);
             v->fmt = (ch >= 2u) ? ((bits == 16u) ? MSS_DIG_STEREO_16 : MSS_DIG_STEREO_8)
                                 : ((bits == 16u) ? MSS_DIG_MONO_16 : MSS_DIG_MONO_8);
+            v->signed_pcm = (bits == 16u) ? 1 : 0;
             v->pos_frames = 0.0;
             r = 1;
         }
@@ -1765,24 +1770,29 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
         char wpath[256], ppath[512];
         read_guest_cstr(a[1], wpath, sizeof(wpath));
         FILE *fp = open_stream_ps3(wpath, ppath, sizeof(ppath));
+        MssStream tmp_st;
+        memset(&tmp_st, 0, sizeof(MssStream));
+        tmp_st.used = 1;
+        tmp_st.status = MSS_SMP_STOPPED;
+        tmp_st.vol_l = tmp_st.vol_r = 1.0f;
+        tmp_st.loop_count = 1;
+        tmp_st.fp = fp;
+        if (tmp_st.fp) parse_stream_file(&tmp_st);
         mss_lock();
         int slot = -1;
         for (int i = 0; i < MSS_MAX_STREAMS; i++) {
             if (!g_streams[i].used) {
-                memset(&g_streams[i], 0, sizeof(MssStream));
-                g_streams[i].used = 1;
-                g_streams[i].status = MSS_SMP_STOPPED;
-                g_streams[i].vol_l = g_streams[i].vol_r = 1.0f;
-                g_streams[i].loop_count = 1;
-                g_streams[i].fp = fp;
-                if (g_streams[i].fp) parse_stream_file(&g_streams[i]);
+                g_streams[i] = tmp_st;
                 slot = i;
                 r = 0x3000u + (uint32_t)i;
                 break;
             }
         }
         mss_unlock();
-        if (slot < 0 && fp) fclose(fp);
+        if (slot < 0) {
+            stream_free_mp3(&tmp_st);
+            if (tmp_st.fp) fclose(tmp_st.fp);
+        }
         if (slot >= 0 && g_diag_streams < 12u) {
             g_diag_streams++;
             igi2_logf("MSS", "STREAM_OPEN '%s' ok=%d mp3=%d fmt=0x%X rate=%u ch=%u bytes=%u",

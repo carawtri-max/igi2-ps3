@@ -646,15 +646,24 @@ static int resolve_ps3_path(const char *win_path, char *out_abs, size_t max_len,
         int ok = resolve_ci_under(USRDIR_PC, rel, out_abs, max_len, 0);
         if (!ok) ok = resolve_ci_under(USRDIR_BASE, rel, out_abs, max_len, 0);
         if (!ok) snprintf(out_abs, max_len, "%.120s/%.380s", USRDIR_PC, rel);
-        e->hash = h; e->valid = 1; e->found = ok;
-        snprintf(e->key, sizeof(e->key), "%.*s", (int)(sizeof(e->key) - 1), rel);
-        snprintf(e->val, sizeof(e->val), "%.*s", (int)(sizeof(e->val) - 1), out_abs);
+        /* v69: Only cache positive hits so newly created saves/dirs are never shadowed by stale misses */
+        if (ok) {
+            e->hash = h; e->valid = 1; e->found = 1;
+            snprintf(e->key, sizeof(e->key), "%.*s", (int)(sizeof(e->key) - 1), rel);
+            snprintf(e->val, sizeof(e->val), "%.*s", (int)(sizeof(e->val) - 1), out_abs);
+        }
         return ok;
     }
     if (resolve_ci_under(USRDIR_PC, rel, out_abs, max_len, for_write)) return 1;
     if (resolve_ci_under(USRDIR_BASE, rel, out_abs, max_len, for_write)) return 1;
     snprintf(out_abs, max_len, "%.120s/%.380s", USRDIR_PC, rel);
     return 0;
+}
+
+static uint32_t g_pcache_gen = 1u;
+static void path_cache_invalidate(void) {
+    memset(g_path_cache, 0, sizeof(g_path_cache));
+    g_pcache_gen++;
 }
 
 /* ---- File Handle Table ---- */
@@ -681,8 +690,8 @@ static FindSlot g_finds[MAX_FINDS];
 static uint32_t win32_create_file(uint32_t lpFileName, uint32_t dwAccess, uint32_t dwCreate) {
     char wname[512], ps3_path[512];
     rd_cstr(lpFileName, wname, sizeof(wname));
-    int want_write = (dwAccess & 0x40000000u) != 0u || dwCreate == 2u || dwCreate == 4u;
-    typedef struct { uint32_t hash; char win[160]; char ps3[224]; } PathCacheEntry;
+    int want_write = (dwAccess & 0x40000000u) != 0u || dwCreate == 2u || dwCreate == 4u || dwCreate == 5u;
+    typedef struct { uint32_t hash; uint32_t gen; char win[160]; char ps3[224]; } PathCacheEntry;
     static PathCacheEntry s_pcache[256];
     int exists = 0;
     int cached_hit = 0;
@@ -695,7 +704,7 @@ static uint32_t win32_create_file(uint32_t lpFileName, uint32_t dwAccess, uint32
             h = (h ^ ch) * 16777619u;
         }
         PathCacheEntry *ce = &s_pcache[h & 255u];
-        if (ce->hash == h && ce->win[0] && ci_cmp(ce->win, wname) == 0) {
+        if (ce->gen == g_pcache_gen && ce->hash == h && ce->win[0] && ci_cmp(ce->win, wname) == 0) {
             snprintf(ps3_path, sizeof(ps3_path), "%s", ce->ps3);
             exists = 1;
             cached_hit = 1;
@@ -707,6 +716,7 @@ static uint32_t win32_create_file(uint32_t lpFileName, uint32_t dwAccess, uint32
             strlen(ps3_path) < sizeof(s_pcache[0].ps3)) {
             PathCacheEntry *ce = &s_pcache[h & 255u];
             ce->hash = h;
+            ce->gen  = g_pcache_gen;
             snprintf(ce->win, sizeof(ce->win), "%s", wname);
             snprintf(ce->ps3, sizeof(ce->ps3), "%s", ps3_path);
         }
@@ -714,7 +724,8 @@ static uint32_t win32_create_file(uint32_t lpFileName, uint32_t dwAccess, uint32
 
     const char *mode = "rb";
     if (want_write) {
-        mode = (dwCreate == 2u || !exists) ? "wb+" : "rb+";
+        mode = (dwCreate == 2u || dwCreate == 5u || !exists) ? "wb+" : "rb+";
+        path_cache_invalidate();
     }
     FILE *fp = fopen(ps3_path, mode);
     if (fp && !want_write) {
@@ -753,12 +764,20 @@ static void fill_find_data(uint32_t lpFindData, const char *name, const char *fu
     struct stat st;
     uint32_t attrs = 0x80u;
     uint32_t sz = 0u;
+    uint64_t ft = 126890000000000000ULL;
     if (stat(full, &st) == 0) {
         if (S_ISDIR(st.st_mode)) attrs = 0x10u;
         else sz = (uint32_t)st.st_size;
+#if defined(__PS3__) || defined(__lv2ppu__)
+        ft = ((uint64_t)st.st_mtim.tv_sec * 10000000ULL) + 116444736000000000ULL;
+#else
+        ft = ((uint64_t)st.st_mtime * 10000000ULL) + 116444736000000000ULL;
+#endif
     }
     for (uint32_t i = 0; i < 320u; i++) WR8(lpFindData + i, 0);
     WR32(lpFindData +  0u, attrs);
+    WR32(lpFindData + 20u, (uint32_t)(ft & 0xFFFFFFFFu));
+    WR32(lpFindData + 24u, (uint32_t)(ft >> 32));
     WR32(lpFindData + 32u, sz);
     wr_cstr(lpFindData + 44u, name, 260u);
 }
@@ -1373,13 +1392,18 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
             char wname[512], ps3_path[512];
             rd_cstr(a1, wname, sizeof(wname));
             resolve_ps3_path(wname, ps3_path, sizeof(ps3_path), 1);
+            for (char *p = ps3_path + 1; *p; p++) {
+                if (*p == '/') { *p = 0; mkdir(ps3_path, 0777); *p = '/'; }
+            }
             mkdir(ps3_path, 0777);
+            path_cache_invalidate();
             *out_eax = 1u; *io_esp += 12u; return 1;
         }
         if (strcmp(name, "DeleteFileA") == 0) {
             char wname[512], ps3_path[512];
             rd_cstr(a1, wname, sizeof(wname));
             if (resolve_ps3_path(wname, ps3_path, sizeof(ps3_path), 0)) remove(ps3_path);
+            path_cache_invalidate();
             *out_eax = 1u; *io_esp += 8u; return 1;
         }
         if (strcmp(name, "GetCurrentDirectoryA") == 0) {
@@ -1671,8 +1695,35 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         if (strcmp(name, "SetWindowTextA") == 0)      { *out_eax = 1u; *io_esp += 12u; return 1; }
         if (strcmp(name, "FindWindowA") == 0)         { *out_eax = 0u; *io_esp += 12u; return 1; }
         if (strcmp(name, "wsprintfA") == 0) {
-            if (a1 && a2) { char fmt[256]; rd_cstr(a2, fmt, sizeof(fmt)); wr_cstr(a1, fmt, 256u); *out_eax = (uint32_t)strlen(fmt); }
-            else *out_eax = 0u;
+            if (a1 && a2) {
+                char fmt[256], out[512];
+                rd_cstr(a2, fmt, sizeof(fmt));
+                size_t oi = 0u;
+                uint32_t arg_sp = *io_esp + 12u;
+                for (size_t fi = 0u; fmt[fi] && oi + 1u < sizeof(out); fi++) {
+                    if (fmt[fi] != '%') { out[oi++] = fmt[fi]; continue; }
+                    fi++;
+                    if (fmt[fi] == '%') { out[oi++] = '%'; continue; }
+                    int zero_pad = 0, width = 0;
+                    if (fmt[fi] == '0') { zero_pad = 1; fi++; }
+                    while (fmt[fi] >= '0' && fmt[fi] <= '9') { width = width * 10 + (fmt[fi] - '0'); fi++; }
+                    if (fmt[fi] == 'l' || fmt[fi] == 'h') fi++;
+                    char spec = fmt[fi];
+                    if (!spec) break;
+                    uint32_t v = RD32(arg_sp); arg_sp += 4u;
+                    char tmp[128]; tmp[0] = 0;
+                    if (spec == 'd' || spec == 'i') snprintf(tmp, sizeof(tmp), zero_pad ? "%0*d" : "%*d", width, (int32_t)v);
+                    else if (spec == 'u') snprintf(tmp, sizeof(tmp), zero_pad ? "%0*u" : "%*u", width, (unsigned)v);
+                    else if (spec == 'x') snprintf(tmp, sizeof(tmp), zero_pad ? "%0*x" : "%*x", width, (unsigned)v);
+                    else if (spec == 'X') snprintf(tmp, sizeof(tmp), zero_pad ? "%0*X" : "%*X", width, (unsigned)v);
+                    else if (spec == 'c') { tmp[0] = (char)(v & 0xFFu); tmp[1] = 0; }
+                    else if (spec == 's') { if (v) rd_cstr(v, tmp, sizeof(tmp)); }
+                    for (size_t ti = 0u; tmp[ti] && oi + 1u < sizeof(out); ti++) out[oi++] = tmp[ti];
+                }
+                out[oi] = 0;
+                wr_cstr(a1, out, sizeof(out));
+                *out_eax = (uint32_t)oi;
+            } else *out_eax = 0u;
             *io_esp += 4u; return 1;
         }
         if (strcmp(name, "DrawTextA") == 0 || strcmp(name, "DrawTextW") == 0) { *out_eax = 16u; *io_esp += 24u; return 1; }
@@ -1691,8 +1742,9 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         if (strcmp(name, "DeleteDC") == 0)            { *out_eax = 1u; *io_esp += 8u; return 1; }
         if (strcmp(name, "SetDeviceGammaRamp") == 0 || strcmp(name, "GetDeviceGammaRamp") == 0) { *out_eax = 1u; *io_esp += 12u; return 1; }
         if (strcmp(name, "CreateDIBSection") == 0) {
-            uint32_t bits = igi2_heap_alloc(256u * 256u * 4u);
-            if (a4) WR32(a4, bits);
+            static uint32_t s_dib_bits = 0u;
+            if (!s_dib_bits) s_dib_bits = igi2_heap_alloc(256u * 256u * 4u);
+            if (a4) WR32(a4, s_dib_bits);
             *out_eax = 0x44440002u; *io_esp += 28u; return 1;
         }
         if (strcmp(name, "CreateFontIndirectA") == 0) { *out_eax = 0x44440003u; *io_esp += 8u; return 1; }

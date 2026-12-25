@@ -111,7 +111,7 @@ extern void d3d8_register_backend(const D3D8BackendOps *ops);
 #define RSX_WIDTH          1280u
 #define RSX_HEIGHT         720u
 #define RSX_VRING_BYTES    (8u * 1024u * 1024u)
-#define RSX_DEFER_FREE_MAX 128u
+#define RSX_DEFER_FREE_MAX 2048u
 
 typedef struct {
     float    x, y, z, w;
@@ -208,9 +208,14 @@ static void rsx_defer_vram_free(void *ptr) {
             return;
         }
     }
-    /* Queue full: retire oldest entry immediately */
-    if (g_defer_free[0].ptr) {
-        rsxFree(g_defer_free[0].ptr);
+    /* v69: Queue full (2048): sync GPU once and flush all deferred frees safely */
+    if (g_ctx) rsxFinish(g_ctx, 0u);
+    for (u32 i = 0; i < RSX_DEFER_FREE_MAX; i++) {
+        if (g_defer_free[i].ptr) {
+            rsxFree(g_defer_free[i].ptr);
+            g_defer_free[i].ptr = NULL;
+            g_defer_free[i].retire_frame = 0;
+        }
     }
     g_defer_free[0].ptr = ptr;
     g_defer_free[0].retire_frame = g_frame_count + 4u;
@@ -518,8 +523,17 @@ typedef struct {
     int      use_u1_1;
     uint32_t tf_rgba;
     uint32_t amb_rgba;
+    uint32_t diff_floor;
     int      scale_2x;
 } RsxPackCtx;
+
+static inline uint32_t rgba_lift_floor(uint32_t rgba, uint32_t fl) {
+    uint32_t inv = 255u - fl;
+    uint32_t r = fl + ((((rgba >> 24) & 0xFFu) * inv + 127u) / 255u);
+    uint32_t g = fl + ((((rgba >> 16) & 0xFFu) * inv + 127u) / 255u);
+    uint32_t b = fl + ((((rgba >>  8) & 0xFFu) * inv + 127u) / 255u);
+    return (r << 24) | (g << 16) | (b << 8) | (rgba & 0xFFu);
+}
 
 static inline uint32_t argb_to_be_rgba(uint32_t d) {
     /* D3D8 ARGB8888 (0xAARRGGBB) -> BE memory [R,G,B,A] (0xRRGGBBAA) in 1 rotate */
@@ -547,6 +561,10 @@ static inline void pack_ctx_init(RsxPackCtx *ctx, const D3D8StateSnapshot *st,
     uint32_t ag     = 118u + ((((amb >>  8) & 0xFFu) * 137u + 127u) / 255u);
     uint32_t ab     = 118u + ((( amb        & 0xFFu) * 137u + 127u) / 255u);
     ctx->amb_rgba   = (ar << 24) | (ag << 16) | (ab << 8) | 0xFFu;
+    uint32_t alum   = ((amb >> 16) & 0xFFu) + ((amb >> 8) & 0xFFu) + (amb & 0xFFu);
+    int is_add      = (st->rs[D3DRS_ALPHABLENDENABLE] != 0u && st->rs[D3DRS_DESTBLEND] == 2u);
+    /* v69: Lift dark indoor vertex-lit walls when ambient is dim (skip additive FX) */
+    ctx->diff_floor = (!is_add && (ctx->lit_amb || alum < 300u)) ? 68u : 0u;
     ctx->scale_2x   = (want_2x && !g_fp2x_is_real) ? 1 : 0;
 }
 
@@ -581,6 +599,7 @@ static inline void pack_vertex(RsxGpuVert *dst, const D3D8Vert *src, const RsxPa
         rgba = ctx->tf_rgba;
     } else if (src->has_diffuse) {
         rgba = argb_to_be_rgba(src->diffuse);
+        if (src->is_rhw != 1u && ctx->diff_floor) rgba = rgba_lift_floor(rgba, ctx->diff_floor);
     } else if (src->is_rhw != 1u && ctx->lit_amb) {
         rgba = ctx->amb_rgba;
     } else {
@@ -962,11 +981,13 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                     RsxGpuVert *dv = &out[v];
                     float x = sv->px, y = sv->py, z = sv->pz;
                     uint32_t d = sv->diffuse;
+                    uint32_t c = (d << 8) | (d >> 24);
+                    if (pctx.diff_floor) c = rgba_lift_floor(c, pctx.diff_floor);
                     dv->x    = x * m0  + y * m4  + z * m8  + m12;
                     dv->y    = x * m1  + y * m5  + z * m9  + m13;
                     dv->z    = x * mz0 + y * mz1 + z * mz2 + mz3;
                     dv->w    = x * m3  + y * m7  + z * m11 + m15;
-                    dv->rgba = (d << 8) | (d >> 24);
+                    dv->rgba = c;
                     dv->u    = sv->u0; dv->v  = sv->v0;
                     dv->u1   = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
                 }
@@ -1004,11 +1025,13 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                     const D3D8Vert *sv = &verts[v];
                     RsxGpuVert *dv = &out[v];
                     uint32_t d = sv->diffuse;
+                    uint32_t c = (d << 8) | (d >> 24);
+                    if (pctx.diff_floor) c = rgba_lift_floor(c, pctx.diff_floor);
                     dv->x    = sv->px;
                     dv->y    = sv->py;
                     dv->z    = sv->pz * 2.0f - sv->rhw;
                     dv->w    = sv->rhw;
-                    dv->rgba = (d << 8) | (d >> 24);
+                    dv->rgba = c;
                     dv->u    = sv->u0; dv->v  = sv->v0;
                     dv->u1   = u1_on ? sv->u1 : sv->u0; dv->v1 = u1_on ? sv->v1 : sv->v0;
                 }
@@ -1127,8 +1150,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     rsxBindVertexArrayAttrib(g_ctx, 8u, 0u, base_off + 20u, stride, 2u, RSX_VTX_F32, GCM_LOCATION_RSX);
     rsxBindVertexArrayAttrib(g_ctx, 9u, 0u, base_off + 28u, stride, 2u, RSX_VTX_F32, GCM_LOCATION_RSX);
 
-    rsx_mem_barrier();
-    if (ring_wrapped) rsxInvalidateVertexCache(g_ctx);
+    if (ring_wrapped) { rsx_mem_barrier(); rsxInvalidateVertexCache(g_ctx); }
     if (use_indexed) {
         rsxDrawIndexArray(g_ctx, (u8)rsx_prim, idx_off, draw_verts, GCM_INDEX_TYPE_16B, GCM_LOCATION_RSX);
     } else {

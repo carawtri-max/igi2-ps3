@@ -107,6 +107,7 @@ static int32_t   g_mouse_dy = 0;
 static int32_t   g_mouse_dz = 0;
 static uint8_t   g_mouse_btn_hw[8];
 static uint8_t   g_mouse_btn_ds3[8];
+static uint8_t   g_mouse_btn_latch[8]; /* v69: 1-frame click latch for 15 FPS responsiveness */
 static uint32_t  g_seq = 1;
 
 static DI8Event  g_kb_ring[DI8_RING_CAP];
@@ -149,6 +150,7 @@ void dinput8_add_mouse_delta(int32_t dx, int32_t dy, int32_t dz) {
 void dinput8_set_mouse_button(int btn_idx, int down) {
     if (btn_idx < 0 || btn_idx >= 8) return;
     uint8_t v = down ? 0x80u : 0x00u;
+    if (down) g_mouse_btn_latch[btn_idx] = 0x80u;
     if (g_mouse_btn_hw[btn_idx] != v) {
         g_mouse_btn_hw[btn_idx] = v;
         ring_push(g_ms_ring, &g_ms_head, &g_ms_tail, (uint32_t)(12 + btn_idx), (uint32_t)v);
@@ -217,6 +219,7 @@ void dinput8_init(void) {
     memset(g_keys_ds3, 0, sizeof(g_keys_ds3));
     memset(g_mouse_btn_hw, 0, sizeof(g_mouse_btn_hw));
     memset(g_mouse_btn_ds3, 0, sizeof(g_mouse_btn_ds3));
+    memset(g_mouse_btn_latch, 0, sizeof(g_mouse_btn_latch));
     g_vtbl_di  = build_vtable(DI8_IFACE_DI,     11u);
     g_vtbl_dev = build_vtable(DI8_IFACE_DEVICE, 32u);
     g_inited   = 1;
@@ -320,18 +323,10 @@ static uint32_t dispatch_dev(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
                     WR32(a2 + 8u, (uint32_t)g_mouse_dz);
                     g_mouse_dx = g_mouse_dy = g_mouse_dz = 0;
                     uint32_t nb = (a1 >= 20u) ? 8u : 4u;
-                    uint8_t b0 = g_mouse_btn_hw[0] | g_mouse_btn_ds3[0];
-                    static uint8_t s_prev_st_b0 = 0xFFu;
-                    static uint32_t s_st_log = 0u;
-                    if (b0 != s_prev_st_b0 && s_st_log < 12u) {
-                        s_prev_st_b0 = b0;
-                        s_st_log++;
-                        igi2_logf("DI8_ST", "GetDeviceState cb=%u btn0=0x%02X hw=0x%02X ds3=0x%02X ts=%u",
-                                  (unsigned)a1, (unsigned)b0, (unsigned)g_mouse_btn_hw[0],
-                                  (unsigned)g_mouse_btn_ds3[0], (unsigned)win32_get_vclk_ms());
+                    for (uint32_t i = 0; i < nb; i++) {
+                        WR8(a2 + 12u + i, g_mouse_btn_hw[i] | g_mouse_btn_ds3[i] | g_mouse_btn_latch[i]);
+                        g_mouse_btn_latch[i] = 0u;
                     }
-                    for (uint32_t i = 0; i < nb; i++)
-                        WR8(a2 + 12u + i, g_mouse_btn_hw[i] | g_mouse_btn_ds3[i]);
                 }
             } else {
                 for (uint32_t i = 0; i < a1; i++) WR8(a2 + i, 0);

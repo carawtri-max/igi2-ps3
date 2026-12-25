@@ -21,6 +21,7 @@ jobs:
           fi
 
       - name: X-Ray Disasm 0x00579490, 0x0057A660 & 0x005AB030 (v14c)
+        if: false
         run: |
           if ! python3 -c "import capstone, pefile" 2>/dev/null; then
             DEBIAN_FRONTEND=noninteractive apt-get update -qq

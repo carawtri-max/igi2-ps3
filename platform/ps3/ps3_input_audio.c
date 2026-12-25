@@ -299,9 +299,11 @@ void ps3_poll_input(void) {
     if (g_ps3_exit_requested) ps3_clean_exit(0);
     if (!g_input_inited) ps3_input_init();
 
-    /* DualShock 3 */
+    /* DualShock 3 (v69: release all buttons cleanly on controller disconnect) */
+    static int s_ds3_connected = 0;
     padInfo pinfo;
     if (ioPadGetInfo(&pinfo) == 0 && pinfo.status[0]) {
+        s_ds3_connected = 1;
         padData pd;
         if (ioPadGetData(0, &pd) == 0 && pd.len > 0) {
             float lx = ((float)pd.ANA_L_H - 127.5f) / 127.5f;
@@ -327,6 +329,9 @@ void ps3_poll_input(void) {
             if (pd.BTN_RIGHT)    btns |= (1u << 15);
             dinput8_update_ds3(lx, ly, rx, ry, btns);
         }
+    } else if (s_ds3_connected) {
+        s_ds3_connected = 0;
+        dinput8_update_ds3(0.0f, 0.0f, 0.0f, 0.0f, 0u);
     }
 
     /* USB Keyboard (scan ports 0..3; configure RAW + PACKET once on connect, keep held keys on nb==0) */
@@ -334,7 +339,12 @@ void ps3_poll_input(void) {
     if (ioKbGetInfo(&kinfo) == 0) {
         for (u32 kp = 0u; kp < 4u; kp++) {
             if (!kinfo.status[kp]) {
-                g_kb_cfg_done[kp] = 0u;
+                if (g_kb_cfg_done[kp]) {
+                    g_kb_cfg_done[kp] = 0u;
+                    for (int d = 1; d < 256; d++) {
+                        if (g_prev_hid[d]) { dinput8_set_key((uint8_t)d, 0); g_prev_hid[d] = 0u; }
+                    }
+                }
                 continue;
             }
             if (!g_kb_cfg_done[kp]) {
@@ -396,11 +406,17 @@ void ps3_poll_input(void) {
         }
     }
 
-    /* USB Mouse (scan ports 0..3) */
+    /* USB Mouse (v69: per-port button tracking + disconnect release) */
+    static u8 s_mouse_btn_port[4] = { 0u, 0u, 0u, 0u };
     mouseInfo minfo;
     if (ioMouseGetInfo(&minfo) == 0) {
+        int any_change = 0;
+        u8 seen_down = 0u;
         for (u32 mp = 0u; mp < 4u; mp++) {
-            if (!minfo.status[mp]) continue;
+            if (!minfo.status[mp]) {
+                if (s_mouse_btn_port[mp]) { s_mouse_btn_port[mp] = 0u; any_change = 1; }
+                continue;
+            }
             mouseDataList ml;
             if (ioMouseGetDataList(mp, &ml) == 0 && ml.count > 0) {
                 int32_t dx = 0, dy = 0, dz = 0;
@@ -409,12 +425,21 @@ void ps3_poll_input(void) {
                     dy += (int32_t)ml.list[i].y_axis;
                     dz += (int32_t)ml.list[i].wheel;
                     u8 b = ml.list[i].buttons;
-                    dinput8_set_mouse_button(0, (b & 1u) != 0u);
-                    dinput8_set_mouse_button(1, (b & 2u) != 0u);
-                    dinput8_set_mouse_button(2, (b & 4u) != 0u);
+                    seen_down |= b;
+                    s_mouse_btn_port[mp] = b;
+                    any_change = 1;
                 }
                 if (dx || dy || dz) dinput8_add_mouse_delta(dx, dy, dz);
             }
+        }
+        if (any_change) {
+            u8 comb = s_mouse_btn_port[0] | s_mouse_btn_port[1] | s_mouse_btn_port[2] | s_mouse_btn_port[3];
+            if (seen_down & 1u) dinput8_set_mouse_button(0, 1);
+            if (seen_down & 2u) dinput8_set_mouse_button(1, 1);
+            if (seen_down & 4u) dinput8_set_mouse_button(2, 1);
+            dinput8_set_mouse_button(0, (comb & 1u) != 0u);
+            dinput8_set_mouse_button(1, (comb & 2u) != 0u);
+            dinput8_set_mouse_button(2, (comb & 4u) != 0u);
         }
     }
 }
