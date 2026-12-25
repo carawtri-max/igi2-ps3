@@ -1198,7 +1198,6 @@ uint32_t igi2_rd32(uint32_t addr) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     uint8_t *p = g_guest_pages[idx];
     if (__builtin_expect(p != NULL && off <= GUEST_PAGE_SIZE - 4u, 1)) {
-        if (g_page_ref[idx] < 2u) g_page_ref[idx] = 2u;
         return gm_le32_rd(p + off);
     }
     return igi2_rd32_slow(addr);
@@ -1239,7 +1238,6 @@ void igi2_wr32(uint32_t addr, uint32_t val) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     uint8_t *p = g_guest_pages[idx];
     if (__builtin_expect(p != NULL && off <= GUEST_PAGE_SIZE - 4u, 1)) {
-        if (g_page_ref[idx] < 2u) g_page_ref[idx] = 2u;
         gm_le32_wr(p + off, val);
         return;
     }

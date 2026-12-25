@@ -44,11 +44,13 @@ void igi2_logf(const char *tag, const char *fmt, ...) {
             fflush(g_log_fp);
         }
     }
-    printf("[%s] ", tag ? tag : "IGI2");
-    va_start(ap, fmt);
-    vprintf(fmt, ap);
-    va_end(ap);
-    putchar('\n');
+    if (log_tag_urgent(tag)) {
+        printf("[%s] ", tag ? tag : "IGI2");
+        va_start(ap, fmt);
+        vprintf(fmt, ap);
+        va_end(ap);
+        putchar('\n');
+    }
 }
 
 #define MAX_SEEN_MISS 128
@@ -1096,8 +1098,8 @@ static void hle_0055FB50(Ctx *c);
 static void hle_0057D700(Ctx *c);
 static void hle_005E3390(Ctx *c);
 
-#define ICALL_CACHE_SIZE 2048u
-#define ICALL_CACHE_HASH(a) (((uint32_t)(a) * 0x9E3779B1u) >> 21)
+#define ICALL_CACHE_SIZE 8192u
+#define ICALL_CACHE_HASH(a) (((uint32_t)(a) * 0x9E3779B1u) >> 19)
 typedef struct IcallCacheEnt {
     uint32_t         addr;
     const GuestFunc *gf;

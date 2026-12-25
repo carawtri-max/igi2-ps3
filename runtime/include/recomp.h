@@ -30,6 +30,8 @@ void     guest_mem_log_stats(const char *tag);
 uint32_t guest_virt_alloc(uint32_t size);
 void     guest_virt_free(uint32_t addr);
 
+extern uint8_t *g_guest_pages[512];
+
 uint8_t  igi2_rd8(uint32_t addr);
 uint16_t igi2_rd16(uint32_t addr);
 uint32_t igi2_rd32(uint32_t addr);
@@ -37,12 +39,62 @@ void     igi2_wr8(uint32_t addr, uint8_t val);
 void     igi2_wr16(uint32_t addr, uint16_t val);
 void     igi2_wr32(uint32_t addr, uint32_t val);
 
-#define RD8(a)     igi2_rd8((uint32_t)(a))
-#define RD16(a)    igi2_rd16((uint32_t)(a))
-#define RD32(a)    igi2_rd32((uint32_t)(a))
-#define WR8(a,v)   igi2_wr8((uint32_t)(a), (uint8_t)(v))
-#define WR16(a,v)  igi2_wr16((uint32_t)(a), (uint16_t)(v))
-#define WR32(a,v)  igi2_wr32((uint32_t)(a), (uint32_t)(v))
+static inline uint8_t igi2_rd8_inl(uint32_t addr) {
+    uint8_t *p = g_guest_pages[(addr >> GUEST_PAGE_SHIFT) & 511u];
+    if (__builtin_expect(p != NULL, 1)) return p[addr & GUEST_PAGE_MASK];
+    return igi2_rd8(addr);
+}
+static inline uint16_t igi2_rd16_inl(uint32_t addr) {
+    uint32_t off = addr & GUEST_PAGE_MASK;
+    uint8_t *p = g_guest_pages[(addr >> GUEST_PAGE_SHIFT) & 511u];
+    if (__builtin_expect(p != NULL && off <= GUEST_PAGE_SIZE - 2u, 1)) {
+        const uint8_t *q = p + off;
+        return (uint16_t)((uint16_t)q[0] | ((uint16_t)q[1] << 8));
+    }
+    return igi2_rd16(addr);
+}
+static inline uint32_t igi2_rd32_inl(uint32_t addr) {
+    uint32_t off = addr & GUEST_PAGE_MASK;
+    uint8_t *p = g_guest_pages[(addr >> GUEST_PAGE_SHIFT) & 511u];
+    if (__builtin_expect(p != NULL && off <= GUEST_PAGE_SIZE - 4u, 1)) {
+        const uint8_t *q = p + off;
+        return (uint32_t)q[0] | ((uint32_t)q[1] << 8) | ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24);
+    }
+    return igi2_rd32(addr);
+}
+static inline void igi2_wr8_inl(uint32_t addr, uint8_t val) {
+    uint8_t *p = g_guest_pages[(addr >> GUEST_PAGE_SHIFT) & 511u];
+    if (__builtin_expect(p != NULL, 1)) { p[addr & GUEST_PAGE_MASK] = val; return; }
+    igi2_wr8(addr, val);
+}
+static inline void igi2_wr16_inl(uint32_t addr, uint16_t val) {
+    uint32_t off = addr & GUEST_PAGE_MASK;
+    uint8_t *p = g_guest_pages[(addr >> GUEST_PAGE_SHIFT) & 511u];
+    if (__builtin_expect(p != NULL && off <= GUEST_PAGE_SIZE - 2u, 1)) {
+        uint8_t *q = p + off;
+        q[0] = (uint8_t)(val & 0xFFu); q[1] = (uint8_t)(val >> 8);
+        return;
+    }
+    igi2_wr16(addr, val);
+}
+static inline void igi2_wr32_inl(uint32_t addr, uint32_t val) {
+    uint32_t off = addr & GUEST_PAGE_MASK;
+    uint8_t *p = g_guest_pages[(addr >> GUEST_PAGE_SHIFT) & 511u];
+    if (__builtin_expect(p != NULL && off <= GUEST_PAGE_SIZE - 4u, 1)) {
+        uint8_t *q = p + off;
+        q[0] = (uint8_t)(val & 0xFFu);        q[1] = (uint8_t)((val >> 8) & 0xFFu);
+        q[2] = (uint8_t)((val >> 16) & 0xFFu); q[3] = (uint8_t)((val >> 24) & 0xFFu);
+        return;
+    }
+    igi2_wr32(addr, val);
+}
+
+#define RD8(a)     igi2_rd8_inl((uint32_t)(a))
+#define RD16(a)    igi2_rd16_inl((uint32_t)(a))
+#define RD32(a)    igi2_rd32_inl((uint32_t)(a))
+#define WR8(a,v)   igi2_wr8_inl((uint32_t)(a), (uint8_t)(v))
+#define WR16(a,v)  igi2_wr16_inl((uint32_t)(a), (uint16_t)(v))
+#define WR32(a,v)  igi2_wr32_inl((uint32_t)(a), (uint32_t)(v))
 #define GRD8(a)    igi2_rd8((uint32_t)(a))
 #define GRD16(a)   igi2_rd16((uint32_t)(a))
 #define GRD32(a)   igi2_rd32((uint32_t)(a))

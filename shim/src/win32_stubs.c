@@ -875,6 +875,28 @@ static uint16_t win32_ctype1(unsigned int ch) {
 
 int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t *out_eax) {
     uint32_t esp = *io_esp;
+    /* v75: Fast-path hottest per-frame Win32 APIs before 6x stack reads and 249-strcmp chain */
+    if (name && name[0] == 'P' && strcmp(name, "PeekMessageA") == 0) {
+        static int s_pm_logged_fast = 0;
+        if (!s_pm_logged_fast) { s_pm_logged_fast = 1; boot_log("LOOP:", "First PeekMessageA entered"); }
+        ps3_poll_input();
+        *out_eax = 0u; *io_esp += 24u; return 1;
+    }
+    if (name && name[0] == 'Q' && strcmp(name, "QueryPerformanceCounter") == 0) {
+        uint32_t p = RD32(esp + 4u);
+        if (p) wr_u64(p, win32_vclk_ns());
+        *out_eax = 1u; *io_esp += 8u; return 1;
+    }
+    if (name && name[0] == 't' && strcmp(name, "timeGetTime") == 0) {
+        *out_eax = win32_vclk_ms(); *io_esp += 4u; return 1;
+    }
+    if (name && name[0] == 'G' && strcmp(name, "GetTickCount") == 0) {
+        *out_eax = win32_vclk_ms(); *io_esp += 4u; return 1;
+    }
+    if (name && (name[0] == 'E' || name[0] == 'L') &&
+        (strcmp(name, "EnterCriticalSection") == 0 || strcmp(name, "LeaveCriticalSection") == 0)) {
+        *io_esp += 8u; return 1;
+    }
     uint32_t a1 = RD32(esp + 4u), a2 = RD32(esp + 8u), a3 = RD32(esp + 12u), a4 = RD32(esp + 16u);
     uint32_t a5 = RD32(esp + 20u), a6 = RD32(esp + 24u);
 

@@ -296,14 +296,17 @@ void ps3_input_init(void) {
 }
 
 void ps3_poll_input(void) {
-    sysUtilCheckCallback();
     if (g_ps3_exit_requested) ps3_clean_exit(0);
     if (!g_input_inited) ps3_input_init();
 
     uint32_t now_ms = ps3_get_ticks_ms();
     static uint32_t s_last_pad_ms = 0u;
     int poll_pad = (s_last_pad_ms == 0u || (now_ms - s_last_pad_ms) >= 8u);
-    if (poll_pad) s_last_pad_ms = now_ms;
+    if (poll_pad) {
+        s_last_pad_ms = now_ms;
+        sysUtilCheckCallback();
+        if (g_ps3_exit_requested) ps3_clean_exit(0);
+    }
 
     /* DualShock 3 (v74: fresh-packet-only dinput8_update_ds3 + drift baseline subtraction; USB KB/Mouse never rate-limited) */
     static int      s_ds3_connected = 0;
@@ -367,22 +370,30 @@ void ps3_poll_input(void) {
             if (pd->BTN_LEFT)     btns |= (1u << 14);
             if (pd->BTN_RIGHT)    btns |= (1u << 15);
 
+            static int s_ds3_takeover = 0;
+            int usb_kbm_present = (g_kb_cfg_done[0] || g_kb_cfg_done[1] || g_kb_cfg_done[2] || g_kb_cfg_done[3]);
+            if (usb_recent) s_ds3_takeover = 0;
+            if (btns & ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 9))) s_ds3_takeover = 1;
+
             int other_ds3_active = (btns != 0u) || sticks_moved;
             if (!pd->BTN_R2) {
                 if (s_ds3_r2_rel_ms == 0u) s_ds3_r2_rel_ms = now_ms ? now_ms : 1u;
                 else if ((now_ms - s_ds3_r2_rel_ms) >= 150u) s_ds3_r2_armed = 1;
             } else {
                 s_ds3_r2_rel_ms = 0u;
-                if (usb_recent && !other_ds3_active) {
-                    /* Resting DS3 R2 while actively playing with USB KBM: suppress until clean 150ms release */
+                if ((usb_kbm_present && !s_ds3_takeover) || (usb_recent && !other_ds3_active)) {
                     s_ds3_r2_armed = 0;
                 } else if (s_ds3_r2_armed) {
                     btns |= (1u << 7);
                 }
             }
-            /* v74: Subtract drift baseline so resting DS3 never injects phantom mouse aim or WASD */
-            dinput8_update_ds3(lx - s_ds3_base_lx, ly - s_ds3_base_ly,
-                               rx - s_ds3_base_rx, ry - s_ds3_base_ry, btns);
+            /* v75: Mute DS3 completely when USB KBM is connected (until explicit DS3 face/Start press) */
+            if (usb_kbm_present && !s_ds3_takeover) {
+                dinput8_update_ds3(0.0f, 0.0f, 0.0f, 0.0f, 0u);
+            } else {
+                dinput8_update_ds3(lx - s_ds3_base_lx, ly - s_ds3_base_ly,
+                                   rx - s_ds3_base_rx, ry - s_ds3_base_ry, btns);
+            }
         }
     } else if (poll_pad && s_ds3_connected) {
         s_ds3_connected = 0;
@@ -414,18 +425,11 @@ void ps3_poll_input(void) {
             }
             KbData kd;
             memset(&kd, 0, sizeof(kd));
-            /* v74c: Portable memset/memcpy sentinel (works across all PSL1GHT KbMkey/KbLed union layouts) */
-            memset(&kd.mkey, 0xFF, sizeof(kd.mkey));
-            memset(&kd.led,  0xFF, sizeof(kd.led));
             if (ioKbRead(kp, &kd) == 0) {
-                uint32_t mkey_bits = 0xFFFFFFFFu;
-                uint32_t led_bits  = 0xFFFFFFFFu;
+                uint32_t mkey_bits = 0u;
                 memcpy(&mkey_bits, &kd.mkey, sizeof(mkey_bits) < sizeof(kd.mkey) ? sizeof(mkey_bits) : sizeof(kd.mkey));
-                memcpy(&led_bits,  &kd.led,  sizeof(led_bits)  < sizeof(kd.led)  ? sizeof(led_bits)  : sizeof(kd.led));
-                int mkey_written   = (mkey_bits != 0xFFFFFFFFu);
-                int has_packet     = (kd.nb_keycode > 0) ||
-                                     (mkey_written && (mkey_bits != 0u || led_bits != 0xFFFFFFFFu));
-                if (has_packet) {
+                /* v75: Zero-init kd (kills 0xFF modifier sticky-latch bug on BE PPU) */
+                if (kd.nb_keycode > 0 || mkey_bits != 0u) {
                     s_usb_last_ms = now_ms ? now_ms : 1u;
                     uint8_t cur_hid[256];
                     if (kd.nb_keycode > 0) {
@@ -449,26 +453,23 @@ void ps3_poll_input(void) {
                             }
                         }
                     } else {
-                        /* Modifier-only packet (nb_keycode == 0): preserve regular keys, refresh modifiers */
                         memcpy(cur_hid, g_prev_hid, sizeof(cur_hid));
                         cur_hid[0x1D] = cur_hid[0x2A] = cur_hid[0x38] = 0u;
                         cur_hid[0x9D] = cur_hid[0x36] = cur_hid[0xB8] = 0u;
                     }
-                    if (mkey_written) {
-                        uint32_t mk = mkey_bits | (mkey_bits >> 24);
-                        if (mk & 0x01u) cur_hid[0x1D] = 1u; /* L_CTRL */
-                        if (mk & 0x02u) cur_hid[0x2A] = 1u; /* L_SHIFT */
-                        if (mk & 0x04u) cur_hid[0x38] = 1u; /* L_ALT */
-                        if (mk & 0x10u) cur_hid[0x9D] = 1u; /* R_CTRL */
-                        if (mk & 0x20u) cur_hid[0x36] = 1u; /* R_SHIFT */
-                        if (mk & 0x40u) cur_hid[0xB8] = 1u; /* R_ALT */
-                    }
+                    uint32_t mk = mkey_bits;
+                    if (mk & 0x01u) cur_hid[0x1D] = 1u; /* L_CTRL */
+                    if (mk & 0x02u) cur_hid[0x2A] = 1u; /* L_SHIFT */
+                    if (mk & 0x04u) cur_hid[0x38] = 1u; /* L_ALT */
+                    if (mk & 0x10u) cur_hid[0x9D] = 1u; /* R_CTRL */
+                    if (mk & 0x20u) cur_hid[0x36] = 1u; /* R_SHIFT */
+                    if (mk & 0x40u) cur_hid[0xB8] = 1u; /* R_ALT */
                     if (g_kb_log_cnt < 10u) {
                         g_kb_log_cnt++;
-                        igi2_logf("KB", "port=%u nb=%d k0=0x%02X mkey=0x%08X led=0x%08X",
+                        igi2_logf("KB", "port=%u nb=%d k0=0x%02X mkey=0x%08X sz=%u",
                                   (unsigned)kp, (int)kd.nb_keycode,
                                   (unsigned)(kd.keycode[0] & 0xFFu),
-                                  (unsigned)mkey_bits, (unsigned)led_bits);
+                                  (unsigned)mkey_bits, (unsigned)sizeof(kd.mkey));
                     }
                     for (int d = 1; d < 256; d++) {
                         if (cur_hid[d] != g_prev_hid[d]) {
@@ -545,12 +546,12 @@ void ps3_poll_input(void) {
         if (any_change) {
             s_usb_last_ms = now_ms ? now_ms : 1u;
             u8 comb = s_mouse_btn_port[0] | s_mouse_btn_port[1] | s_mouse_btn_port[2] | s_mouse_btn_port[3];
-            if (seen_down & 1u) dinput8_set_mouse_button(0, 1);
-            if (seen_down & 2u) dinput8_set_mouse_button(1, 1);
-            if (seen_down & 4u) dinput8_set_mouse_button(2, 1);
-            dinput8_set_mouse_button(0, (comb & 1u) != 0u);
-            dinput8_set_mouse_button(1, (comb & 2u) != 0u);
-            dinput8_set_mouse_button(2, (comb & 4u) != 0u);
+            dinput8_set_mouse_button(0, ((comb | seen_down) & 1u) != 0u);
+            dinput8_set_mouse_button(1, ((comb | seen_down) & 2u) != 0u);
+            dinput8_set_mouse_button(2, ((comb | seen_down) & 4u) != 0u);
+            if ((seen_down & 1u) && !(comb & 1u)) dinput8_set_mouse_button(0, 0);
+            if ((seen_down & 2u) && !(comb & 2u)) dinput8_set_mouse_button(1, 0);
+            if ((seen_down & 4u) && !(comb & 4u)) dinput8_set_mouse_button(2, 0);
         }
     }
 }

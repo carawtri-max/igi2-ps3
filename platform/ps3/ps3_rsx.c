@@ -391,6 +391,7 @@ static u32 map_blend_factor(uint32_t d3d_blend) {
         case 8:  return GCM_ONE_MINUS_DST_ALPHA;
         case 9:  return GCM_DST_COLOR;
         case 10: return GCM_ONE_MINUS_DST_COLOR;
+        case 11: return 0x0308u; /* D3DBLEND_SRCALPHASAT */
         default: return GCM_ONE;
     }
 }
@@ -581,13 +582,13 @@ static inline void pack_ctx_init(RsxPackCtx *ctx, const D3D8StateSnapshot *st,
     ctx->use_u1_1   = ((st->tss[1][11] & 0x0Fu) == 1u) ? 1 : 0;
     ctx->tf_rgba    = argb_to_be_rgba(st->rs[D3DRS_TEXTUREFACTOR]);
     uint32_t amb    = st->rs[D3DRS_AMBIENT];
-    /* v70: Stronger indoor ambient + shadow floor (fixes dark warehouse walls even when outdoor ambient is active) */
-    uint32_t ar     = 140u + ((((amb >> 16) & 0xFFu) * 115u + 127u) / 255u);
-    uint32_t ag     = 140u + ((((amb >>  8) & 0xFFu) * 115u + 127u) / 255u);
-    uint32_t ab     = 140u + ((( amb        & 0xFFu) * 115u + 127u) / 255u);
+    /* v75: True D3DRS_AMBIENT (kills 140/104 cutscene & warehouse white fog washout) */
+    uint32_t ar     = (amb >> 16) & 0xFFu;
+    uint32_t ag     = (amb >>  8) & 0xFFu;
+    uint32_t ab     =  amb        & 0xFFu;
+    if (ar == 0u && ag == 0u && ab == 0u) { ar = ag = ab = 20u; }
     ctx->amb_rgba   = (ar << 24) | (ag << 16) | (ab << 8) | 0xFFu;
-    int is_add      = (st->rs[D3DRS_ALPHABLENDENABLE] != 0u && st->rs[D3DRS_DESTBLEND] == 2u);
-    ctx->diff_floor = (!is_add) ? 104u : 0u;
+    ctx->diff_floor = 0u;
     ctx->scale_2x   = ((want_2x && !g_fp2x_is_real) || (want_4x && !g_fp4x_is_real && g_fp2x_is_real)) ? 1 : 0;
 }
 
@@ -664,7 +665,7 @@ static void rsx_on_init(uint32_t width, uint32_t height) {
     vcfg.pitch      = g_color_pitch;
     videoConfigure(0, &vcfg, NULL, 0);
 
-    gcmSetFlipMode(GCM_FLIP_VSYNC);
+    gcmSetFlipMode(GCM_FLIP_HSYNC);
 
     /* Step 3: Allocate triple-buffered color + depth buffers in VRAM */
     u32 color_sz = g_color_pitch * RSX_HEIGHT;
@@ -759,7 +760,7 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
     }
 
     int is_dxt = (d3dfmt == D3DFMT_DXT1 || d3dfmt == D3DFMT_DXT3 || d3dfmt == D3DFMT_DXT5);
-    int use_16 = (!is_dxt && w > 0u && h > 0u && (w * h) > 65536u && byte_size >= w * h * 4u);
+    int use_16 = 0; /* v75: keep full 32-bit A8R8G8B8 (no 4-bit banding/blocky alpha) */
     u8 gcm_fmt = (u8)(0x85u | 0x20u);
     u32 pitch  = w * 4u;
     if (d3dfmt == D3DFMT_DXT1) {
@@ -1001,10 +1002,8 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     const gcmTexture *tex  = use_tex0 ? &g_rsx_texs[t0].gcm_tex : &g_white_tex.gcm_tex;
     const gcmTexture *tex1 = use_tex1 ? &g_rsx_texs[t1].gcm_tex : &g_white_tex.gcm_tex;
 
-    int is_2pass_lm = (st->rs[D3DRS_ALPHABLENDENABLE] != 0u &&
-                       st->rs[D3DRS_SRCBLEND] == 9u && st->rs[D3DRS_DESTBLEND] == 1u) ? 1 : 0;
     int want_4x = (cop0 == 6u || cop1 == 6u) ? 1 : 0;
-    int want_2x = (want_4x || cop0 == 5u || cop1 == 5u || is_2pass_lm) ? 1 : 0;
+    int want_2x = (want_4x || cop0 == 5u || cop1 == 5u) ? 1 : 0;
     RsxPackCtx pctx;
     pack_ctx_init(&pctx, st, color_mode, want_2x, want_4x);
 
@@ -1131,33 +1130,51 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         rsxInvalidateTextureCache(g_ctx, RSX_INVALIDATE_TEX);
         g_tex_cache_dirty = 0;
     }
-    if (tex != g_c_tex0) {
-        g_c_tex0 = tex;
-        rsxLoadTexture(g_ctx, 0u, tex);
-        rsxTextureControl(g_ctx, 0u, GCM_TRUE, 0u, 12u << 8, 2u); /* v64: 4x HW Aniso (0ms CPU) */
-        rsxTextureFilter(g_ctx, 0u, 0u, RSX_TEX_LINEAR, RSX_TEX_LINEAR, RSX_TEX_CONV_QUINCUNX);
-        u8 wrap_st = RSX_TEX_WRAP_REPEAT;
-        if (tex->width == 0u || tex->height == 0u ||
-            (tex->width & (tex->width - 1u)) != 0u ||
-            (tex->height & (tex->height - 1u)) != 0u) {
-            wrap_st = RSX_TEX_WRAP_CLAMP; /* NPOT linear textures on RSX require CLAMP_TO_EDGE */
+    {
+        int npot0 = (tex->width == 0u || tex->height == 0u ||
+                     (tex->width & (tex->width - 1u)) != 0u ||
+                     (tex->height & (tex->height - 1u)) != 0u);
+        u8 wu0 = npot0 ? RSX_TEX_WRAP_CLAMP : (st->tss[0][13] == 3u ? RSX_TEX_WRAP_CLAMP : RSX_TEX_WRAP_REPEAT);
+        u8 wv0 = npot0 ? RSX_TEX_WRAP_CLAMP : (st->tss[0][14] == 3u ? RSX_TEX_WRAP_CLAMP : RSX_TEX_WRAP_REPEAT);
+        u8 mag0 = (st->tss[0][16] == 1u) ? 1u : RSX_TEX_LINEAR;
+        u8 min0 = (st->tss[0][17] == 1u) ? 1u : RSX_TEX_LINEAR;
+        static u8 s_wu0 = 0xFFu, s_wv0 = 0xFFu, s_mag0 = 0xFFu, s_min0 = 0xFFu;
+        if (tex != g_c_tex0) {
+            g_c_tex0 = tex;
+            rsxLoadTexture(g_ctx, 0u, tex);
+            rsxTextureControl(g_ctx, 0u, GCM_TRUE, 0u, 0u, 0u);
         }
-        rsxTextureWrapMode(g_ctx, 0u, wrap_st, wrap_st,
-                           RSX_TEX_WRAP_CLAMP, 0u, 0u, 0u);
+        if (mag0 != s_mag0 || min0 != s_min0) {
+            s_mag0 = mag0; s_min0 = min0;
+            rsxTextureFilter(g_ctx, 0u, 0u, min0, mag0, 0u);
+        }
+        if (wu0 != s_wu0 || wv0 != s_wv0) {
+            s_wu0 = wu0; s_wv0 = wv0;
+            rsxTextureWrapMode(g_ctx, 0u, wu0, wv0, RSX_TEX_WRAP_CLAMP, 0u, 0u, 0u);
+        }
     }
-    if (tex1 != g_c_tex1) {
-        g_c_tex1 = tex1;
-        rsxLoadTexture(g_ctx, 1u, tex1);
-        rsxTextureControl(g_ctx, 1u, GCM_TRUE, 0u, 12u << 8, 2u); /* v64: 4x HW Aniso (0ms CPU) */
-        rsxTextureFilter(g_ctx, 1u, 0u, RSX_TEX_LINEAR, RSX_TEX_LINEAR, RSX_TEX_CONV_QUINCUNX);
-        u8 wrap1 = RSX_TEX_WRAP_REPEAT;
-        if (tex1->width == 0u || tex1->height == 0u ||
-            (tex1->width & (tex1->width - 1u)) != 0u ||
-            (tex1->height & (tex1->height - 1u)) != 0u) {
-            wrap1 = RSX_TEX_WRAP_CLAMP;
+    {
+        int npot1 = (tex1->width == 0u || tex1->height == 0u ||
+                     (tex1->width & (tex1->width - 1u)) != 0u ||
+                     (tex1->height & (tex1->height - 1u)) != 0u);
+        u8 wu1 = npot1 ? RSX_TEX_WRAP_CLAMP : (st->tss[1][13] == 3u ? RSX_TEX_WRAP_CLAMP : RSX_TEX_WRAP_REPEAT);
+        u8 wv1 = npot1 ? RSX_TEX_WRAP_CLAMP : (st->tss[1][14] == 3u ? RSX_TEX_WRAP_CLAMP : RSX_TEX_WRAP_REPEAT);
+        u8 mag1 = (st->tss[1][16] == 1u) ? 1u : RSX_TEX_LINEAR;
+        u8 min1 = (st->tss[1][17] == 1u) ? 1u : RSX_TEX_LINEAR;
+        static u8 s_wu1 = 0xFFu, s_wv1 = 0xFFu, s_mag1 = 0xFFu, s_min1 = 0xFFu;
+        if (tex1 != g_c_tex1) {
+            g_c_tex1 = tex1;
+            rsxLoadTexture(g_ctx, 1u, tex1);
+            rsxTextureControl(g_ctx, 1u, GCM_TRUE, 0u, 0u, 0u);
         }
-        rsxTextureWrapMode(g_ctx, 1u, wrap1, wrap1,
-                           RSX_TEX_WRAP_CLAMP, 0u, 0u, 0u);
+        if (mag1 != s_mag1 || min1 != s_min1) {
+            s_mag1 = mag1; s_min1 = min1;
+            rsxTextureFilter(g_ctx, 1u, 0u, min1, mag1, 0u);
+        }
+        if (wu1 != s_wu1 || wv1 != s_wv1) {
+            s_wu1 = wu1; s_wv1 = wv1;
+            rsxTextureWrapMode(g_ctx, 1u, wu1, wv1, RSX_TEX_WRAP_CLAMP, 0u, 0u, 0u);
+        }
     }
 
     {

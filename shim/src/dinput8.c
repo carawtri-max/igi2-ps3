@@ -454,9 +454,9 @@ static uint32_t dispatch_dev(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
         case 13: *out_pop = 12u; return DI_OK;
         case 25: *out_pop = 4u;  return DI_OK;
         default:
-            *out_pop = (slot == 14 || slot == 17 || slot == 29 || slot == 30) ? 16u
-                     : (slot == 15 || slot == 16 || slot == 24 || slot == 31) ? 8u
-                     : (slot == 19 || slot == 20 || slot == 23) ? 12u : 20u;
+            *out_pop = (slot == 14 || slot == 17 || slot == 19 || slot == 23 || slot == 29 || slot == 30) ? 16u
+                     : (slot == 15 || slot == 21 || slot == 22 || slot == 24 || slot == 31) ? 8u
+                     : (slot == 16 || slot == 20) ? 12u : 20u;
             return DI_OK;
     }
 }
