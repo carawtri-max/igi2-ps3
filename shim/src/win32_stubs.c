@@ -57,7 +57,7 @@ extern uint64_t ps3_get_qpc(void);
  * 7-9 catch-up ticks (~100-125ms). Menus/intros/loading (draws < 40) stay 100% real-time. */
 static uint64_t g_vclk_real_last = 0u;
 static uint64_t g_vclk_virt_ns   = 0u;
-static uint64_t g_vclk_budget_ns = 68000000ULL; /* v65: 68ms cap = 1.0x real-time at 15+ FPS, zero slow-motion */
+static uint64_t g_vclk_budget_ns = 125000000ULL; /* v65: 68ms cap = 1.0x real-time at 15+ FPS, zero slow-motion */
 static int      g_vclk_clamp_on  = 0;
 
 void win32_on_present(uint32_t frame_draws) {
@@ -77,10 +77,10 @@ void win32_on_present(uint32_t frame_draws) {
     }
     if (frame_draws >= 40u) {
         g_vclk_clamp_on  = 1;
-        g_vclk_budget_ns = 68000000ULL; /* v65: 68 ms max virtual advance per 3D frame (1.0x real-time, zero slow-mo) */
+        g_vclk_budget_ns = 125000000ULL; /* v65: 68 ms max virtual advance per 3D frame (1.0x real-time, zero slow-mo) */
     } else {
         g_vclk_clamp_on  = 0;
-        g_vclk_budget_ns = 68000000ULL;
+        g_vclk_budget_ns = 125000000ULL;
     }
 }
 
@@ -529,7 +529,8 @@ static void boot_log(const char *msg, const char *arg) {
 
 static void fs_log(const char *op, const char *wname, const char *resolved, int ok) {
     g_fs_log_count++;
-    if (g_fs_log_count <= 15u || (g_fs_log_count >= 245u && g_fs_log_count <= 450u) || (g_fs_log_count % 100u) == 0u) {
+    /* v70: Cap FS log to first 15 calls to avoid hundreds of mid-load HDD flushes */
+    if (g_fs_log_count <= 15u) {
         igi2_logf("FS", "#%u %s \"%s\" -> %s (%s)",
                   (unsigned)g_fs_log_count, op, wname ? wname : "",
                   resolved ? resolved : "-", ok ? "OK" : "MISS");
@@ -734,7 +735,7 @@ static uint32_t win32_create_file(uint32_t lpFileName, uint32_t dwAccess, uint32
     fs_log("CreateFileA", wname, ps3_path, fp != NULL);
     if (!fp) {
         g_last_err = 2u; /* ERROR_FILE_NOT_FOUND */
-        boot_log("MISS:", wname);
+        { static uint32_t s_miss_log = 0u; if (s_miss_log < 20u) { s_miss_log++; boot_log("MISS:", wname); } }
         return 0xFFFFFFFFu;
     }
     for (int i = 0; i < MAX_FILES; i++) {

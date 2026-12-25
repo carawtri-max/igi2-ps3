@@ -55,7 +55,7 @@ void guest_mem_log_stats(const char *tag);
 #else
 #define IGI2_SWAP_SOFT_MB     166u        /* v62: 166 MiB dynamic cap (+6 MB freed by -Os EBOOT shrink) */
 #define IGI2_PHYS_CAP_MB      186u        /* hard upper safety cap */
-#define IGI2_RECLAIM_TRIG_MB  154u        /* proactive sparse reclaim before swap */
+#define IGI2_RECLAIM_TRIG_MB  164u        /* v70: defer proactive scan until near soft cap (faster mission load) */
 #endif
 
 #define IGI2_STACK_PAGE_MIN   0x91u       /* protect 0x09100000..0x093FFFFF guest stack */
@@ -198,6 +198,7 @@ static void discard_vram_page(uint32_t idx) {
     int16_t vslot = g_page_vram_slot[idx];
     if (vslot >= 0 && (uint32_t)vslot < IGI2_VRAM_SWAP_SLOTS) {
         g_vram_slot_used[vslot] = 0u;
+        g_vram_alloc_failed = 0;
         g_page_vram_slot[idx] = -1;
         if (g_vram_swapped_pages > 0u) g_vram_swapped_pages--;
     }
@@ -831,11 +832,11 @@ uint8_t *guest_page_fault(uint32_t page_idx) {
     if ((g_vram_outs_total + g_swap_outs_total) == 0u && g_committed_pages >= g_reclaim_next_mb) {
         uint32_t freed = guest_mem_reclaim_pages(page_idx, 0);
         if (freed > 0u) {
-            g_reclaim_next_mb = g_committed_pages + 24u;
+            g_reclaim_next_mb = g_committed_pages + 32u;
             if (g_reclaim_next_mb < IGI2_RECLAIM_TRIG_MB) g_reclaim_next_mb = IGI2_RECLAIM_TRIG_MB;
             if (g_reclaim_next_mb > g_soft_cap_mb)        g_reclaim_next_mb = g_soft_cap_mb;
         } else {
-            g_reclaim_next_mb = g_committed_pages + 12u;
+            g_reclaim_next_mb = g_committed_pages + 24u;
             if (g_reclaim_next_mb > g_soft_cap_mb)        g_reclaim_next_mb = g_soft_cap_mb;
         }
     }

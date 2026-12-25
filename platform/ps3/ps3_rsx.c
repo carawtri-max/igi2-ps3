@@ -163,6 +163,10 @@ static rsxFragmentProgram *g_fp2x = NULL;
 static void               *g_fp2x_vram = NULL;
 static u32                 g_fp2x_offset = 0;
 static int                 g_fp2x_is_real = 0;
+static rsxFragmentProgram *g_fp4x = NULL;
+static void               *g_fp4x_vram = NULL;
+static u32                 g_fp4x_offset = 0;
+static int                 g_fp4x_is_real = 0;
 static int                 g_c_fp_mode = -1;
 static int                 g_shaders_ready = 0;
 
@@ -506,8 +510,27 @@ static void rsx_init_shaders_and_ring(void) {
             } else {
                 g_fp2x = NULL;
             }
-            igi2_logf("RSX", "Shaders loaded OK (vp=%uB fp=%uB fp2x=%uB vring=8MB fp0=%08X %08X %08X %08X fp1=%08X %08X %08X %08X)",
+            u32 fp4x_size = 0;
+            void *fp4x_ucode = NULL;
+            g_fp4x = (rsxFragmentProgram *)(void *)igi2_fp4x_fpo;
+            rsxFragmentProgramGetUCode(g_fp4x, &fp4x_ucode, &fp4x_size);
+            if (fp4x_ucode && fp4x_size > 0u) {
+                g_fp4x_vram = rsxMemalign(64u, fp4x_size);
+                if (g_fp4x_vram) {
+                    memcpy(g_fp4x_vram, fp4x_ucode, fp4x_size);
+                    rsx_mem_barrier();
+                    rsxAddressToOffset(g_fp4x_vram, &g_fp4x_offset);
+                    g_fp4x_is_real = (fp4x_size > fp2x_size && fp2x_size > 0u) ? 1 : 0;
+                } else {
+                    g_fp4x = NULL;
+                    g_fp4x_is_real = 0;
+                }
+            } else {
+                g_fp4x = NULL;
+            }
+            igi2_logf("RSX", "Shaders loaded OK (vp=%uB fp=%uB fp2x=%uB fp4x=%uB vring=8MB fp0=%08X %08X %08X %08X fp1=%08X %08X %08X %08X)",
                       (unsigned)vp_size, (unsigned)fp_size, (unsigned)(g_fp2x ? fp2x_size : 0u),
+                      (unsigned)(g_fp4x ? fp4x_size : 0u),
                       (unsigned)w0, (unsigned)w1, (unsigned)w2, (unsigned)w3,
                       (unsigned)w4, (unsigned)w5, (unsigned)w6, (unsigned)w7);
         }
@@ -556,15 +579,13 @@ static inline void pack_ctx_init(RsxPackCtx *ctx, const D3D8StateSnapshot *st,
     ctx->use_u1_1   = ((st->tss[1][11] & 0x0Fu) == 1u) ? 1 : 0;
     ctx->tf_rgba    = argb_to_be_rgba(st->rs[D3DRS_TEXTUREFACTOR]);
     uint32_t amb    = st->rs[D3DRS_AMBIENT];
-    /* v67: Lift indoor ambient floor (12% -> 46%) since D3D8 SetLight dynamic lights are unemulated */
-    uint32_t ar     = 118u + ((((amb >> 16) & 0xFFu) * 137u + 127u) / 255u);
-    uint32_t ag     = 118u + ((((amb >>  8) & 0xFFu) * 137u + 127u) / 255u);
-    uint32_t ab     = 118u + ((( amb        & 0xFFu) * 137u + 127u) / 255u);
+    /* v70: Stronger indoor ambient + shadow floor (fixes dark warehouse walls even when outdoor ambient is active) */
+    uint32_t ar     = 140u + ((((amb >> 16) & 0xFFu) * 115u + 127u) / 255u);
+    uint32_t ag     = 140u + ((((amb >>  8) & 0xFFu) * 115u + 127u) / 255u);
+    uint32_t ab     = 140u + ((( amb        & 0xFFu) * 115u + 127u) / 255u);
     ctx->amb_rgba   = (ar << 24) | (ag << 16) | (ab << 8) | 0xFFu;
-    uint32_t alum   = ((amb >> 16) & 0xFFu) + ((amb >> 8) & 0xFFu) + (amb & 0xFFu);
     int is_add      = (st->rs[D3DRS_ALPHABLENDENABLE] != 0u && st->rs[D3DRS_DESTBLEND] == 2u);
-    /* v69: Lift dark indoor vertex-lit walls when ambient is dim (skip additive FX) */
-    ctx->diff_floor = (!is_add && (ctx->lit_amb || alum < 300u)) ? 68u : 0u;
+    ctx->diff_floor = (!is_add) ? 104u : 0u;
     ctx->scale_2x   = (want_2x && !g_fp2x_is_real) ? 1 : 0;
 }
 
@@ -962,7 +983,8 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     const gcmTexture *tex  = use_tex0 ? &g_rsx_texs[t0].gcm_tex : &g_white_tex.gcm_tex;
     const gcmTexture *tex1 = use_tex1 ? &g_rsx_texs[t1].gcm_tex : &g_white_tex.gcm_tex;
 
-    int want_2x = (cop0 == 5u || cop1 == 5u || cop0 == 6u || cop1 == 6u) ? 1 : 0;
+    int want_4x = (cop0 == 6u || cop1 == 6u) ? 1 : 0;
+    int want_2x = (want_4x || cop0 == 5u || cop1 == 5u) ? 1 : 0;
     RsxPackCtx pctx;
     pack_ctx_init(&pctx, st, color_mode, want_2x);
 
@@ -1071,11 +1093,15 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         }
     }
 
-    /* Switch between 1x FP and MODULATE2X FP (fixes dark terrain/buildings on Stage 0/1 MODULATE2X) */
-    int hw_2x = (g_fp2x && g_fp2x_is_real && want_2x) ? 1 : 0;
-    if (hw_2x != g_c_fp_mode) {
-        g_c_fp_mode = hw_2x;
-        if (hw_2x) {
+    /* v70: Switch between 1x, MODULATE2X, and MODULATE4X FP (fixes dark lightmapped interiors) */
+    int fp_mode = 0;
+    if (want_4x && g_fp4x && g_fp4x_is_real)      fp_mode = 2;
+    else if (want_2x && g_fp2x && g_fp2x_is_real) fp_mode = 1;
+    if (fp_mode != g_c_fp_mode) {
+        g_c_fp_mode = fp_mode;
+        if (fp_mode == 2) {
+            rsxLoadFragmentProgramLocation(g_ctx, g_fp4x, g_fp4x_offset, GCM_LOCATION_RSX);
+        } else if (fp_mode == 1) {
             rsxLoadFragmentProgramLocation(g_ctx, g_fp2x, g_fp2x_offset, GCM_LOCATION_RSX);
         } else {
             rsxLoadFragmentProgramLocation(g_ctx, g_fp, g_fp_offset, GCM_LOCATION_RSX);

@@ -299,12 +299,17 @@ void ps3_poll_input(void) {
     if (g_ps3_exit_requested) ps3_clean_exit(0);
     if (!g_input_inited) ps3_input_init();
 
-    /* DualShock 3 (v69: release all buttons cleanly on controller disconnect) */
+    /* DualShock 3 (v70: zero-init padData + boot/resting R2 anti-ghost-fire guard) */
     static int s_ds3_connected = 0;
+    static int s_ds3_r2_armed = 0;      /* require R2=0 once after boot/connect before firing */
+    static u32 s_ds3_r2_hold = 0u;
+    static u32 s_usb_activity_ttl = 0u; /* counts down after USB KB/mouse activity */
+    if (s_usb_activity_ttl > 0u) s_usb_activity_ttl--;
     padInfo pinfo;
     if (ioPadGetInfo(&pinfo) == 0 && pinfo.status[0]) {
-        s_ds3_connected = 1;
+        if (!s_ds3_connected) { s_ds3_connected = 1; s_ds3_r2_armed = 0; s_ds3_r2_hold = 0u; }
         padData pd;
+        memset(&pd, 0, sizeof(pd));
         if (ioPadGetData(0, &pd) == 0 && pd.len > 0) {
             float lx = ((float)pd.ANA_L_H - 127.5f) / 127.5f;
             float ly = ((float)pd.ANA_L_V - 127.5f) / 127.5f;
@@ -318,7 +323,20 @@ void ps3_poll_input(void) {
             if (pd.BTN_L1)       btns |= (1u << 4);
             if (pd.BTN_R1)       btns |= (1u << 5);
             if (pd.BTN_L2)       btns |= (1u << 6);
-            if (pd.BTN_R2)       btns |= (1u << 7);
+            if (!pd.BTN_R2) {
+                s_ds3_r2_armed = 1;
+                s_ds3_r2_hold = 0u;
+            } else if (s_ds3_r2_armed) {
+                int sticks_idle = (lx > -0.25f && lx < 0.25f && ly > -0.25f && ly < 0.25f &&
+                                   rx > -0.25f && rx < 0.25f && ry > -0.25f && ry < 0.25f);
+                if (s_usb_activity_ttl > 0u && sticks_idle && s_ds3_r2_hold >= 12u) {
+                    /* Resting DS3 trigger on table/bed while playing with USB KBM: suppress until released */
+                    s_ds3_r2_armed = 0;
+                } else {
+                    s_ds3_r2_hold++;
+                    btns |= (1u << 7);
+                }
+            }
             if (pd.BTN_SELECT)   btns |= (1u << 8);
             if (pd.BTN_START)    btns |= (1u << 9);
             if (pd.BTN_L3)       btns |= (1u << 10);
@@ -331,6 +349,8 @@ void ps3_poll_input(void) {
         }
     } else if (s_ds3_connected) {
         s_ds3_connected = 0;
+        s_ds3_r2_armed = 0;
+        s_ds3_r2_hold = 0u;
         dinput8_update_ds3(0.0f, 0.0f, 0.0f, 0.0f, 0u);
     }
 
@@ -362,6 +382,7 @@ void ps3_poll_input(void) {
                  * On empty polls (nb_keycode == 0), kd.mkey is 0 from memset; treating that as a
                  * change immediately released held Shift/Ctrl/Alt on the next frame! */
                 if (kd.nb_keycode > 0) {
+                    s_usb_activity_ttl = 90u;
                     uint8_t cur_hid[256];
                     memset(cur_hid, 0, sizeof(cur_hid));
                     for (s32 i = 0; i < kd.nb_keycode && i < 64; i++) {
@@ -429,10 +450,11 @@ void ps3_poll_input(void) {
                     s_mouse_btn_port[mp] = b;
                     any_change = 1;
                 }
-                if (dx || dy || dz) dinput8_add_mouse_delta(dx, dy, dz);
+                if (dx || dy || dz) { s_usb_activity_ttl = 90u; dinput8_add_mouse_delta(dx, dy, dz); }
             }
         }
         if (any_change) {
+            s_usb_activity_ttl = 90u;
             u8 comb = s_mouse_btn_port[0] | s_mouse_btn_port[1] | s_mouse_btn_port[2] | s_mouse_btn_port[3];
             if (seen_down & 1u) dinput8_set_mouse_button(0, 1);
             if (seen_down & 2u) dinput8_set_mouse_button(1, 1);
