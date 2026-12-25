@@ -24,7 +24,7 @@ static int log_tag_urgent(const char *tag) {
            (tag[0] == 'M' && tag[1] == 'S') || /* MSGBOX / MSS (v73: MEM buffered) */
            (tag[0] == 'N' && tag[1] == 'O') || /* NORETURN */
            (tag[0] == 'B' && tag[1] == 'O') || /* BOOT */
-           (tag[0] == 'P' && (tag[1] == 'E' || tag[1] == 'R')); /* PERF / PROF */
+           (tag[0] == 'P' && tag[1] == 'R'); /* PROF (v74: PERF buffered) */
 }
 
 void igi2_logf(const char *tag, const char *fmt, ...) {
@@ -40,7 +40,7 @@ void igi2_logf(const char *tag, const char *fmt, ...) {
         va_end(ap);
         fputc('\n', g_log_fp);
         g_log_lines++;
-        if (log_tag_urgent(tag) || (g_log_lines & 31u) == 0u) {
+        if (log_tag_urgent(tag) || (g_log_lines & 255u) == 0u) {
             fflush(g_log_fp);
         }
     }
@@ -1169,7 +1169,15 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
             d3d8_com_dispatch(target, &c->r[4], &c->r[0]);
             return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
         }
-        /* v58: Range-gated binary-searchable switch for 37 active HLE targets */
+        /* v74: Check g_icall_cache BEFORE HLE switch (HLE targets never populate g_icall_cache) */
+        if (__builtin_expect(!g_prof_active && target < IAT_THUNK_BASE && target != 0x00659914u, 1)) {
+            IcallCacheEnt *ent = &g_icall_cache[ICALL_CACHE_HASH(target)];
+            if (__builtin_expect(ent->addr == target && ent->gf && ent->gf->fast, 1)) {
+                if (ic) *ic = ent->gf;
+                return ent->gf->fast(c, esp, ecx, eax);
+            }
+        }
+        /* Range-gated switch for active HLE targets (only on g_icall_cache miss) */
         if (__builtin_expect(target >= 0x00468D90u && target <= 0x005FDF50u, 0)) {
             uint32_t old_r4 = c->r[4], old_r1 = c->r[1], old_r0 = c->r[0];
             c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax;
@@ -1180,9 +1188,9 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
         }
         if (__builtin_expect(!g_prof_active, 1)) {
             if (__builtin_expect(target < IAT_THUNK_BASE && target != 0x00659914u, 1)) {
-                IcallCacheEnt *ent = &g_icall_cache[ICALL_CACHE_HASH(target)];
-                const GuestFunc *gf = (ent->addr == target) ? ent->gf : lookup_guest_func(target);
+                const GuestFunc *gf = lookup_guest_func(target);
                 if (__builtin_expect(gf && gf->fast, 1)) {
+                    IcallCacheEnt *ent = &g_icall_cache[ICALL_CACHE_HASH(target)];
                     ent->addr = target;
                     ent->gf   = gf;
                     if (ic) *ic = gf;
@@ -1586,11 +1594,11 @@ static inline void rt_fast_memcpy_guest(uint32_t dst_va, uint32_t src_va, uint32
 }
 
 static inline void hle_call_guest(Ctx *c, uint32_t target) {
-    if (__builtin_expect(rt_try_hle_dispatch(c, target), 0)) return;
     if (__builtin_expect(target < IAT_THUNK_BASE && target != 0x00659914u, 1)) {
         IcallCacheEnt *ent = &g_icall_cache[ICALL_CACHE_HASH(target)];
         const GuestFunc *gf = ent->gf;
         if (__builtin_expect(ent->addr != target || !gf, 0)) {
+            if (__builtin_expect(rt_try_hle_dispatch(c, target), 0)) return;
             gf = lookup_guest_func(target);
             if (gf && (gf->fn || gf->fast)) {
                 ent->addr = target;
@@ -8432,10 +8440,19 @@ static void hle_0057D700(Ctx *c) {
         }
 
         /* Quaternion at [esi+0x38..0x44] -> 3x3 rotation matrix at [esi+0x10..0x30] */
-        float qx = hle_rd_f32(esi + 0x38u);
-        float qy = hle_rd_f32(esi + 0x3Cu);
-        float qz = hle_rd_f32(esi + 0x40u);
-        float qw = hle_rd_f32(esi + 0x44u);
+        uint8_t *esi_p = hle_try_page_ptr(esi, 0x50u);
+        float qx, qy, qz, qw;
+        if (__builtin_expect(esi_p != NULL, 1)) {
+            qx = hle_le_rdf32(esi_p + 0x38u);
+            qy = hle_le_rdf32(esi_p + 0x3Cu);
+            qz = hle_le_rdf32(esi_p + 0x40u);
+            qw = hle_le_rdf32(esi_p + 0x44u);
+        } else {
+            qx = hle_rd_f32(esi + 0x38u);
+            qy = hle_rd_f32(esi + 0x3Cu);
+            qz = hle_rd_f32(esi + 0x40u);
+            qw = hle_rd_f32(esi + 0x44u);
+        }
 
         float x2 = qx + qx;
         float y2 = qy + qy;
@@ -8450,15 +8467,27 @@ static void hle_0057D700(Ctx *c) {
         float yw = qw * y2;
         float zw = qw * z2;
 
-        hle_wr_f32(esi + 0x10u, 1.0f - yy - zz);
-        hle_wr_f32(esi + 0x14u, xy - zw);
-        hle_wr_f32(esi + 0x18u, yw + xz);
-        hle_wr_f32(esi + 0x1Cu, xy + zw);
-        hle_wr_f32(esi + 0x20u, 1.0f - xx - zz);
-        hle_wr_f32(esi + 0x24u, yz - xw);
-        hle_wr_f32(esi + 0x28u, xz - yw);
-        hle_wr_f32(esi + 0x2Cu, yz + xw);
-        hle_wr_f32(esi + 0x30u, 1.0f - xx - yy);
+        if (__builtin_expect(esi_p != NULL, 1)) {
+            hle_le_wrf32(esi_p + 0x10u, 1.0f - yy - zz);
+            hle_le_wrf32(esi_p + 0x14u, xy - zw);
+            hle_le_wrf32(esi_p + 0x18u, yw + xz);
+            hle_le_wrf32(esi_p + 0x1Cu, xy + zw);
+            hle_le_wrf32(esi_p + 0x20u, 1.0f - xx - zz);
+            hle_le_wrf32(esi_p + 0x24u, yz - xw);
+            hle_le_wrf32(esi_p + 0x28u, xz - yw);
+            hle_le_wrf32(esi_p + 0x2Cu, yz + xw);
+            hle_le_wrf32(esi_p + 0x30u, 1.0f - xx - yy);
+        } else {
+            hle_wr_f32(esi + 0x10u, 1.0f - yy - zz);
+            hle_wr_f32(esi + 0x14u, xy - zw);
+            hle_wr_f32(esi + 0x18u, yw + xz);
+            hle_wr_f32(esi + 0x1Cu, xy + zw);
+            hle_wr_f32(esi + 0x20u, 1.0f - xx - zz);
+            hle_wr_f32(esi + 0x24u, yz - xw);
+            hle_wr_f32(esi + 0x28u, xz - yw);
+            hle_wr_f32(esi + 0x2Cu, yz + xw);
+            hle_wr_f32(esi + 0x30u, 1.0f - xx - yy);
+        }
 
         esi += 0x50u;
         ebx += 0x0Cu;
@@ -8682,11 +8711,11 @@ __attribute__((used)) void * const g_igi2_hle_trampolines[78] = {
 
 
 void rt_icall(Ctx *c, uint32_t target) {
-    if (__builtin_expect(g_seen_begin_scene && rt_try_hle_dispatch(c, target), 0)) return;
     if (__builtin_expect(g_seen_begin_scene && target < IAT_THUNK_BASE && target != 0x00659914u, 1)) {
         IcallCacheEnt *ent = &g_icall_cache[ICALL_CACHE_HASH(target)];
         const GuestFunc *gf = ent->gf;
         if (__builtin_expect(ent->addr != target || !gf, 0)) {
+            if (__builtin_expect(rt_try_hle_dispatch(c, target), 0)) return;
             gf = lookup_guest_func(target);
             if (gf && (gf->fn || gf->fast)) {
                 ent->addr = target;
@@ -8718,11 +8747,9 @@ slow_dispatch:
 
 uint64_t rt_icall_fast(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint32_t target) {
     if (__builtin_expect(g_seen_begin_scene && !g_prof_active && target < IAT_THUNK_BASE && target != 0x00659914u, 1)) {
-        if (__builtin_expect(target < 0x00468D90u || target > 0x005FDF50u, 1)) {
-            IcallCacheEnt *ent = &g_icall_cache[ICALL_CACHE_HASH(target)];
-            if (__builtin_expect(ent->addr == target && ent->gf && ent->gf->fast, 1)) {
-                return ent->gf->fast(c, esp, ecx, eax);
-            }
+        IcallCacheEnt *ent = &g_icall_cache[ICALL_CACHE_HASH(target)];
+        if (__builtin_expect(ent->addr == target && ent->gf && ent->gf->fast, 1)) {
+            return ent->gf->fast(c, esp, ecx, eax);
         }
     }
     return rt_call_indirect_ic(c, target, esp, ecx, eax, NULL);

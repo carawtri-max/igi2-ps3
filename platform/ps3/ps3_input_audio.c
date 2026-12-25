@@ -287,9 +287,10 @@ void ps3_input_init(void) {
     if (g_input_inited) return;
     memset(g_prev_hid, 0, sizeof(g_prev_hid));
     memset(g_kb_cfg_done, 0, sizeof(g_kb_cfg_done));
-    ioPadInit(7);
-    ioKbInit(4);
-    ioMouseInit(4);
+    s32 r_pad = ioPadInit(7);
+    s32 r_kb  = ioKbInit(4);
+    s32 r_ms  = ioMouseInit(4);
+    igi2_logf("INPUT", "ps3_input_init: pad=%d kb=%d mouse=%d", (int)r_pad, (int)r_kb, (int)r_ms);
     g_start_ns = ps3_get_qpc();
     g_input_inited = 1;
 }
@@ -299,13 +300,12 @@ void ps3_poll_input(void) {
     if (g_ps3_exit_requested) ps3_clean_exit(0);
     if (!g_input_inited) ps3_input_init();
 
-    /* v73: 8ms rate-limit to stop excessive USB/BT syscalls inside hot poll loops */
     uint32_t now_ms = ps3_get_ticks_ms();
-    static uint32_t s_last_poll_ms = 0u;
-    if (s_last_poll_ms != 0u && (now_ms - s_last_poll_ms) < 8u) return;
-    s_last_poll_ms = now_ms;
+    static uint32_t s_last_pad_ms = 0u;
+    int poll_pad = (s_last_pad_ms == 0u || (now_ms - s_last_pad_ms) >= 8u);
+    if (poll_pad) s_last_pad_ms = now_ms;
 
-    /* DualShock 3 (v73: retained padData on len==0, len>=8 guard, 150ms release debounce, drift-immune baseline, 10s USB wall-clock window) */
+    /* DualShock 3 (v74: fresh-packet-only dinput8_update_ds3 + drift baseline subtraction; USB KB/Mouse never rate-limited) */
     static int      s_ds3_connected = 0;
     static int      s_ds3_has_last  = 0;
     static padData  s_ds3_last_pd;
@@ -317,7 +317,7 @@ void ps3_poll_input(void) {
     int usb_recent = (s_usb_last_ms != 0u && (now_ms - s_usb_last_ms) < 10000u);
 
     padInfo pinfo;
-    if (ioPadGetInfo(&pinfo) == 0 && pinfo.status[0]) {
+    if (poll_pad && ioPadGetInfo(&pinfo) == 0 && pinfo.status[0]) {
         if (!s_ds3_connected) {
             s_ds3_connected = 1;
             s_ds3_has_last  = 0;
@@ -327,11 +327,13 @@ void ps3_poll_input(void) {
         }
         padData tmp;
         memset(&tmp, 0, sizeof(tmp));
+        int ds3_fresh = 0;
         if (ioPadGetData(0, &tmp) == 0 && tmp.len >= 8) {
             s_ds3_last_pd  = tmp;
             s_ds3_has_last = 1;
+            ds3_fresh      = 1;
         }
-        if (s_ds3_has_last) {
+        if (ds3_fresh && s_ds3_has_last) {
             const padData *pd = &s_ds3_last_pd;
             float lx = ((float)pd->ANA_L_H - 127.5f) / 127.5f;
             float ly = ((float)pd->ANA_L_V - 127.5f) / 127.5f;
@@ -378,9 +380,11 @@ void ps3_poll_input(void) {
                     btns |= (1u << 7);
                 }
             }
-            dinput8_update_ds3(lx, ly, rx, ry, btns);
+            /* v74: Subtract drift baseline so resting DS3 never injects phantom mouse aim or WASD */
+            dinput8_update_ds3(lx - s_ds3_base_lx, ly - s_ds3_base_ly,
+                               rx - s_ds3_base_rx, ry - s_ds3_base_ry, btns);
         }
-    } else if (s_ds3_connected) {
+    } else if (poll_pad && s_ds3_connected) {
         s_ds3_connected = 0;
         s_ds3_has_last  = 0;
         s_ds3_r2_armed  = 0;
@@ -410,82 +414,130 @@ void ps3_poll_input(void) {
             }
             KbData kd;
             memset(&kd, 0, sizeof(kd));
+            /* v74b: Sentinel detects whether cellKbRead actually wrote a packet vs empty poll */
+            kd.mkey._KbMkeyU.mkeys = 0xFFFFFFFFu;
+            kd.led._KbLedU.leds    = 0xFFFFFFFFu;
             if (ioKbRead(kp, &kd) == 0) {
-                uint32_t mkey_bits = 0u;
-                memcpy(&mkey_bits, &kd.mkey, sizeof(mkey_bits) < sizeof(kd.mkey) ? sizeof(mkey_bits) : sizeof(kd.mkey));
-                /* v68: Only update key state when an actual packet arrived (nb_keycode > 0).
-                 * On empty polls (nb_keycode == 0), kd.mkey is 0 from memset; treating that as a
-                 * change immediately released held Shift/Ctrl/Alt on the next frame! */
-                if (kd.nb_keycode > 0) {
+                uint32_t mkey_bits = kd.mkey._KbMkeyU.mkeys;
+                uint32_t led_bits  = kd.led._KbLedU.leds;
+                int mkey_written   = (mkey_bits != 0xFFFFFFFFu);
+                int has_packet     = (kd.nb_keycode > 0) ||
+                                     (mkey_written && (mkey_bits != 0u || led_bits != 0xFFFFFFFFu));
+                if (has_packet) {
                     s_usb_last_ms = now_ms ? now_ms : 1u;
                     uint8_t cur_hid[256];
-                    memset(cur_hid, 0, sizeof(cur_hid));
-                    for (s32 i = 0; i < kd.nb_keycode && i < 64; i++) {
-                        u16 kc = kd.keycode[i] & 0xFFu;
-                        if (kc > 0u && kc < 128u && g_hid_to_dik[kc]) {
-                            cur_hid[g_hid_to_dik[kc]] = 1u;
-                        } else if (kc == 0xE0u) {
-                            cur_hid[0x1D] = 1u; /* HID L_CTRL -> DIK_LCONTROL */
-                        } else if (kc == 0xE1u) {
-                            cur_hid[0x2A] = 1u; /* HID L_SHIFT -> DIK_LSHIFT */
-                        } else if (kc == 0xE2u) {
-                            cur_hid[0x38] = 1u; /* HID L_ALT -> DIK_LMENU */
-                        } else if (kc == 0xE4u) {
-                            cur_hid[0x9D] = 1u; /* HID R_CTRL -> DIK_RCONTROL */
-                        } else if (kc == 0xE5u) {
-                            cur_hid[0x36] = 1u; /* HID R_SHIFT -> DIK_RSHIFT */
-                        } else if (kc == 0xE6u) {
-                            cur_hid[0xB8] = 1u; /* HID R_ALT -> DIK_RMENU */
+                    if (kd.nb_keycode > 0) {
+                        memset(cur_hid, 0, sizeof(cur_hid));
+                        for (s32 i = 0; i < kd.nb_keycode && i < 62; i++) {
+                            u16 kc = kd.keycode[i] & 0xFFu;
+                            if (kc > 0u && kc < 128u && g_hid_to_dik[kc]) {
+                                cur_hid[g_hid_to_dik[kc]] = 1u;
+                            } else if (kc == 0xE0u) {
+                                cur_hid[0x1D] = 1u; /* HID L_CTRL -> DIK_LCONTROL */
+                            } else if (kc == 0xE1u) {
+                                cur_hid[0x2A] = 1u; /* HID L_SHIFT -> DIK_LSHIFT */
+                            } else if (kc == 0xE2u) {
+                                cur_hid[0x38] = 1u; /* HID L_ALT -> DIK_LMENU */
+                            } else if (kc == 0xE4u) {
+                                cur_hid[0x9D] = 1u; /* HID R_CTRL -> DIK_RCONTROL */
+                            } else if (kc == 0xE5u) {
+                                cur_hid[0x36] = 1u; /* HID R_SHIFT -> DIK_RSHIFT */
+                            } else if (kc == 0xE6u) {
+                                cur_hid[0xB8] = 1u; /* HID R_ALT -> DIK_RMENU */
+                            }
+                        }
+                    } else {
+                        /* Modifier-only packet (nb_keycode == 0): preserve regular keys, refresh modifiers */
+                        memcpy(cur_hid, g_prev_hid, sizeof(cur_hid));
+                        cur_hid[0x1D] = cur_hid[0x2A] = cur_hid[0x38] = 0u;
+                        cur_hid[0x9D] = cur_hid[0x36] = cur_hid[0xB8] = 0u;
+                    }
+                    if (mkey_written) {
+                        uint32_t mk = mkey_bits | (mkey_bits >> 24);
+                        if (kd.mkey._KbMkeyU._KbMkeyS.l_ctrl  || (mk & 0x01u)) cur_hid[0x1D] = 1u; /* L_CTRL */
+                        if (kd.mkey._KbMkeyU._KbMkeyS.l_shift || (mk & 0x02u)) cur_hid[0x2A] = 1u; /* L_SHIFT */
+                        if (kd.mkey._KbMkeyU._KbMkeyS.l_alt   || (mk & 0x04u)) cur_hid[0x38] = 1u; /* L_ALT */
+                        if (kd.mkey._KbMkeyU._KbMkeyS.r_ctrl  || (mk & 0x10u)) cur_hid[0x9D] = 1u; /* R_CTRL */
+                        if (kd.mkey._KbMkeyU._KbMkeyS.r_shift || (mk & 0x20u)) cur_hid[0x36] = 1u; /* R_SHIFT */
+                        if (kd.mkey._KbMkeyU._KbMkeyS.r_alt   || (mk & 0x40u)) cur_hid[0xB8] = 1u; /* R_ALT */
+                    }
+                    if (g_kb_log_cnt < 10u) {
+                        g_kb_log_cnt++;
+                        igi2_logf("KB", "port=%u nb=%d k0=0x%02X mkey=0x%08X led=0x%08X",
+                                  (unsigned)kp, (int)kd.nb_keycode,
+                                  (unsigned)(kd.keycode[0] & 0xFFu),
+                                  (unsigned)mkey_bits, (unsigned)led_bits);
+                    }
+                    for (int d = 1; d < 256; d++) {
+                        if (cur_hid[d] != g_prev_hid[d]) {
+                            dinput8_set_key((uint8_t)d, cur_hid[d]);
+                            g_prev_hid[d] = cur_hid[d];
                         }
                     }
-                    uint32_t mk = mkey_bits | (mkey_bits >> 24);
-                    if (mk & 0x01u) cur_hid[0x1D] = 1u; /* L_CTRL */
-                    if (mk & 0x02u) cur_hid[0x2A] = 1u; /* L_SHIFT */
-                    if (mk & 0x04u) cur_hid[0x38] = 1u; /* L_ALT */
-                    if (mk & 0x10u) cur_hid[0x9D] = 1u; /* R_CTRL */
-                    if (mk & 0x20u) cur_hid[0x36] = 1u; /* R_SHIFT */
-                    if (mk & 0x40u) cur_hid[0xB8] = 1u; /* R_ALT */
-                if (g_kb_log_cnt < 5u) {
-                    g_kb_log_cnt++;
-                    igi2_logf("KB", "port=%u nb=%d k0=0x%02X mkey=0x%08X",
-                              (unsigned)kp, (int)kd.nb_keycode,
-                              (unsigned)(kd.keycode[0] & 0xFFu), (unsigned)mkey_bits);
-                }
-                for (int d = 1; d < 256; d++) {
-                    if (cur_hid[d] != g_prev_hid[d]) {
-                        dinput8_set_key((uint8_t)d, cur_hid[d]);
-                        g_prev_hid[d] = cur_hid[d];
-                    }
-                }
                 }
             }
         }
     }
 
-    /* USB Mouse (v69: per-port button tracking + disconnect release) */
-    static u8 s_mouse_btn_port[4] = { 0u, 0u, 0u, 0u };
+    /* USB Mouse (v74b: zeroed structs, connect log, ioMouseGetData fallback, 8-packet diag) */
+    static u8 s_mouse_btn_port[4]  = { 0u, 0u, 0u, 0u };
+    static u8 s_mouse_conn_port[4] = { 0u, 0u, 0u, 0u };
+    static uint32_t s_ms_log_cnt   = 0u;
     mouseInfo minfo;
+    memset(&minfo, 0, sizeof(minfo));
     if (ioMouseGetInfo(&minfo) == 0) {
         int any_change = 0;
         u8 seen_down = 0u;
         for (u32 mp = 0u; mp < 4u; mp++) {
             if (!minfo.status[mp]) {
+                if (s_mouse_conn_port[mp]) { s_mouse_conn_port[mp] = 0u; }
                 if (s_mouse_btn_port[mp]) { s_mouse_btn_port[mp] = 0u; any_change = 1; }
                 continue;
             }
+            if (!s_mouse_conn_port[mp]) {
+                s_mouse_conn_port[mp] = 1u;
+                igi2_logf("MS", "USB Mouse connected on port %u (status=%u vid=0x%04X pid=0x%04X conn=%u)",
+                          (unsigned)mp, (unsigned)minfo.status[mp],
+                          (unsigned)minfo.vendor_id[mp], (unsigned)minfo.product_id[mp],
+                          (unsigned)minfo.connected);
+            }
             mouseDataList ml;
-            if (ioMouseGetDataList(mp, &ml) == 0 && ml.count > 0) {
+            memset(&ml, 0, sizeof(ml));
+            s32 mr = ioMouseGetDataList(mp, &ml);
+            if (mr == 0 && ml.count > 0) {
                 int32_t dx = 0, dy = 0, dz = 0;
                 for (u32 i = 0; i < ml.count && i < 8u; i++) {
-                    dx += (int32_t)ml.list[i].x_axis;
-                    dy += (int32_t)ml.list[i].y_axis;
-                    dz += (int32_t)ml.list[i].wheel;
+                    dx += (int32_t)(int8_t)ml.list[i].x_axis;
+                    dy += (int32_t)(int8_t)ml.list[i].y_axis;
+                    dz += (int32_t)(int8_t)ml.list[i].wheel;
                     u8 b = ml.list[i].buttons;
                     seen_down |= b;
                     s_mouse_btn_port[mp] = b;
                     any_change = 1;
                 }
+                if (s_ms_log_cnt < 8u && (dx || dy || dz || seen_down)) {
+                    s_ms_log_cnt++;
+                    igi2_logf("MS", "list port=%u cnt=%u dx=%d dy=%d dz=%d btn=0x%02X",
+                              (unsigned)mp, (unsigned)ml.count, (int)dx, (int)dy, (int)dz, (unsigned)s_mouse_btn_port[mp]);
+                }
                 if (dx || dy || dz) { s_usb_last_ms = now_ms ? now_ms : 1u; dinput8_add_mouse_delta(dx, dy, dz); }
+            } else if (mr != 0) {
+                mouseData md;
+                memset(&md, 0, sizeof(md));
+                if (ioMouseGetData(mp, &md) == 0 && md.update) {
+                    int32_t dx = (int32_t)(int8_t)md.x_axis;
+                    int32_t dy = (int32_t)(int8_t)md.y_axis;
+                    int32_t dz = (int32_t)(int8_t)md.wheel;
+                    seen_down |= md.buttons;
+                    s_mouse_btn_port[mp] = md.buttons;
+                    any_change = 1;
+                    if (s_ms_log_cnt < 8u && (dx || dy || dz || md.buttons)) {
+                        s_ms_log_cnt++;
+                        igi2_logf("MS", "single port=%u dx=%d dy=%d dz=%d btn=0x%02X",
+                                  (unsigned)mp, (int)dx, (int)dy, (int)dz, (unsigned)md.buttons);
+                    }
+                    if (dx || dy || dz) { s_usb_last_ms = now_ms ? now_ms : 1u; dinput8_add_mouse_delta(dx, dy, dz); }
+                }
             }
         }
         if (any_change) {

@@ -26,6 +26,7 @@ extern void     igi2_heap_free(uint32_t addr);
 extern void     igi2_logf(const char *tag, const char *fmt, ...);
 extern void     win32_on_present(uint32_t frame_draws);
 extern void     recomp_rt_on_present(void);
+extern uint32_t g_diag_tex_skipped;
 extern uint32_t ps3_get_ticks_ms(void);
 
 /* ---- Synthetic COM Thunk VA Range (0x7F100000 .. 0x7F1FFFFF) ---- */
@@ -719,19 +720,26 @@ static void d3d8_upload_texture_from_addr(int32_t tid, uint32_t level, uint32_t 
     uint8_t *page_ptr = g_guest_pages[pg];
     const uint8_t *fp = (page_ptr && span > 0u && (off + span) <= GUEST_PAGE_SIZE) ? (page_ptr + off) : NULL;
 
-    /* v73: Hash raw guest bytes BEFORE pixel conversion to skip ~73% redundant conversions */
-    if (fp && span > 0u) {
+    /* v74: 4-byte word-stride raw guest hash + g_diag_tex_skipped telemetry */
+    if (fp && span >= 4u) {
         uint64_t rh = 14695981039346656037ULL ^ ((uint64_t)t->format << 32) ^ ((uint64_t)w << 16) ^ (uint64_t)h;
-        uint32_t step = (span > 4096u) ? (span >> 8) : 4u;
-        if (step < 1u) step = 1u;
-        for (uint32_t b = 0u; b < span; b += step) {
-            rh ^= (uint64_t)fp[b];
+        uint32_t step = (span > 4096u) ? ((span >> 8) & ~3u) : 4u;
+        if (step < 4u) step = 4u;
+        for (uint32_t b = 0u; b + 4u <= span; b += step) {
+            uint32_t wv;
+            memcpy(&wv, fp + b, 4u);
+            rh ^= (uint64_t)wv;
             rh *= 1099511628211ULL;
         }
-        rh ^= (uint64_t)fp[span - 1u];
+        uint32_t tail_wv;
+        memcpy(&tail_wv, fp + span - 4u, 4u);
+        rh ^= (uint64_t)tail_wv;
         rh *= 1099511628211ULL;
         if (rh == 0ULL) rh = 1ULL;
-        if (t->raw_hash[level] == rh && t->raw_span[level] == span) return;
+        if (t->raw_hash[level] == rh && t->raw_span[level] == span) {
+            g_diag_tex_skipped++;
+            return;
+        }
         t->raw_hash[level] = rh;
         t->raw_span[level] = span;
     } else {
@@ -3541,6 +3549,9 @@ static uint32_t dispatch_vb(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
                     g_vbs[id].vb_dirty = 1u;
                     g_vbs[id].vb_locks++;
                     g_vbs[id].vb_last_lock_frame = g_d3d8_frame_num;
+                    if (g_vbs[id].cache_verts) {
+                        d3d8_vb_free_cache(&g_vbs[id]);
+                    }
                 }
             }
             WR32(a3, g_vbs[id].guest_data + a1);

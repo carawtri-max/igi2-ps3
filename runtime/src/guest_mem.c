@@ -86,8 +86,8 @@ typedef struct {
     uint32_t     count;
 } SparsePage;
 
-#define IGI2_ZRAM_MAX_BYTES   (192u * 1024u)
-#define IGI2_ZRAM_POOL_BYTES  (10u * 1024u * 1024u)
+#define IGI2_ZRAM_MAX_BYTES   (384u * 1024u)
+#define IGI2_ZRAM_POOL_BYTES  (14u * 1024u * 1024u)
 typedef struct {
     uint32_t *data;
     uint32_t  bytes;
@@ -366,7 +366,7 @@ static int try_zram_compress(uint32_t idx, const uint8_t *p) {
             g_zram_scratch[out++] = (uint32_t)(v & 0xFFFFFFFFULL);
             g_zram_scratch[out++] = (uint32_t)(v >> 32);
             i += run;
-            if (i >= 4096u && out > (i * 5u) / 8u) return 0; /* v73: early bailout on poor ratio */
+            if (i >= 8192u && out > (i * 3u) / 4u) return 0; /* v74: allow up to 37.5% ratio before VRAM fallback */
         } else {
             uint32_t lit_start = i;
             i++;
@@ -376,7 +376,7 @@ static int try_zram_compress(uint32_t idx, const uint8_t *p) {
             }
             uint32_t lcnt = i - lit_start;
             if (out + 1u + lcnt * 2u > max_u32) return 0;
-            if (i >= 4096u && out > (i * 5u) / 8u) return 0; /* v73: strict 31.25% bailout on dense page */
+            if (i >= 8192u && out > (i * 3u) / 4u) return 0; /* v74: allow up to 37.5% ratio on dense page */
             g_zram_scratch[out++] = lcnt;
             for (uint32_t k = 0u; k < lcnt; k++) {
                 uint64_t lv = q[lit_start + k];
@@ -442,19 +442,24 @@ static int swap_out_lru_page_inner(uint32_t keep_page) {
     /* v73: 3-Tier Clock LRU (evict cold .res 0x100..0x1FF first, then heap 0x094..0x0FF, then .bss 0x007..0x093) */
     static const uint32_t tier_lo[3] = { 0x100u, 0x094u, 0x007u };
     static const uint32_t tier_hi[3] = { IGI2_VM_PAGES, 0x100u, 0x094u };
-    for (int pass = 0; pass < 3 && best_idx == 0u; pass++) {
-        uint32_t lo = tier_lo[pass];
-        uint32_t hi = tier_hi[pass];
+    /* v74: 6-pass sweep: passes 0..2 respect IGI2_LRU_PROTECT (1 pass/tier); passes 3..5 allow recent */
+    for (int pass = 0; pass < 6 && best_idx == 0u; pass++) {
+        int allow_recent = (pass >= 3);
+        int t = pass % 3;
+        uint32_t lo = tier_lo[t];
+        uint32_t hi = tier_hi[t];
         uint32_t span = (hi > lo) ? (hi - lo) : 0u;
         if (span == 0u) continue;
         uint32_t start = (g_clock_hand >= lo && g_clock_hand < hi) ? g_clock_hand : lo;
-        for (uint32_t steps = 0u; steps < (span * 3u); steps++) {
+        for (uint32_t steps = 0u; steps < span; steps++) {
             uint32_t idx = lo + ((start - lo + steps) % span);
             if (idx == 0u || idx == keep_page) continue;
             if (idx >= 0x04u && idx <= 0x06u) continue; /* PE .text/.rdata/.data */
             if (is_stack_page(idx)) continue;           /* active guest stack */
             if (g_page_pinned[idx] > 0u) continue;      /* active audio sample buffer */
             if (!g_guest_pages[idx]) continue;
+            if (!allow_recent && g_fault_tick > g_page_last_tick[idx] &&
+                (g_fault_tick - g_page_last_tick[idx]) <= IGI2_LRU_PROTECT) continue;
 
             if (g_page_ref[idx] != 0u) {
                 g_page_ref[idx]--;
@@ -663,16 +668,12 @@ static uint32_t guest_mem_reclaim_pages(uint32_t keep_page, int emergency) {
             free_1mb_page(idx);
             freed_zero++;
         } else if (nz <= max_qw) {
-            if (is_bss || emergency) {
-                if (compress_1mb_page(idx, nz, max_qw)) {
-                    if (is_bss) comp_bss++;
-                    else comp_heap++;
-                } else {
-                    if (is_bss) live_bss++;
-                    else live_heap++;
-                }
+            if (compress_1mb_page(idx, nz, max_qw)) {
+                if (is_bss) comp_bss++;
+                else comp_heap++;
             } else {
-                live_heap++;
+                if (is_bss) live_bss++;
+                else live_heap++;
             }
         } else {
             if (is_bss) live_bss++;
@@ -1197,7 +1198,7 @@ uint32_t igi2_rd32(uint32_t addr) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     uint8_t *p = g_guest_pages[idx];
     if (__builtin_expect(p != NULL && off <= GUEST_PAGE_SIZE - 4u, 1)) {
-        g_page_ref[idx] |= 1u;
+        if (g_page_ref[idx] < 2u) g_page_ref[idx] = 2u;
         return gm_le32_rd(p + off);
     }
     return igi2_rd32_slow(addr);
@@ -1238,7 +1239,7 @@ void igi2_wr32(uint32_t addr, uint32_t val) {
     uint32_t off = addr & GUEST_PAGE_MASK;
     uint8_t *p = g_guest_pages[idx];
     if (__builtin_expect(p != NULL && off <= GUEST_PAGE_SIZE - 4u, 1)) {
-        g_page_ref[idx] |= 1u;
+        if (g_page_ref[idx] < 2u) g_page_ref[idx] = 2u;
         gm_le32_wr(p + off, val);
         return;
     }

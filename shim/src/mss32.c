@@ -57,13 +57,20 @@ static void mss_log(const char *msg) {
 #include <sys/mutex.h>
 static sys_mutex_t g_mss_mtx = 0;
 static volatile int g_mss_mtx_ready = 0;
+static volatile int g_mss_mtx_init_lock = 0;
 static void mss_mtx_init(void) {
-    if (g_mss_mtx_ready) return;
-    sys_mutex_attr_t attr;
-    sysMutexAttrInitialize(attr);
-    attr.attr_protocol = SYS_MUTEX_PROTOCOL_FIFO;
-    attr.attr_recursive = SYS_MUTEX_ATTR_NOT_RECURSIVE;
-    if (sysMutexCreate(&g_mss_mtx, &attr) == 0) g_mss_mtx_ready = 1;
+    while (__sync_lock_test_and_set(&g_mss_mtx_init_lock, 1)) {}
+    if (!g_mss_mtx_ready) {
+        sys_mutex_attr_t attr;
+        sysMutexAttrInitialize(attr);
+        attr.attr_protocol = SYS_MUTEX_PROTOCOL_FIFO;
+        attr.attr_recursive = SYS_MUTEX_ATTR_NOT_RECURSIVE;
+        if (sysMutexCreate(&g_mss_mtx, &attr) == 0) {
+            __sync_synchronize();
+            g_mss_mtx_ready = 1;
+        }
+    }
+    __sync_lock_release(&g_mss_mtx_init_lock);
 }
 static inline void mss_lock(void) {
     if (!g_mss_mtx_ready) mss_mtx_init();
@@ -670,8 +677,8 @@ static void set_vol_pan_raw(MssVoice *v, uint32_t raw_vol, uint32_t raw_pan) {
  * true 0.0 stays silent and 1.0 stays bounded). */
 static float mss_music_gain(float g) {
     if (g <= 0.0005f) return 0.0f;
-    if (g >= 1.0f)    return 2.20f;
-    return 2.20f * sqrtf(g);
+    if (g >= 1.0f)    return 1.20f;
+    return 1.20f * sqrtf(g);
 }
 #ifdef IGI2_HAS_MINIMP3
 static float mss_voice_mp3_gain(float g) {
@@ -971,11 +978,11 @@ static void read_voice_frame(const MssVoice *v, uint32_t idx, uint32_t ch, uint3
 
 /* Smooth soft-clipper avoids harsh digital distortion when multiple voices overlap */
 static inline float soft_clip(float x) {
-    if (x > 1.0f)  return 1.0f;
-    if (x < -1.0f) return -1.0f;
-    if (x > 0.85f || x < -0.85f) {
-        float ax = (x < 0.0f) ? -x : x;
-        return x / (1.0f + 0.35f * (ax - 0.85f));
+    float ax = (x < 0.0f) ? -x : x;
+    if (ax > 0.80f) {
+        float excess = ax - 0.80f;
+        float shaped = 0.80f + 0.20f * (excess / (0.20f + excess));
+        return (x < 0.0f) ? -shaped : shaped;
     }
     return x;
 }

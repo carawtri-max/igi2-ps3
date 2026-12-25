@@ -264,7 +264,7 @@ static inline uint64_t rsx_now_us(void) {
 }
 static uint32_t g_diag_tris = 0;
 static uint32_t g_diag_tex_uploads = 0;
-static uint32_t g_diag_tex_skipped = 0;
+uint32_t g_diag_tex_skipped = 0;
 static int      g_tex_cache_dirty  = 0;
 static uint32_t g_err_dark_tri = 0;
 static uint32_t g_err_nan_vert = 0;
@@ -862,7 +862,13 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     u32 z_en = (st->rs[D3DRS_ZENABLE] != 0u) ? GCM_TRUE : GCM_FALSE;
     u32 z_wr = (st->rs[D3DRS_ZWRITEENABLE] != 0u) ? GCM_TRUE : GCM_FALSE;
     u32 z_fn = map_cmp_func(st->rs[D3DRS_ZFUNC]);
-    if (!z_en && z_wr) { z_en = GCM_TRUE; z_fn = GCM_ALWAYS; g_err_zfix++; }
+    if (!z_en && z_wr) {
+        if (verts[0].is_rhw == 1u) { z_wr = GCM_FALSE; }
+        else { z_en = GCM_TRUE; z_fn = GCM_ALWAYS; }
+        g_err_zfix++;
+    }
+    int need_zbias = (!verts[0].is_rhw && z_en && !z_wr &&
+                      (st->rs[D3DRS_ZFUNC] == 3u || st->rs[D3DRS_ZFUNC] == 4u)) ? 1 : 0;
 
     u32 bl_en = (st->rs[D3DRS_ALPHABLENDENABLE] != 0u) ? GCM_TRUE : GCM_FALSE;
     u32 sf = bl_en ? map_blend_factor(st->rs[D3DRS_SRCBLEND]) : 0u;
@@ -879,6 +885,12 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     if (!g_st_cache_valid || z_en != g_c_zen) { rsxSetDepthTestEnable(g_ctx, z_en); g_c_zen = z_en; }
     if (!g_st_cache_valid || z_wr != g_c_zwr) { rsxSetDepthWriteEnable(g_ctx, z_wr); g_c_zwr = z_wr; }
     if (!g_st_cache_valid || z_fn != g_c_zfn) { rsxSetDepthFunc(g_ctx, z_fn); g_c_zfn = z_fn; }
+    static int g_c_zbias = -1;
+    if (!g_st_cache_valid || need_zbias != g_c_zbias) {
+        rsxSetPolygonOffsetFillEnable(g_ctx, need_zbias ? GCM_TRUE : GCM_FALSE);
+        if (need_zbias) rsxSetPolygonOffset(g_ctx, -1.0f, -2.0f);
+        g_c_zbias = need_zbias;
+    }
 
     if (!g_st_cache_valid || bl_en != g_c_blen) { rsxSetBlendEnable(g_ctx, bl_en); g_c_blen = bl_en; }
     if (bl_en && (!g_st_cache_valid || sf != g_c_sf || df != g_c_df)) {

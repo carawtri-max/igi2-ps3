@@ -48,6 +48,9 @@ extern void     guest_virt_free(uint32_t addr);
 
 extern uint32_t d3d8_Direct3DCreate8(uint32_t sdk_ver);
 extern uint32_t dinput8_DirectInput8Create(uint32_t hinst, uint32_t ver, uint32_t riid, uint32_t ppv, uint32_t unk);
+extern uint16_t dinput8_get_vk_state(uint32_t vk);
+extern void     dinput8_get_cursor_pos(int32_t *out_x, int32_t *out_y);
+extern void     dinput8_set_cursor_pos(int32_t x, int32_t y);
 extern uint64_t ps3_get_qpf(void);
 extern uint64_t ps3_get_qpc(void);
 
@@ -84,13 +87,10 @@ void win32_on_present(uint32_t frame_draws) {
     }
 }
 
-static uint64_t g_vclk_epoch_ns = 0u;
-
 static uint64_t win32_vclk_ns(void) {
     uint64_t now = ps3_get_qpc();
     if (g_vclk_real_last == 0u) {
         g_vclk_real_last = now;
-        g_vclk_epoch_ns  = now;
         g_vclk_virt_ns   = 1000000000ULL; /* v73: boot-relative 1s base */
         return g_vclk_virt_ns;
     }
@@ -1695,13 +1695,13 @@ int win32_dispatch(const char *dll, const char *name, uint32_t *io_esp, uint32_t
         if (strcmp(name, "PostQuitMessage") == 0)     { if (g_d3d8_started) ps3_clean_exit((int)a1); *io_esp += 8u; return 1; }
         if (strcmp(name, "ShowCursor") == 0)          { *out_eax = 0u; *io_esp += 8u; return 1; }
         if (strcmp(name, "SetCursor") == 0)           { *out_eax = 0u; *io_esp += 8u; return 1; }
-        if (strcmp(name, "SetCursorPos") == 0)        { *out_eax = 1u; *io_esp += 12u; return 1; }
-        if (strcmp(name, "GetCursorPos") == 0)        { if (a1) { WR32(a1, 640u); WR32(a1+4u, 360u); } *out_eax = 1u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "SetCursorPos") == 0)        { dinput8_set_cursor_pos((int32_t)a1, (int32_t)a2); *out_eax = 1u; *io_esp += 12u; return 1; }
+        if (strcmp(name, "GetCursorPos") == 0)        { int32_t cx = 400, cy = 300; dinput8_get_cursor_pos(&cx, &cy); if (a1) { WR32(a1, (uint32_t)cx); WR32(a1+4u, (uint32_t)cy); } *out_eax = 1u; *io_esp += 8u; return 1; }
         if (strcmp(name, "ClipCursor") == 0)          { *out_eax = 1u; *io_esp += 8u; return 1; }
         if (strcmp(name, "LoadCursorA") == 0 || strcmp(name, "LoadIconA") == 0) { *out_eax = 0x1001u; *io_esp += 12u; return 1; }
         if (strcmp(name, "GetDC") == 0)               { *out_eax = g_main_hdc; *io_esp += 8u; return 1; }
         if (strcmp(name, "ReleaseDC") == 0)           { *out_eax = 1u; *io_esp += 12u; return 1; }
-        if (strcmp(name, "GetAsyncKeyState") == 0 || strcmp(name, "GetKeyState") == 0) { *out_eax = 0u; *io_esp += 8u; return 1; }
+        if (strcmp(name, "GetAsyncKeyState") == 0 || strcmp(name, "GetKeyState") == 0) { *out_eax = (uint32_t)dinput8_get_vk_state(a1); *io_esp += 8u; return 1; }
         if (strcmp(name, "SystemParametersInfoA") == 0) { *out_eax = 1u; *io_esp += 20u; return 1; }
         if (strcmp(name, "ClientToScreen") == 0)      { *out_eax = 1u; *io_esp += 12u; return 1; }
         if (strcmp(name, "SetWindowTextA") == 0)      { *out_eax = 1u; *io_esp += 12u; return 1; }
