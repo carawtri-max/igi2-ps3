@@ -53,9 +53,9 @@ void guest_mem_log_stats(const char *tag);
 #define IGI2_PHYS_CAP_MB      ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) + 2u)
 #define IGI2_RECLAIM_TRIG_MB  ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) > 2u ? ((uint32_t)(IGI2_TEST_PHYS_CAP_MB) - 2u) : 1u)
 #else
-#define IGI2_SWAP_SOFT_MB     160u        /* 160 MiB dynamic cap (leaves 10 MB headroom for ZRAM) */
-#define IGI2_PHYS_CAP_MB      184u        /* hard upper safety cap */
-#define IGI2_RECLAIM_TRIG_MB  148u        /* proactive sparse reclaim before swap */
+#define IGI2_SWAP_SOFT_MB     166u        /* v62: 166 MiB dynamic cap (+6 MB freed by -Os EBOOT shrink) */
+#define IGI2_PHYS_CAP_MB      186u        /* hard upper safety cap */
+#define IGI2_RECLAIM_TRIG_MB  154u        /* proactive sparse reclaim before swap */
 #endif
 
 #define IGI2_STACK_PAGE_MIN   0x91u       /* protect 0x09100000..0x093FFFFF guest stack */
