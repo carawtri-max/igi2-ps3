@@ -343,25 +343,41 @@ void ps3_poll_input(void) {
                 g_kb_cfg_done[kp] = 1u;
                 igi2_logf("KB", "USB Keyboard connected on port %u (RAW+PACKET)", (unsigned)kp);
             }
+            static uint32_t g_prev_mkey[4] = { 0u, 0u, 0u, 0u };
             KbData kd;
-            if (ioKbRead(kp, &kd) == 0 && kd.nb_keycode > 0) {
-                uint8_t cur_hid[256];
-                memset(cur_hid, 0, sizeof(cur_hid));
-                for (s32 i = 0; i < kd.nb_keycode && i < 64; i++) {
-                    u16 kc = kd.keycode[i] & 0xFFu;
-                    if (kc > 0u && kc < 128u && g_hid_to_dik[kc]) {
-                        cur_hid[g_hid_to_dik[kc]] = 1u;
-                    }
-                }
+            memset(&kd, 0, sizeof(kd));
+            if (ioKbRead(kp, &kd) == 0) {
                 uint32_t mkey_bits = 0u;
                 memcpy(&mkey_bits, &kd.mkey, sizeof(mkey_bits) < sizeof(kd.mkey) ? sizeof(mkey_bits) : sizeof(kd.mkey));
-                uint32_t mk = mkey_bits | (mkey_bits >> 24);
-                cur_hid[0x1D] = (mk & 0x01u) ? 1u : 0u; /* L_CTRL */
-                cur_hid[0x2A] = (mk & 0x02u) ? 1u : 0u; /* L_SHIFT */
-                cur_hid[0x38] = (mk & 0x04u) ? 1u : 0u; /* L_ALT */
-                cur_hid[0x9D] = (mk & 0x10u) ? 1u : 0u; /* R_CTRL */
-                cur_hid[0x36] = (mk & 0x20u) ? 1u : 0u; /* R_SHIFT */
-                cur_hid[0xB8] = (mk & 0x40u) ? 1u : 0u; /* R_ALT */
+                if (kd.nb_keycode > 0 || mkey_bits != g_prev_mkey[kp]) {
+                    g_prev_mkey[kp] = mkey_bits;
+                    uint8_t cur_hid[256];
+                    memset(cur_hid, 0, sizeof(cur_hid));
+                    for (s32 i = 0; i < kd.nb_keycode && i < 64; i++) {
+                        u16 kc = kd.keycode[i] & 0xFFu;
+                        if (kc > 0u && kc < 128u && g_hid_to_dik[kc]) {
+                            cur_hid[g_hid_to_dik[kc]] = 1u;
+                        } else if (kc == 0xE0u) {
+                            cur_hid[0x1D] = 1u; /* HID L_CTRL -> DIK_LCONTROL */
+                        } else if (kc == 0xE1u) {
+                            cur_hid[0x2A] = 1u; /* HID L_SHIFT -> DIK_LSHIFT */
+                        } else if (kc == 0xE2u) {
+                            cur_hid[0x38] = 1u; /* HID L_ALT -> DIK_LMENU */
+                        } else if (kc == 0xE4u) {
+                            cur_hid[0x9D] = 1u; /* HID R_CTRL -> DIK_RCONTROL */
+                        } else if (kc == 0xE5u) {
+                            cur_hid[0x36] = 1u; /* HID R_SHIFT -> DIK_RSHIFT */
+                        } else if (kc == 0xE6u) {
+                            cur_hid[0xB8] = 1u; /* HID R_ALT -> DIK_RMENU */
+                        }
+                    }
+                    uint32_t mk = mkey_bits | (mkey_bits >> 24);
+                    if (mk & 0x01u) cur_hid[0x1D] = 1u; /* L_CTRL */
+                    if (mk & 0x02u) cur_hid[0x2A] = 1u; /* L_SHIFT */
+                    if (mk & 0x04u) cur_hid[0x38] = 1u; /* L_ALT */
+                    if (mk & 0x10u) cur_hid[0x9D] = 1u; /* R_CTRL */
+                    if (mk & 0x20u) cur_hid[0x36] = 1u; /* R_SHIFT */
+                    if (mk & 0x40u) cur_hid[0xB8] = 1u; /* R_ALT */
                 if (g_kb_log_cnt < 5u) {
                     g_kb_log_cnt++;
                     igi2_logf("KB", "port=%u nb=%d k0=0x%02X mkey=0x%08X",
@@ -373,6 +389,7 @@ void ps3_poll_input(void) {
                         dinput8_set_key((uint8_t)d, cur_hid[d]);
                         g_prev_hid[d] = cur_hid[d];
                     }
+                }
                 }
             }
         }
