@@ -665,7 +665,7 @@ static void rsx_on_init(uint32_t width, uint32_t height) {
     vcfg.pitch      = g_color_pitch;
     videoConfigure(0, &vcfg, NULL, 0);
 
-    gcmSetFlipMode(GCM_FLIP_HSYNC);
+    gcmSetFlipMode(GCM_FLIP_VSYNC);
 
     /* Step 3: Allocate triple-buffered color + depth buffers in VRAM */
     u32 color_sz = g_color_pitch * RSX_HEIGHT;
@@ -1130,51 +1130,33 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         rsxInvalidateTextureCache(g_ctx, RSX_INVALIDATE_TEX);
         g_tex_cache_dirty = 0;
     }
-    {
+    if (tex != g_c_tex0) {
+        g_c_tex0 = tex;
+        rsxLoadTexture(g_ctx, 0u, tex);
+        rsxTextureControl(g_ctx, 0u, GCM_TRUE, 0u, 0u, 0u);
+        u8 mag0 = (st->tss[0][16] == 1u) ? 1u : RSX_TEX_LINEAR;
+        u8 min0 = (st->tss[0][17] == 1u) ? 1u : RSX_TEX_LINEAR;
+        rsxTextureFilter(g_ctx, 0u, 0u, min0, mag0, RSX_TEX_CONV_QUINCUNX);
         int npot0 = (tex->width == 0u || tex->height == 0u ||
                      (tex->width & (tex->width - 1u)) != 0u ||
                      (tex->height & (tex->height - 1u)) != 0u);
         u8 wu0 = npot0 ? RSX_TEX_WRAP_CLAMP : (st->tss[0][13] == 3u ? RSX_TEX_WRAP_CLAMP : RSX_TEX_WRAP_REPEAT);
         u8 wv0 = npot0 ? RSX_TEX_WRAP_CLAMP : (st->tss[0][14] == 3u ? RSX_TEX_WRAP_CLAMP : RSX_TEX_WRAP_REPEAT);
-        u8 mag0 = (st->tss[0][16] == 1u) ? 1u : RSX_TEX_LINEAR;
-        u8 min0 = (st->tss[0][17] == 1u) ? 1u : RSX_TEX_LINEAR;
-        static u8 s_wu0 = 0xFFu, s_wv0 = 0xFFu, s_mag0 = 0xFFu, s_min0 = 0xFFu;
-        if (tex != g_c_tex0) {
-            g_c_tex0 = tex;
-            rsxLoadTexture(g_ctx, 0u, tex);
-            rsxTextureControl(g_ctx, 0u, GCM_TRUE, 0u, 0u, 0u);
-        }
-        if (mag0 != s_mag0 || min0 != s_min0) {
-            s_mag0 = mag0; s_min0 = min0;
-            rsxTextureFilter(g_ctx, 0u, 0u, min0, mag0, 0u);
-        }
-        if (wu0 != s_wu0 || wv0 != s_wv0) {
-            s_wu0 = wu0; s_wv0 = wv0;
-            rsxTextureWrapMode(g_ctx, 0u, wu0, wv0, RSX_TEX_WRAP_CLAMP, 0u, 0u, 0u);
-        }
+        rsxTextureWrapMode(g_ctx, 0u, wu0, wv0, RSX_TEX_WRAP_CLAMP, 0u, 0u, 0u);
     }
-    {
+    if (tex1 != g_c_tex1) {
+        g_c_tex1 = tex1;
+        rsxLoadTexture(g_ctx, 1u, tex1);
+        rsxTextureControl(g_ctx, 1u, GCM_TRUE, 0u, 0u, 0u);
+        u8 mag1 = (st->tss[1][16] == 1u) ? 1u : RSX_TEX_LINEAR;
+        u8 min1 = (st->tss[1][17] == 1u) ? 1u : RSX_TEX_LINEAR;
+        rsxTextureFilter(g_ctx, 1u, 0u, min1, mag1, RSX_TEX_CONV_QUINCUNX);
         int npot1 = (tex1->width == 0u || tex1->height == 0u ||
                      (tex1->width & (tex1->width - 1u)) != 0u ||
                      (tex1->height & (tex1->height - 1u)) != 0u);
         u8 wu1 = npot1 ? RSX_TEX_WRAP_CLAMP : (st->tss[1][13] == 3u ? RSX_TEX_WRAP_CLAMP : RSX_TEX_WRAP_REPEAT);
         u8 wv1 = npot1 ? RSX_TEX_WRAP_CLAMP : (st->tss[1][14] == 3u ? RSX_TEX_WRAP_CLAMP : RSX_TEX_WRAP_REPEAT);
-        u8 mag1 = (st->tss[1][16] == 1u) ? 1u : RSX_TEX_LINEAR;
-        u8 min1 = (st->tss[1][17] == 1u) ? 1u : RSX_TEX_LINEAR;
-        static u8 s_wu1 = 0xFFu, s_wv1 = 0xFFu, s_mag1 = 0xFFu, s_min1 = 0xFFu;
-        if (tex1 != g_c_tex1) {
-            g_c_tex1 = tex1;
-            rsxLoadTexture(g_ctx, 1u, tex1);
-            rsxTextureControl(g_ctx, 1u, GCM_TRUE, 0u, 0u, 0u);
-        }
-        if (mag1 != s_mag1 || min1 != s_min1) {
-            s_mag1 = mag1; s_min1 = min1;
-            rsxTextureFilter(g_ctx, 1u, 0u, min1, mag1, 0u);
-        }
-        if (wu1 != s_wu1 || wv1 != s_wv1) {
-            s_wu1 = wu1; s_wv1 = wv1;
-            rsxTextureWrapMode(g_ctx, 1u, wu1, wv1, RSX_TEX_WRAP_CLAMP, 0u, 0u, 0u);
-        }
+        rsxTextureWrapMode(g_ctx, 1u, wu1, wv1, RSX_TEX_WRAP_CLAMP, 0u, 0u, 0u);
     }
 
     {
