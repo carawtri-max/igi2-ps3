@@ -1365,12 +1365,21 @@ static const D3D8Vert *d3d8_apply_ff_lighting(const D3D8Vert *in_verts, uint32_t
 
     const float *m = g_st.mat_world;
     float ldir[D3D8_MAX_LIGHTS][3];
+    float lcos_phi[D3D8_MAX_LIGHTS];
+    float lcos_th[D3D8_MAX_LIGHTS];
     for (uint32_t k = 0u; k < n_en; k++) {
         const D3D8Light *L = &g_lights[en_idx[k]];
         float dx = -L->Direction[0], dy = -L->Direction[1], dz = -L->Direction[2];
         float len2 = dx * dx + dy * dy + dz * dz;
         float inv = (len2 > 1e-12f) ? (1.0f / sqrtf(len2)) : 0.0f;
         ldir[k][0] = dx * inv; ldir[k][1] = dy * inv; ldir[k][2] = dz * inv;
+        if (L->Type == 2u) {
+            lcos_phi[k] = cosf(L->Phi * 0.5f);
+            lcos_th[k]  = cosf(L->Theta * 0.5f);
+        } else {
+            lcos_phi[k] = 0.0f;
+            lcos_th[k]  = 0.0f;
+        }
     }
 
     for (uint32_t vi = 0u; vi < count; vi++) {
@@ -1410,8 +1419,8 @@ static const D3D8Vert *d3d8_apply_ff_lighting(const D3D8Vert *in_verts, uint32_t
                     if (att > 1.0f) att = 1.0f;
                     if (L->Type == 2u) {
                         float rho = -(lx * (-ldir[k][0]) + ly * (-ldir[k][1]) + lz * (-ldir[k][2]));
-                        float cos_phi = cosf(L->Phi * 0.5f);
-                        float cos_th  = cosf(L->Theta * 0.5f);
+                        float cos_phi = lcos_phi[k];
+                        float cos_th  = lcos_th[k];
                         if (rho <= cos_phi) { att = 0.0f; }
                         else if (rho < cos_th && (cos_th - cos_phi) > 1e-5f) {
                             att *= (rho - cos_phi) / (cos_th - cos_phi);

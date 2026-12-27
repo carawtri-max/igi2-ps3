@@ -528,7 +528,7 @@ static void rsx_init_shaders_and_ring(void) {
                     memcpy(g_fp4x_vram, fp4x_ucode, fp4x_size);
                     rsx_mem_barrier();
                     rsxAddressToOffset(g_fp4x_vram, &g_fp4x_offset);
-                    g_fp4x_is_real = (fp4x_size > fp2x_size && fp2x_size > 0u) ? 1 : 0;
+                    g_fp4x_is_real = (fp4x_size > fp_size && (!fp2x_ucode || fp4x_size != fp2x_size || memcmp(fp4x_ucode, fp2x_ucode, fp4x_size) != 0)) ? 1 : 0;
                 } else {
                     g_fp4x = NULL;
                     g_fp4x_is_real = 0;

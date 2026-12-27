@@ -347,9 +347,13 @@ void ps3_poll_input(void) {
             float rx = ((float)pd->ANA_R_H - 127.5f) / 127.5f;
             float ry = ((float)pd->ANA_R_V - 127.5f) / 127.5f;
             if (!s_ds3_has_base) {
-                s_ds3_base_lx = lx; s_ds3_base_ly = ly;
-                s_ds3_base_rx = rx; s_ds3_base_ry = ry;
-                s_ds3_has_base = 1;
+                float alx = lx < 0.0f ? -lx : lx, aly = ly < 0.0f ? -ly : ly;
+                float arx = rx < 0.0f ? -rx : rx, ary = ry < 0.0f ? -ry : ry;
+                if (alx < 0.35f && aly < 0.35f && arx < 0.35f && ary < 0.35f) {
+                    s_ds3_base_lx = lx; s_ds3_base_ly = ly;
+                    s_ds3_base_rx = rx; s_ds3_base_ry = ry;
+                    s_ds3_has_base = 1;
+                }
             }
             float dlx = lx - s_ds3_base_lx; if (dlx < 0.0f) dlx = -dlx;
             float dly = ly - s_ds3_base_ly; if (dly < 0.0f) dly = -dly;
@@ -487,6 +491,15 @@ void ps3_poll_input(void) {
                                   (unsigned)kp, (int)kd.nb_keycode,
                                   (unsigned)(kd.keycode[0] & 0xFFu),
                                   (unsigned)mkey_bits, (unsigned)sizeof(kd.mkey));
+                    }
+                    static uint32_t s_kb_mod_log = 0u;
+                    if (s_kb_mod_log < 16u &&
+                        (mkey_bits != 0u || cur_hid[0x2A] != g_prev_hid[0x2A] || cur_hid[0x36] != g_prev_hid[0x36])) {
+                        s_kb_mod_log++;
+                        igi2_logf("KB_MOD", "port=%u nb=%d k0=0x%04X mkey=0x%08X ls=%u rs=%u",
+                                  (unsigned)kp, (int)kd.nb_keycode,
+                                  (unsigned)kd.keycode[0], (unsigned)mkey_bits,
+                                  (unsigned)cur_hid[0x2A], (unsigned)cur_hid[0x36]);
                     }
                     for (int d = 1; d < 256; d++) {
                         if (cur_hid[d] != g_prev_hid[d]) {
