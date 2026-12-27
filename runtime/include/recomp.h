@@ -89,12 +89,13 @@ static inline void igi2_wr32_inl(uint32_t addr, uint32_t val) {
     igi2_wr32(addr, val);
 }
 
-#define RD8(a)     igi2_rd8_inl((uint32_t)(a))
-#define RD16(a)    igi2_rd16_inl((uint32_t)(a))
-#define RD32(a)    igi2_rd32_inl((uint32_t)(a))
-#define WR8(a,v)   igi2_wr8_inl((uint32_t)(a), (uint8_t)(v))
-#define WR16(a,v)  igi2_wr16_inl((uint32_t)(a), (uint16_t)(v))
-#define WR32(a,v)  igi2_wr32_inl((uint32_t)(a), (uint32_t)(v))
+/* v76: revert to guest_mem.c lwbrx/stwbrx functions (kills 32KB L1 I-cache bloat from v75) */
+#define RD8(a)     igi2_rd8((uint32_t)(a))
+#define RD16(a)    igi2_rd16((uint32_t)(a))
+#define RD32(a)    igi2_rd32((uint32_t)(a))
+#define WR8(a,v)   igi2_wr8((uint32_t)(a), (uint8_t)(v))
+#define WR16(a,v)  igi2_wr16((uint32_t)(a), (uint16_t)(v))
+#define WR32(a,v)  igi2_wr32((uint32_t)(a), (uint32_t)(v))
 #define GRD8(a)    igi2_rd8((uint32_t)(a))
 #define GRD16(a)   igi2_rd16((uint32_t)(a))
 #define GRD32(a)   igi2_rd32((uint32_t)(a))

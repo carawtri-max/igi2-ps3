@@ -1098,8 +1098,9 @@ static void hle_0055FB50(Ctx *c);
 static void hle_0057D700(Ctx *c);
 static void hle_005E3390(Ctx *c);
 
-#define ICALL_CACHE_SIZE 8192u
-#define ICALL_CACHE_HASH(a) (((uint32_t)(a) * 0x9E3779B1u) >> 19)
+/* v76: 2048 entries = 16KB (fits inside Cell PPU 32KB L1 D-cache; 8192=64KB thrashed L1D) */
+#define ICALL_CACHE_SIZE 2048u
+#define ICALL_CACHE_HASH(a) (((uint32_t)(a) * 0x9E3779B1u) >> 21)
 typedef struct IcallCacheEnt {
     uint32_t         addr;
     const GuestFunc *gf;

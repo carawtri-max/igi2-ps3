@@ -28,6 +28,7 @@
 
 /* ---- External Platform & D3D8 Shim Bridge ---- */
 extern void     ps3_poll_input(void);
+extern void     dinput8_on_present(void);
 extern uint32_t ps3_get_ticks_ms(void);
 extern void     igi2_logf(const char *tag, const char *fmt, ...);
 
@@ -178,6 +179,8 @@ static int                 g_st_cache_valid = 0;
 static u32                 g_c_zen, g_c_zwr, g_c_zfn, g_c_blen, g_c_sf, g_c_df, g_c_aten, g_c_afn, g_c_aref, g_c_cull_en, g_c_cull_face;
 static const gcmTexture   *g_c_tex0 = NULL;
 static const gcmTexture   *g_c_tex1 = NULL;
+static u8                  g_c_min0 = 0xFFu, g_c_mag0 = 0xFFu, g_c_wu0 = 0xFFu, g_c_wv0 = 0xFFu;
+static u8                  g_c_min1 = 0xFFu, g_c_mag1 = 0xFFu, g_c_wu1 = 0xFFu, g_c_wv1 = 0xFFu;
 static uint32_t            g_f_draws_3d = 0u, g_f_draws_2d = 0u, g_f_tris = 0u, g_f_oob_idx = 0u;
 static int                 g_seen_first_3d_frame = 0;
 
@@ -439,6 +442,8 @@ static void rsx_bind_render_target(u8 idx) {
     g_st_cache_valid = 0;
     g_c_tex0 = NULL;
     g_c_tex1 = NULL;
+    g_c_min0 = g_c_mag0 = g_c_wu0 = g_c_wv0 = 0xFFu;
+    g_c_min1 = g_c_mag1 = g_c_wu1 = g_c_wv1 = 0xFFu;
 }
 
 static void rsx_init_shaders_and_ring(void) {
@@ -840,6 +845,8 @@ static void rsx_on_tex_upload(int32_t tex_id, uint32_t level, uint32_t w, uint32
     g_tex_cache_dirty = 1;
     g_c_tex0 = NULL;
     g_c_tex1 = NULL;
+    g_c_min0 = g_c_mag0 = g_c_wu0 = g_c_wv0 = 0xFFu;
+    g_c_min1 = g_c_mag1 = g_c_wu1 = g_c_wv1 = 0xFFu;
 }
 
 static void rsx_on_tex_destroy(int32_t tex_id) {
@@ -1131,32 +1138,44 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
         g_tex_cache_dirty = 0;
     }
     if (tex != g_c_tex0) {
+        if (!g_c_tex0) rsxTextureControl(g_ctx, 0u, GCM_TRUE, 0u, 0u, 0u);
         g_c_tex0 = tex;
         rsxLoadTexture(g_ctx, 0u, tex);
-        rsxTextureControl(g_ctx, 0u, GCM_TRUE, 0u, 0u, 0u);
         u8 mag0 = (st->tss[0][16] == 1u) ? 1u : RSX_TEX_LINEAR;
         u8 min0 = (st->tss[0][17] == 1u) ? 1u : RSX_TEX_LINEAR;
-        rsxTextureFilter(g_ctx, 0u, 0u, min0, mag0, RSX_TEX_CONV_QUINCUNX);
+        if (min0 != g_c_min0 || mag0 != g_c_mag0) {
+            g_c_min0 = min0; g_c_mag0 = mag0;
+            rsxTextureFilter(g_ctx, 0u, 0u, min0, mag0, RSX_TEX_CONV_QUINCUNX);
+        }
         int npot0 = (tex->width == 0u || tex->height == 0u ||
                      (tex->width & (tex->width - 1u)) != 0u ||
                      (tex->height & (tex->height - 1u)) != 0u);
         u8 wu0 = npot0 ? RSX_TEX_WRAP_CLAMP : (st->tss[0][13] == 3u ? RSX_TEX_WRAP_CLAMP : RSX_TEX_WRAP_REPEAT);
         u8 wv0 = npot0 ? RSX_TEX_WRAP_CLAMP : (st->tss[0][14] == 3u ? RSX_TEX_WRAP_CLAMP : RSX_TEX_WRAP_REPEAT);
-        rsxTextureWrapMode(g_ctx, 0u, wu0, wv0, RSX_TEX_WRAP_CLAMP, 0u, 0u, 0u);
+        if (wu0 != g_c_wu0 || wv0 != g_c_wv0) {
+            g_c_wu0 = wu0; g_c_wv0 = wv0;
+            rsxTextureWrapMode(g_ctx, 0u, wu0, wv0, RSX_TEX_WRAP_CLAMP, 0u, 0u, 0u);
+        }
     }
     if (tex1 != g_c_tex1) {
+        if (!g_c_tex1) rsxTextureControl(g_ctx, 1u, GCM_TRUE, 0u, 0u, 0u);
         g_c_tex1 = tex1;
         rsxLoadTexture(g_ctx, 1u, tex1);
-        rsxTextureControl(g_ctx, 1u, GCM_TRUE, 0u, 0u, 0u);
         u8 mag1 = (st->tss[1][16] == 1u) ? 1u : RSX_TEX_LINEAR;
         u8 min1 = (st->tss[1][17] == 1u) ? 1u : RSX_TEX_LINEAR;
-        rsxTextureFilter(g_ctx, 1u, 0u, min1, mag1, RSX_TEX_CONV_QUINCUNX);
+        if (min1 != g_c_min1 || mag1 != g_c_mag1) {
+            g_c_min1 = min1; g_c_mag1 = mag1;
+            rsxTextureFilter(g_ctx, 1u, 0u, min1, mag1, RSX_TEX_CONV_QUINCUNX);
+        }
         int npot1 = (tex1->width == 0u || tex1->height == 0u ||
                      (tex1->width & (tex1->width - 1u)) != 0u ||
                      (tex1->height & (tex1->height - 1u)) != 0u);
         u8 wu1 = npot1 ? RSX_TEX_WRAP_CLAMP : (st->tss[1][13] == 3u ? RSX_TEX_WRAP_CLAMP : RSX_TEX_WRAP_REPEAT);
         u8 wv1 = npot1 ? RSX_TEX_WRAP_CLAMP : (st->tss[1][14] == 3u ? RSX_TEX_WRAP_CLAMP : RSX_TEX_WRAP_REPEAT);
-        rsxTextureWrapMode(g_ctx, 1u, wu1, wv1, RSX_TEX_WRAP_CLAMP, 0u, 0u, 0u);
+        if (wu1 != g_c_wu1 || wv1 != g_c_wv1) {
+            g_c_wu1 = wu1; g_c_wv1 = wv1;
+            rsxTextureWrapMode(g_ctx, 1u, wu1, wv1, RSX_TEX_WRAP_CLAMP, 0u, 0u, 0u);
+        }
     }
 
     {
@@ -1432,6 +1451,7 @@ static void rsx_on_present(void) {
         g_err_z_fight = 0;
     }
 
+    dinput8_on_present();
     ps3_poll_input();
 }
 

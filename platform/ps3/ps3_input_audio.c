@@ -250,8 +250,9 @@ void ps3_audio_shutdown(void) {
 
 /* ---- 3. Hybrid USB Keyboard + USB Mouse + DualShock 3 Input ---- */
 static int     g_input_inited = 0;
-static uint8_t g_prev_hid[256];
-static uint8_t g_kb_cfg_done[4];
+static uint8_t  g_prev_hid[256];
+static uint8_t  g_kb_cfg_done[4];
+static uint32_t g_prev_mkey[4];
 static uint32_t g_kb_log_cnt = 0u;
 
 /* USB HID Usage ID -> DirectInput DIK_* scancode map */
@@ -279,7 +280,8 @@ static const uint8_t g_hid_to_dik[128] = {
     [0x49] = 0xD2, /* INS */ [0x4A] = 0xC7, /* HOME */ [0x4B] = 0xC9, /* PGUP */
     [0x4C] = 0xD3, /* DEL */ [0x4D] = 0xCF, /* END */  [0x4E] = 0xD1, /* PGDN */
     [0x4F] = 0xCD, /* RIGHT */ [0x50] = 0xCB, /* LEFT */
-    [0x51] = 0xD0, /* DOWN */  [0x52] = 0xC8  /* UP */
+    [0x51] = 0xD0, /* DOWN */  [0x52] = 0xC8, /* UP */
+    [0x58] = 0x9C  /* KPAD_ENTER */
 };
 
 void ps3_input_init(void) {
@@ -287,6 +289,7 @@ void ps3_input_init(void) {
     if (g_input_inited) return;
     memset(g_prev_hid, 0, sizeof(g_prev_hid));
     memset(g_kb_cfg_done, 0, sizeof(g_kb_cfg_done));
+    memset(g_prev_mkey, 0, sizeof(g_prev_mkey));
     s32 r_pad = ioPadInit(7);
     s32 r_kb  = ioKbInit(4);
     s32 r_ms  = ioMouseInit(4);
@@ -317,7 +320,8 @@ void ps3_poll_input(void) {
     static int      s_ds3_has_base  = 0;
     static float    s_ds3_base_lx = 0.0f, s_ds3_base_ly = 0.0f, s_ds3_base_rx = 0.0f, s_ds3_base_ry = 0.0f;
     static uint32_t s_usb_last_ms   = 0u;
-    int usb_recent = (s_usb_last_ms != 0u && (now_ms - s_usb_last_ms) < 10000u);
+    /* v77: 1.5s USB cooldown so DS3 menu cursor wakes immediately after touching mouse/KB */
+    int usb_recent = (s_usb_last_ms != 0u && (now_ms - s_usb_last_ms) < 1500u);
 
     padInfo pinfo;
     if (poll_pad && ioPadGetInfo(&pinfo) == 0 && pinfo.status[0]) {
@@ -373,7 +377,8 @@ void ps3_poll_input(void) {
             static int s_ds3_takeover = 0;
             int usb_kbm_present = (g_kb_cfg_done[0] || g_kb_cfg_done[1] || g_kb_cfg_done[2] || g_kb_cfg_done[3]);
             if (usb_recent) s_ds3_takeover = 0;
-            if (btns & ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 9))) s_ds3_takeover = 1;
+            /* v77: wake DS3 on stick movement OR any button (fixes main menu cursor muted by USB KB) */
+            if (sticks_moved || btns != 0u) s_ds3_takeover = 1;
 
             int other_ds3_active = (btns != 0u) || sticks_moved;
             if (!pd->BTN_R2) {
@@ -411,6 +416,7 @@ void ps3_poll_input(void) {
             if (!kinfo.status[kp]) {
                 if (g_kb_cfg_done[kp]) {
                     g_kb_cfg_done[kp] = 0u;
+                    g_prev_mkey[kp] = 0u;
                     for (int d = 1; d < 256; d++) {
                         if (g_prev_hid[d]) { dinput8_set_key((uint8_t)d, 0); g_prev_hid[d] = 0u; }
                     }
@@ -426,10 +432,18 @@ void ps3_poll_input(void) {
             KbData kd;
             memset(&kd, 0, sizeof(kd));
             if (ioKbRead(kp, &kd) == 0) {
+                /* v76: endian-safe mkey read (1/2/4B) + track modifier release when nb==0 && mkey drops to 0 */
                 uint32_t mkey_bits = 0u;
-                memcpy(&mkey_bits, &kd.mkey, sizeof(mkey_bits) < sizeof(kd.mkey) ? sizeof(mkey_bits) : sizeof(kd.mkey));
-                /* v75: Zero-init kd (kills 0xFF modifier sticky-latch bug on BE PPU) */
-                if (kd.nb_keycode > 0 || mkey_bits != 0u) {
+                if (sizeof(kd.mkey) == 1u) {
+                    uint8_t b = 0u; memcpy(&b, &kd.mkey, 1u); mkey_bits = (uint32_t)b;
+                } else if (sizeof(kd.mkey) == 2u) {
+                    uint16_t h = 0u; memcpy(&h, &kd.mkey, 2u); mkey_bits = (uint32_t)h;
+                } else {
+                    memcpy(&mkey_bits, &kd.mkey, sizeof(mkey_bits));
+                }
+                int mkey_changed = (mkey_bits != g_prev_mkey[kp]);
+                if (kd.nb_keycode > 0 || mkey_bits != 0u || mkey_changed) {
+                    g_prev_mkey[kp] = mkey_bits;
                     s_usb_last_ms = now_ms ? now_ms : 1u;
                     uint8_t cur_hid[256];
                     if (kd.nb_keycode > 0) {

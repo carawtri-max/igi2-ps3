@@ -976,12 +976,14 @@ static void read_voice_frame(const MssVoice *v, uint32_t idx, uint32_t ch, uint3
     }
 }
 
-/* Smooth soft-clipper avoids harsh digital distortion when multiple voices overlap */
+/* v77: Division-free cubic soft-clipper (zero fdivs on Cell PPU during loud combat) */
 static inline float soft_clip(float x) {
+    if (x >= 1.25f) return 1.0f;
+    if (x <= -1.25f) return -1.0f;
     float ax = (x < 0.0f) ? -x : x;
     if (ax > 0.80f) {
-        float excess = ax - 0.80f;
-        float shaped = 0.80f + 0.20f * (excess / (0.20f + excess));
+        float t = (ax - 0.80f) * (1.0f / 0.45f);
+        float shaped = 0.80f + 0.20f * (t * (2.0f - t));
         return (x < 0.0f) ? -shaped : shaped;
     }
     return x;
@@ -1025,6 +1027,8 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
                                           &v->pos_frames, &v->rate,
                                           mg_l, mg_r, out_lr, frames);
                 if (!v->is_3d && vp > blk_mus_peak) blk_mus_peak = vp;
+                mss_unlock();
+                mss_lock();
                 continue;
             }
 #endif
@@ -1095,6 +1099,9 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
                 }
                 v->pos_frames += step;
             }
+            /* v77: yield mutex per active voice so main-thread combat SFX never stall */
+            mss_unlock();
+            mss_lock();
         }
     }
 
@@ -1110,6 +1117,8 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
                                       &s->pos_frames, &s->rate,
                                       mss_music_gain(s->vol_l), mss_music_gain(s->vol_r), out_lr, frames);
             if (vp > blk_mus_peak) blk_mus_peak = vp;
+            mss_unlock();
+            mss_lock();
             continue;
         }
 #endif

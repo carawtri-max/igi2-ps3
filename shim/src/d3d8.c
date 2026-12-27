@@ -1248,7 +1248,8 @@ static const D3D8Vert *d3d8_vb_get_verts(int32_t vbid, uint32_t vbase, uint32_t 
     if (stride == 0u) stride = d3d8_fvf_stride(fvf);
     if (stride == 0u) return NULL;
 
-    if (vb->length >= stride && (g_d3d8_frame_num - vb->vb_last_lock_frame) >= 2u) {
+    /* v76: never freeze dynamic VBs (e.g. viewmodel weapon/skinned buffers) in static cache */
+    if (!vb->vb_dynamic && vb->length >= stride && (g_d3d8_frame_num - vb->vb_last_lock_frame) >= 2u) {
         uint32_t total_v = vb->length / stride;
         if (!vb->vb_dirty && vb->cache_verts &&
             vb->cache_fvf == fvf && vb->cache_stride == stride &&
@@ -2744,10 +2745,13 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             for (int32_t i = 0; i < D3D8_MAX_IBS; i++) if (!g_ibs[i].used) { id = i; break; }
             if (id < 0) { igi2_logf("D3D8", "OOVM: IBs full (%d)", D3D8_MAX_IBS); return D3DERR_OUTOFVIDEOMEMORY; }
             D3D8IB *ib = &g_ibs[id];
+            memset(ib, 0, sizeof(*ib));
             ib->used = 1; ib->refcount = 1;
             ib->guest_obj = alloc_com_obj_id(g_vtbl_ib, id);
             ib->length = a1 ? a1 : 64u; ib->usage = a2; ib->format = a3;
             ib->guest_data = igi2_heap_alloc(ib->length);
+            ib->ib_dirty = 1u;
+            ib->ib_dynamic = (a2 & 0x00000200u) ? 1u : 0u;
             if (a5) WR32(a5, ib->guest_obj);
             return D3D_OK;
         }

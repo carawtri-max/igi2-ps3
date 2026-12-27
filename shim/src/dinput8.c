@@ -190,6 +190,16 @@ uint16_t dinput8_get_vk_state(uint32_t vk) {
     return down ? 0x8001u : 0x0000u;
 }
 
+static int32_t  g_ms_frame_dx = 0, g_ms_frame_dy = 0, g_ms_frame_dz = 0;
+static uint32_t g_ms_frame_calls = 0u;
+
+void dinput8_on_present(void) {
+    g_ms_frame_dx = 0;
+    g_ms_frame_dy = 0;
+    g_ms_frame_dz = 0;
+    g_ms_frame_calls = 0u;
+}
+
 void dinput8_add_mouse_delta(int32_t dx, int32_t dy, int32_t dz) {
     g_mouse_dx += dx;
     g_mouse_dy += dy;
@@ -250,9 +260,12 @@ void dinput8_update_ds3(float lx, float ly, float rx, float ry, uint32_t buttons
     ds3_sync_key(DIK_3,      (buttons & DS3_DOWN)     != 0u);
     ds3_sync_key(DIK_4,      (buttons & DS3_LEFT)     != 0u);
 
-    /* Right stick -> smooth mouse aim */
-    if (rx > 0.15f || rx < -0.15f) g_mouse_dx += (int32_t)(rx * 14.0f);
-    if (ry > 0.15f || ry < -0.15f) g_mouse_dy += (int32_t)(ry * 14.0f);
+    /* v77: Right stick -> dinput8_add_mouse_delta (feeds GetDeviceState + GetDeviceData ring + cursor for main menu) */
+    {
+        int32_t mdx = (rx > 0.15f || rx < -0.15f) ? (int32_t)(rx * 14.0f) : 0;
+        int32_t mdy = (ry > 0.15f || ry < -0.15f) ? (int32_t)(ry * 14.0f) : 0;
+        if (mdx || mdy) dinput8_add_mouse_delta(mdx, mdy, 0);
+    }
 
     uint8_t fire = (buttons & DS3_R2) ? 0x80u : 0x00u;
     uint8_t aim  = (buttons & DS3_L2) ? 0x80u : 0x00u;
@@ -364,13 +377,20 @@ static uint32_t dispatch_dev(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
         case 2: *out_pop = 4u;
             if (id >= 0 && --g_devs[id].refcount <= 0) { g_devs[id].used = 0; return 0u; }
             return 1u;
-        case 3: /* GetCapabilities */
+        case 3: /* GetCapabilities (v76: populate dwAxes + dwButtons read by 0x004278C1) */
             *out_pop = 8u;
             if (a1 && id >= 0) {
                 uint32_t sz = RD32(a1);
                 for (uint32_t i = 4u; i < sz && i < 64u; i++) WR8(a1 + i, 0);
-                WR32(a1 + 4u, 1u);
-                WR32(a1 + 8u, (g_devs[id].kind == DI8_DEV_MOUSE) ? 0x12u : 0x13u);
+                WR32(a1 + 4u, 1u); /* DIDC_ATTACHED */
+                if (g_devs[id].kind == DI8_DEV_MOUSE) {
+                    WR32(a1 + 8u, 0x0112u); /* DI8DEVTYPE_MOUSE */
+                    if (sz >= 16u) WR32(a1 + 12u, 3u); /* dwAxes */
+                    if (sz >= 20u) WR32(a1 + 16u, 8u); /* dwButtons */
+                } else {
+                    WR32(a1 + 8u, 0x0113u); /* DI8DEVTYPE_KEYBOARD */
+                    if (sz >= 20u) WR32(a1 + 16u, 128u); /* dwButtons */
+                }
             }
             return DI_OK;
         case 4:  *out_pop = 16u; return DI_OK;
@@ -386,19 +406,36 @@ static uint32_t dispatch_dev(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
                 for (uint32_t i = 0; i < n; i++) WR8(a2 + i, g_keys_eff[i]);
             } else if (g_devs[id].kind == DI8_DEV_MOUSE) {
                 if (a1 >= 16u) {
-                    if (g_mouse_dx || g_mouse_dy || g_mouse_btn_eff[0] || g_mouse_btn_latch[0]) {
+                    /* v76: fold new deltas into per-frame latch so 2nd GetDeviceState in same frame never zeroes dx/dy */
+                    g_ms_frame_dx += g_mouse_dx;
+                    g_ms_frame_dy += g_mouse_dy;
+                    g_ms_frame_dz += g_mouse_dz;
+                    g_mouse_dx = g_mouse_dy = g_mouse_dz = 0;
+                    g_ms_frame_calls++;
+                    {
+                        static uint32_t s_gate_log = 0u;
+                        if (s_gate_log < 3u && (g_ms_frame_dx || g_ms_frame_dy || g_ms_frame_calls >= 2u)) {
+                            s_gate_log++;
+                            igi2_logf("DI8_GATE", "w6c07d4=%u ms_en=%u kb_en=%u kb_sup=%u ms_btn_cap=%u fcalls=%u dx=%d dy=%d",
+                                      (unsigned)RD32(0x006C07D4u), (unsigned)RD8(0x084B7230u),
+                                      (unsigned)RD8(0x084B7861u), (unsigned)RD8(0x084B7860u),
+                                      (unsigned)RD8(0x084B7231u), (unsigned)g_ms_frame_calls,
+                                      (int)g_ms_frame_dx, (int)g_ms_frame_dy);
+                        }
+                    }
+                    if (g_ms_frame_dx || g_ms_frame_dy || g_mouse_btn_eff[0] || g_mouse_btn_latch[0]) {
                         static uint32_t s_ms_st_log = 0u;
                         if (s_ms_st_log < 5u) {
                             s_ms_st_log++;
-                            igi2_logf("DI8_MS_ST", "dx=%d dy=%d b0=0x%02X cb=%u",
-                                      (int)g_mouse_dx, (int)g_mouse_dy,
-                                      (unsigned)(g_mouse_btn_eff[0] | g_mouse_btn_latch[0]), (unsigned)a1);
+                            igi2_logf("DI8_MS_ST", "dx=%d dy=%d b0=0x%02X cb=%u fc=%u",
+                                      (int)g_ms_frame_dx, (int)g_ms_frame_dy,
+                                      (unsigned)(g_mouse_btn_eff[0] | g_mouse_btn_latch[0]),
+                                      (unsigned)a1, (unsigned)g_ms_frame_calls);
                         }
                     }
-                    WR32(a2 + 0u, (uint32_t)g_mouse_dx);
-                    WR32(a2 + 4u, (uint32_t)g_mouse_dy);
-                    WR32(a2 + 8u, (uint32_t)g_mouse_dz);
-                    g_mouse_dx = g_mouse_dy = g_mouse_dz = 0;
+                    WR32(a2 + 0u, (uint32_t)g_ms_frame_dx);
+                    WR32(a2 + 4u, (uint32_t)g_ms_frame_dy);
+                    WR32(a2 + 8u, (uint32_t)g_ms_frame_dz);
                     uint32_t nb = (a1 >= 20u) ? 8u : 4u;
                     for (uint32_t i = 0; i < nb; i++) {
                         WR8(a2 + 12u + i, g_mouse_btn_eff[i] | g_mouse_btn_latch[i]);
