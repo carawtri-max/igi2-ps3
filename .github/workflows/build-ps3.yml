@@ -829,11 +829,9 @@ jobs:
           print(f"[FP_SELECTED] {chosen_fp[0]} -> build/igi2_fp.fpo")
           open("build/igi2_fp.fpo", "wb").write(open(chosen_fp[1], "rb").read())
 
-          # 3) Compile 2-Stage MODULATE2X Fragment Program (v80: verified cgcomp ADDR/MOVR, 6 insns = 96B, ZERO constants!)
-          # NOTE: PSL1GHT cgcomp does NOT support {2.0,2.0,2.0,1.0} inline literals (silently compiles to R0*R0!).
+          # 3) Compile 2-Stage MODULATE2X Fragment Program (v80b: ARBfp1.0 NV2 — ONLY format with valid 0x17 TEX + 0x03 ADD!)
           fp1x_data = open("build/igi2_fp.fpo", "rb").read()
           fp1x_len = len(fp1x_data)
-          fp_hdr = "!!FP2.0\n#profile fp40\n#var float4 col : $vin.COLOR0 : COL0 : 0 : 1\n#var float2 uv0 : $vin.TEXCOORD0 : TEX0 : 1 : 1\n#var float2 uv1 : $vin.TEXCOORD1 : TEX1 : 2 : 1\n#var sampler2D tex0 : TEXUNIT0 : texunit 0 : 3 : 1\n#var sampler2D tex1 : TEXUNIT1 : texunit 1 : 4 : 1\n#var float4 main : $vout.COLOR : COL : -1 : 1\n"
 
           def verify_fp_add_ops(data, n_insns, need_adds):
               if len(data) < n_insns * 16:
@@ -848,12 +846,12 @@ jobs:
               return ok, ops
 
           fp2x_candidates = [
-              ("fp20_2tex_2x_rgb6", 6, ["-f", "-a"],
-               fp_hdr + "TEX   R0, f[TEX0].xyxx, TEX0, 2D;\nTEX   R1, f[TEX1].xyxx, TEX1, 2D;\nMULR  R0, R0, R1;\nMULR  R1, R0, f[COL0];\nADDR  o[COLR].xyz, R1, R1;\nMOVR  o[COLR].w, R1.w;\nEND\n"),
-              ("fp20_2tex_2x_rgb7", 7, ["-f", "-a"],
-               fp_hdr + "TEX   R0, f[TEX0].xyxx, TEX0, 2D;\nTEX   R1, f[TEX1].xyxx, TEX1, 2D;\nMULR  R0, R0, R1;\nMULR  R1, R0, f[COL0];\nADDR  R0.xyz, R1, R1;\nMOVR  R0.w, R1.w;\nMOVR  o[COLR], R0;\nEND\n"),
-              ("fp20_2tex_2x_5i", 5, ["-f", "-a"],
-               fp_hdr + "TEX   R0, f[TEX0].xyxx, TEX0, 2D;\nTEX   R1, f[TEX1].xyxx, TEX1, 2D;\nMULR  R0, R0, R1;\nMULR  R1, R0, f[COL0];\nADDR  o[COLR], R1, R1;\nEND\n"),
+              ("arbfp_2tex_2x_nv2_r0", 6, ["-f", "-a"],
+               "!!ARBfp1.0\nOPTION NV_fragment_program2;\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL R0, R0, fragment.color.primary;\nADD R0.xyz, R0, R0;\nMOV result.color, R0;\nEND\n"),
+              ("arbfp_2tex_2x_std_r0", 6, ["-f", "-a"],
+               "!!ARBfp1.0\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL R0, R0, fragment.color.primary;\nADD R0.xyz, R0, R0;\nMOV result.color, R0;\nEND\n"),
+              ("arbfp_2tex_2x_nv2_5i", 5, ["-f", "-a"],
+               "!!ARBfp1.0\nOPTION NV_fragment_program2;\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL R0, R0, fragment.color.primary;\nADD result.color, R0, R0;\nEND\n"),
           ]
           chosen_fp2x = None
           for name, n_insns, flags, src in fp2x_candidates:
@@ -870,20 +868,20 @@ jobs:
               if ok and len(data) > fp1x_len and chosen_fp2x is None:
                   chosen_fp2x = (name, tmp_out)
           if not chosen_fp2x:
-              print("ERROR: No FP2X candidate produced a verified ADD (0x03) shader!")
+              print("ERROR: No FP2X candidate produced a verified 0x17 TEX + 0x03 ADD shader!")
               sys.exit(1)
           print(f"[FP2X_SELECTED] {chosen_fp2x[0]} -> build/igi2_fp2x.fpo")
           open("build/igi2_fp2x.fpo", "wb").write(open(chosen_fp2x[1], "rb").read())
 
-          # 4) Compile 2-Stage MODULATE4X Fragment Program (v80: verified cgcomp 2x ADDR + MOVR, 7 insns = 112B!)
+          # 4) Compile 2-Stage MODULATE4X Fragment Program (v80b: ARBfp1.0 NV2, 2x ADD = 7 insns / 112B ucode!)
           fp2x_data = open("build/igi2_fp2x.fpo", "rb").read()
           fp4x_candidates = [
-              ("fp20_2tex_4x_rgb7", 7, ["-f", "-a"],
-               fp_hdr + "TEX   R0, f[TEX0].xyxx, TEX0, 2D;\nTEX   R1, f[TEX1].xyxx, TEX1, 2D;\nMULR  R0, R0, R1;\nMULR  R1, R0, f[COL0];\nADDR  R0.xyz, R1, R1;\nADDR  o[COLR].xyz, R0, R0;\nMOVR  o[COLR].w, R1.w;\nEND\n"),
-              ("fp20_2tex_4x_rgb8", 8, ["-f", "-a"],
-               fp_hdr + "TEX   R0, f[TEX0].xyxx, TEX0, 2D;\nTEX   R1, f[TEX1].xyxx, TEX1, 2D;\nMULR  R0, R0, R1;\nMULR  R1, R0, f[COL0];\nADDR  R0.xyz, R1, R1;\nADDR  R0.xyz, R0, R0;\nMOVR  R0.w, R1.w;\nMOVR  o[COLR], R0;\nEND\n"),
-              ("fp20_2tex_4x_6i", 6, ["-f", "-a"],
-               fp_hdr + "TEX   R0, f[TEX0].xyxx, TEX0, 2D;\nTEX   R1, f[TEX1].xyxx, TEX1, 2D;\nMULR  R0, R0, R1;\nMULR  R1, R0, f[COL0];\nADDR  R1, R1, R1;\nADDR  o[COLR], R1, R1;\nEND\n"),
+              ("arbfp_2tex_4x_nv2_r0", 7, ["-f", "-a"],
+               "!!ARBfp1.0\nOPTION NV_fragment_program2;\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL R0, R0, fragment.color.primary;\nADD R0.xyz, R0, R0;\nADD R0.xyz, R0, R0;\nMOV result.color, R0;\nEND\n"),
+              ("arbfp_2tex_4x_std_r0", 7, ["-f", "-a"],
+               "!!ARBfp1.0\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL R0, R0, fragment.color.primary;\nADD R0.xyz, R0, R0;\nADD R0.xyz, R0, R0;\nMOV result.color, R0;\nEND\n"),
+              ("arbfp_2tex_4x_nv2_6i", 6, ["-f", "-a"],
+               "!!ARBfp1.0\nOPTION NV_fragment_program2;\nTEMP R0, R1;\nTEX R0, fragment.texcoord[0], texture[0], 2D;\nTEX R1, fragment.texcoord[1], texture[1], 2D;\nMUL R0, R0, R1;\nMUL R0, R0, fragment.color.primary;\nADD R0, R0, R0;\nADD result.color, R0, R0;\nEND\n"),
           ]
           chosen_fp4x = None
           for name, n_insns, flags, src in fp4x_candidates:
@@ -900,7 +898,7 @@ jobs:
               if ok and len(data) > fp1x_len and data != fp2x_data and chosen_fp4x is None:
                   chosen_fp4x = (name, tmp_out)
           if not chosen_fp4x:
-              print("ERROR: No FP4X candidate produced a verified 2x ADD (0x03) shader!")
+              print("ERROR: No FP4X candidate produced a verified 0x17 TEX + 2x 0x03 ADD shader!")
               sys.exit(1)
           print(f"[FP4X_SELECTED] {chosen_fp4x[0]} -> build/igi2_fp4x.fpo")
           open("build/igi2_fp4x.fpo", "wb").write(open(chosen_fp4x[1], "rb").read())
