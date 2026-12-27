@@ -252,7 +252,7 @@ void ps3_audio_shutdown(void) {
 static int     g_input_inited = 0;
 static uint8_t  g_prev_hid[256];
 static uint8_t  g_kb_cfg_done[4];
-static uint32_t g_prev_mkey[4];
+static u8       g_mouse_conn_port[4];
 static uint32_t g_kb_log_cnt = 0u;
 
 /* USB HID Usage ID -> DirectInput DIK_* scancode map */
@@ -289,7 +289,7 @@ void ps3_input_init(void) {
     if (g_input_inited) return;
     memset(g_prev_hid, 0, sizeof(g_prev_hid));
     memset(g_kb_cfg_done, 0, sizeof(g_kb_cfg_done));
-    memset(g_prev_mkey, 0, sizeof(g_prev_mkey));
+    memset(g_mouse_conn_port, 0, sizeof(g_mouse_conn_port));
     s32 r_pad = ioPadInit(7);
     s32 r_kb  = ioKbInit(4);
     s32 r_ms  = ioMouseInit(4);
@@ -374,27 +374,31 @@ void ps3_poll_input(void) {
             if (pd->BTN_LEFT)     btns |= (1u << 14);
             if (pd->BTN_RIGHT)    btns |= (1u << 15);
 
-            static int s_ds3_takeover = 0;
-            int usb_kbm_present = (g_kb_cfg_done[0] || g_kb_cfg_done[1] || g_kb_cfg_done[2] || g_kb_cfg_done[3]);
-            if (usb_recent) s_ds3_takeover = 0;
-            /* v77: wake DS3 on stick movement OR any button (fixes main menu cursor muted by USB KB) */
-            if (sticks_moved || btns != 0u) s_ds3_takeover = 1;
+            static int s_ds3_btn_takeover = 0;
+            int usb_kbm_present = (g_kb_cfg_done[0] || g_kb_cfg_done[1] || g_kb_cfg_done[2] || g_kb_cfg_done[3] ||
+                                   g_mouse_conn_port[0] || g_mouse_conn_port[1] || g_mouse_conn_port[2] || g_mouse_conn_port[3]);
+            if (usb_recent) s_ds3_btn_takeover = 0;
+            /* v78: Only explicit non-R2 DS3 button wakes R2 fire (stick drift NEVER wakes R2!) */
+            if (btns != 0u) s_ds3_btn_takeover = 1;
 
-            int other_ds3_active = (btns != 0u) || sticks_moved;
             if (!pd->BTN_R2) {
                 if (s_ds3_r2_rel_ms == 0u) s_ds3_r2_rel_ms = now_ms ? now_ms : 1u;
-                else if ((now_ms - s_ds3_r2_rel_ms) >= 150u) s_ds3_r2_armed = 1;
+                else if ((now_ms - s_ds3_r2_rel_ms) >= 250u) s_ds3_r2_armed = 1;
             } else {
                 s_ds3_r2_rel_ms = 0u;
-                if ((usb_kbm_present && !s_ds3_takeover) || (usb_recent && !other_ds3_active)) {
+                if ((usb_kbm_present && !s_ds3_btn_takeover) || usb_recent) {
                     s_ds3_r2_armed = 0;
                 } else if (s_ds3_r2_armed) {
                     btns |= (1u << 7);
                 }
             }
-            /* v75: Mute DS3 completely when USB KBM is connected (until explicit DS3 face/Start press) */
-            if (usb_kbm_present && !s_ds3_takeover) {
-                dinput8_update_ds3(0.0f, 0.0f, 0.0f, 0.0f, 0u);
+            /* v78: Always allow DS3 Right Stick cursor when sticks moved, even if USB KBM muted R2 fire */
+            if (usb_kbm_present && !s_ds3_btn_takeover) {
+                if (sticks_moved && !usb_recent) {
+                    dinput8_update_ds3(0.0f, 0.0f, rx - s_ds3_base_rx, ry - s_ds3_base_ry, 0u);
+                } else {
+                    dinput8_update_ds3(0.0f, 0.0f, 0.0f, 0.0f, 0u);
+                }
             } else {
                 dinput8_update_ds3(lx - s_ds3_base_lx, ly - s_ds3_base_ly,
                                    rx - s_ds3_base_rx, ry - s_ds3_base_ry, btns);
@@ -416,7 +420,6 @@ void ps3_poll_input(void) {
             if (!kinfo.status[kp]) {
                 if (g_kb_cfg_done[kp]) {
                     g_kb_cfg_done[kp] = 0u;
-                    g_prev_mkey[kp] = 0u;
                     for (int d = 1; d < 256; d++) {
                         if (g_prev_hid[d]) { dinput8_set_key((uint8_t)d, 0); g_prev_hid[d] = 0u; }
                     }
@@ -441,9 +444,9 @@ void ps3_poll_input(void) {
                 } else {
                     memcpy(&mkey_bits, &kd.mkey, sizeof(mkey_bits));
                 }
-                int mkey_changed = (mkey_bits != g_prev_mkey[kp]);
-                if (kd.nb_keycode > 0 || mkey_bits != 0u || mkey_changed) {
-                    g_prev_mkey[kp] = mkey_bits;
+                /* v78: NEVER clear held Shift/modifiers on empty polls (nb==0 && mkey==0)!
+                 * Matches SDL2 PSL1GHT contract: nb==0 means no new USB packet arrived. */
+                if (kd.nb_keycode > 0 || mkey_bits != 0u) {
                     s_usb_last_ms = now_ms ? now_ms : 1u;
                     uint8_t cur_hid[256];
                     if (kd.nb_keycode > 0) {
@@ -498,7 +501,6 @@ void ps3_poll_input(void) {
 
     /* USB Mouse (v74b: zeroed structs, connect log, ioMouseGetData fallback, 8-packet diag) */
     static u8 s_mouse_btn_port[4]  = { 0u, 0u, 0u, 0u };
-    static u8 s_mouse_conn_port[4] = { 0u, 0u, 0u, 0u };
     static uint32_t s_ms_log_cnt   = 0u;
     mouseInfo minfo;
     memset(&minfo, 0, sizeof(minfo));
@@ -507,12 +509,12 @@ void ps3_poll_input(void) {
         u8 seen_down = 0u;
         for (u32 mp = 0u; mp < 4u; mp++) {
             if (!minfo.status[mp]) {
-                if (s_mouse_conn_port[mp]) { s_mouse_conn_port[mp] = 0u; }
+                if (g_mouse_conn_port[mp]) { g_mouse_conn_port[mp] = 0u; }
                 if (s_mouse_btn_port[mp]) { s_mouse_btn_port[mp] = 0u; any_change = 1; }
                 continue;
             }
-            if (!s_mouse_conn_port[mp]) {
-                s_mouse_conn_port[mp] = 1u;
+            if (!g_mouse_conn_port[mp]) {
+                g_mouse_conn_port[mp] = 1u;
                 igi2_logf("MS", "USB Mouse connected on port %u (status=%u vid=0x%04X pid=0x%04X conn=%u)",
                           (unsigned)mp, (unsigned)minfo.status[mp],
                           (unsigned)minfo.vendor_id[mp], (unsigned)minfo.product_id[mp],
@@ -555,17 +557,23 @@ void ps3_poll_input(void) {
                     }
                     if (dx || dy || dz) { s_usb_last_ms = now_ms ? now_ms : 1u; dinput8_add_mouse_delta(dx, dy, dz); }
                 }
+            } else if (mr == 0 && ml.count == 0 && s_mouse_btn_port[mp] != 0u) {
+                /* v78: Safety check so a dropped mouse-up packet can never stick fire down */
+                mouseData md;
+                memset(&md, 0, sizeof(md));
+                if (ioMouseGetData(mp, &md) == 0 && md.update && md.buttons != s_mouse_btn_port[mp]) {
+                    s_mouse_btn_port[mp] = md.buttons;
+                    any_change = 1;
+                }
             }
         }
         if (any_change) {
             s_usb_last_ms = now_ms ? now_ms : 1u;
             u8 comb = s_mouse_btn_port[0] | s_mouse_btn_port[1] | s_mouse_btn_port[2] | s_mouse_btn_port[3];
-            dinput8_set_mouse_button(0, ((comb | seen_down) & 1u) != 0u);
-            dinput8_set_mouse_button(1, ((comb | seen_down) & 2u) != 0u);
-            dinput8_set_mouse_button(2, ((comb | seen_down) & 4u) != 0u);
-            if ((seen_down & 1u) && !(comb & 1u)) dinput8_set_mouse_button(0, 0);
-            if ((seen_down & 2u) && !(comb & 2u)) dinput8_set_mouse_button(1, 0);
-            if ((seen_down & 4u) && !(comb & 4u)) dinput8_set_mouse_button(2, 0);
+            /* v78: Set final steady state cleanly (no stuck latch on fast click) */
+            dinput8_set_mouse_button(0, (comb & 1u) != 0u);
+            dinput8_set_mouse_button(1, (comb & 2u) != 0u);
+            dinput8_set_mouse_button(2, (comb & 4u) != 0u);
         }
     }
 }

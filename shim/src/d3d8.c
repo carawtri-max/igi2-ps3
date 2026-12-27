@@ -272,6 +272,20 @@ static uint32_t g_depth_surf   = 0;
 static int      g_initialized  = 0;
 
 static D3D8StateSnapshot g_st;
+
+/* v78: Real D3D8 Fixed-Function Lighting (Material + up to 8 Directional/Point/Spot Lights) */
+typedef struct { float r, g, b, a; } D3D8ColorF;
+typedef struct { D3D8ColorF Diffuse, Ambient, Specular, Emissive; float Power; } D3D8Material;
+typedef struct {
+    uint32_t   Type; /* 1=POINT, 2=SPOT, 3=DIRECTIONAL */
+    D3D8ColorF Diffuse, Specular, Ambient;
+    float      Position[3], Direction[3];
+    float      Range, Falloff, Attenuation0, Attenuation1, Attenuation2, Theta, Phi;
+} D3D8Light;
+#define D3D8_MAX_LIGHTS 8u
+static D3D8Material g_material = { {1.0f,1.0f,1.0f,1.0f}, {1.0f,1.0f,1.0f,1.0f}, {0.0f,0.0f,0.0f,1.0f}, {0.0f,0.0f,0.0f,1.0f}, 0.0f };
+static D3D8Light    g_lights[D3D8_MAX_LIGHTS];
+static uint8_t      g_light_en[D3D8_MAX_LIGHTS];
 static int      g_mvp_dirty    = 1;
 static uint32_t g_cur_fvf      = 0;
 #define D3D8_MAX_VS 64u
@@ -1000,6 +1014,7 @@ static int d3d8_unpack_verts_to(D3D8Vert *dst, uint32_t guest_vptr, uint32_t str
         if (pos_type >= D3DFVF_XYZB1) cur += ((pos_type - D3DFVF_XYZB1) / 2u + 1u) * 4u;
     }
     int has_norm = (fvf & D3DFVF_NORMAL) != 0u;
+    uint32_t off_norm = cur;
     if (has_norm) cur += 12u;
     if (fvf & D3DFVF_PSIZE) cur += 4u;
     int has_diff = (fvf & D3DFVF_DIFFUSE) != 0u;
@@ -1063,6 +1078,11 @@ static int d3d8_unpack_verts_to(D3D8Vert *dst, uint32_t guest_vptr, uint32_t str
                         *(d3d8_u32_a *)&v->py = py;
                         *(d3d8_u32_a *)&v->pz = pz;
                         *(d3d8_u32_a *)&v->rhw = k_one_f;
+                        if (has_norm) {
+                            *(d3d8_u32_a *)&v->nx = fast_le32(src + off_norm + 0u);
+                            *(d3d8_u32_a *)&v->ny = fast_le32(src + off_norm + 4u);
+                            *(d3d8_u32_a *)&v->nz = fast_le32(src + off_norm + 8u);
+                        }
                         v->diffuse = 0xFFFFFFFFu;
                         *(d3d8_u32_a *)&v->u0 = u0;
                         *(d3d8_u32_a *)&v->v0 = v0;
@@ -1108,6 +1128,11 @@ static int d3d8_unpack_verts_to(D3D8Vert *dst, uint32_t guest_vptr, uint32_t str
                         *(d3d8_u32_a *)&v->py = py;
                         *(d3d8_u32_a *)&v->pz = pz;
                         *(d3d8_u32_a *)&v->rhw = k_one_f;
+                        if (has_norm) {
+                            *(d3d8_u32_a *)&v->nx = fast_le32(src + off_norm + 0u);
+                            *(d3d8_u32_a *)&v->ny = fast_le32(src + off_norm + 4u);
+                            *(d3d8_u32_a *)&v->nz = fast_le32(src + off_norm + 8u);
+                        }
                         v->diffuse = 0xFFFFFFFFu;
                         *(d3d8_u32_a *)&v->u0 = u0;
                         *(d3d8_u32_a *)&v->v0 = v0;
@@ -1162,6 +1187,11 @@ static int d3d8_unpack_verts_to(D3D8Vert *dst, uint32_t guest_vptr, uint32_t str
                 v->is_rhw = 0u;
             }
             v->has_normal = hn;
+            if (has_norm) {
+                v->nx = fast_f32(src + off_norm + 0u);
+                v->ny = fast_f32(src + off_norm + 4u);
+                v->nz = fast_f32(src + off_norm + 8u);
+            }
             if (has_diff) {
                 v->diffuse = fast_le32(src + off_diff);
                 v->has_diffuse = 1u;
@@ -1210,6 +1240,11 @@ static int d3d8_unpack_verts_to(D3D8Vert *dst, uint32_t guest_vptr, uint32_t str
             v->pz = rd_f32(p + 8u);
         } else {
             v->px = v->py = v->pz = 0.0f;
+        }
+        if (has_norm) {
+            v->nx = rd_f32(p + off_norm + 0u);
+            v->ny = rd_f32(p + off_norm + 4u);
+            v->nz = rd_f32(p + off_norm + 8u);
         }
         if (has_diff) v->diffuse = RD32(p + off_diff);
         if (tc >= 1u) {
@@ -1289,6 +1324,119 @@ static const D3D8Vert *d3d8_vb_get_verts(int32_t vbid, uint32_t vbase, uint32_t 
         return g_vert_scratch;
     }
     return NULL;
+}
+
+/* v78: Evaluate D3D8 fixed-function lighting for lit normal-bearing vertices (hd=0, lg=1) */
+static const D3D8Vert *d3d8_apply_ff_lighting(const D3D8Vert *in_verts, uint32_t count) {
+    if (!in_verts || count == 0u) return in_verts;
+    if (!g_st.rs[137u] || in_verts[0].is_rhw || in_verts[0].has_diffuse || !in_verts[0].has_normal) {
+        return in_verts;
+    }
+    uint32_t en_idx[D3D8_MAX_LIGHTS];
+    uint32_t n_en = 0u;
+    for (uint32_t i = 0u; i < D3D8_MAX_LIGHTS; i++) {
+        if (g_light_en[i] && g_lights[i].Type >= 1u && g_lights[i].Type <= 3u) en_idx[n_en++] = i;
+    }
+    if (n_en == 0u) return in_verts;
+
+    D3D8Vert *dst = g_vert_scratch;
+    if (in_verts != g_vert_scratch) {
+        if (count > g_vert_cap) {
+            uint32_t nc = (count + 255u) & ~255u;
+            D3D8Vert *nb = (D3D8Vert *)realloc(g_vert_scratch, (size_t)nc * sizeof(D3D8Vert));
+            if (!nb) return in_verts;
+            g_vert_scratch = nb;
+            g_vert_cap = nc;
+        }
+        dst = g_vert_scratch;
+        memcpy(dst, in_verts, (size_t)count * sizeof(D3D8Vert));
+    }
+
+    uint32_t amb = g_st.rs[139u];
+    float ga_r = (float)((amb >> 16) & 0xFFu) * (1.0f / 255.0f);
+    float ga_g = (float)((amb >>  8) & 0xFFu) * (1.0f / 255.0f);
+    float ga_b = (float)((amb >>  0) & 0xFFu) * (1.0f / 255.0f);
+    float base_r = g_material.Emissive.r + g_material.Ambient.r * ga_r;
+    float base_g = g_material.Emissive.g + g_material.Ambient.g * ga_g;
+    float base_b = g_material.Emissive.b + g_material.Ambient.b * ga_b;
+    float mat_a  = g_material.Diffuse.a;
+    if (mat_a < 0.0f) mat_a = 0.0f; else if (mat_a > 1.0f) mat_a = 1.0f;
+    uint32_t a_byte = ((uint32_t)(mat_a * 255.0f + 0.5f)) << 24;
+
+    const float *m = g_st.mat_world;
+    float ldir[D3D8_MAX_LIGHTS][3];
+    for (uint32_t k = 0u; k < n_en; k++) {
+        const D3D8Light *L = &g_lights[en_idx[k]];
+        float dx = -L->Direction[0], dy = -L->Direction[1], dz = -L->Direction[2];
+        float len2 = dx * dx + dy * dy + dz * dz;
+        float inv = (len2 > 1e-12f) ? (1.0f / sqrtf(len2)) : 0.0f;
+        ldir[k][0] = dx * inv; ldir[k][1] = dy * inv; ldir[k][2] = dz * inv;
+    }
+
+    for (uint32_t vi = 0u; vi < count; vi++) {
+        D3D8Vert *v = &dst[vi];
+        float wx = v->px * m[0] + v->py * m[4] + v->pz * m[8]  + m[12];
+        float wy = v->px * m[1] + v->py * m[5] + v->pz * m[9]  + m[13];
+        float wz = v->px * m[2] + v->py * m[6] + v->pz * m[10] + m[14];
+        float nx = v->nx * m[0] + v->ny * m[4] + v->nz * m[8];
+        float ny = v->nx * m[1] + v->ny * m[5] + v->nz * m[9];
+        float nz = v->nx * m[2] + v->ny * m[6] + v->nz * m[10];
+        float nlen2 = nx * nx + ny * ny + nz * nz;
+        if (nlen2 > 1e-12f) {
+            float ninv = 1.0f / sqrtf(nlen2);
+            nx *= ninv; ny *= ninv; nz *= ninv;
+        }
+        float rr = base_r, gg = base_g, bb = base_b;
+        for (uint32_t k = 0u; k < n_en; k++) {
+            const D3D8Light *L = &g_lights[en_idx[k]];
+            if (L->Type == 3u) { /* DIRECTIONAL */
+                float ndl = nx * ldir[k][0] + ny * ldir[k][1] + nz * ldir[k][2];
+                if (ndl < 0.0f) ndl = 0.0f;
+                rr += g_material.Ambient.r * L->Ambient.r + g_material.Diffuse.r * L->Diffuse.r * ndl;
+                gg += g_material.Ambient.g * L->Ambient.g + g_material.Diffuse.g * L->Diffuse.g * ndl;
+                bb += g_material.Ambient.b * L->Ambient.b + g_material.Diffuse.b * L->Diffuse.b * ndl;
+            } else { /* POINT (1) or SPOT (2) */
+                float vx = L->Position[0] - wx;
+                float vy = L->Position[1] - wy;
+                float vz = L->Position[2] - wz;
+                float d2 = vx * vx + vy * vy + vz * vz;
+                float rng = (L->Range > 0.0f) ? L->Range : 1e9f;
+                if (d2 <= rng * rng && d2 > 1e-12f) {
+                    float d = sqrtf(d2);
+                    float invd = 1.0f / d;
+                    float lx = vx * invd, ly = vy * invd, lz = vz * invd;
+                    float denom = L->Attenuation0 + L->Attenuation1 * d + L->Attenuation2 * d2;
+                    float att = (denom > 1e-6f) ? (1.0f / denom) : 1.0f;
+                    if (att > 1.0f) att = 1.0f;
+                    if (L->Type == 2u) {
+                        float rho = -(lx * (-ldir[k][0]) + ly * (-ldir[k][1]) + lz * (-ldir[k][2]));
+                        float cos_phi = cosf(L->Phi * 0.5f);
+                        float cos_th  = cosf(L->Theta * 0.5f);
+                        if (rho <= cos_phi) { att = 0.0f; }
+                        else if (rho < cos_th && (cos_th - cos_phi) > 1e-5f) {
+                            att *= (rho - cos_phi) / (cos_th - cos_phi);
+                        }
+                    }
+                    if (att > 0.0f) {
+                        float ndl = nx * lx + ny * ly + nz * lz;
+                        if (ndl < 0.0f) ndl = 0.0f;
+                        rr += att * (g_material.Ambient.r * L->Ambient.r + g_material.Diffuse.r * L->Diffuse.r * ndl);
+                        gg += att * (g_material.Ambient.g * L->Ambient.g + g_material.Diffuse.g * L->Diffuse.g * ndl);
+                        bb += att * (g_material.Ambient.b * L->Ambient.b + g_material.Diffuse.b * L->Diffuse.b * ndl);
+                    }
+                }
+            }
+        }
+        if (rr < 0.0f) rr = 0.0f; else if (rr > 1.0f) rr = 1.0f;
+        if (gg < 0.0f) gg = 0.0f; else if (gg > 1.0f) gg = 1.0f;
+        if (bb < 0.0f) bb = 0.0f; else if (bb > 1.0f) bb = 1.0f;
+        v->diffuse = a_byte
+                   | ((uint32_t)(rr * 255.0f + 0.5f) << 16)
+                   | ((uint32_t)(gg * 255.0f + 0.5f) << 8)
+                   | ((uint32_t)(bb * 255.0f + 0.5f));
+        v->has_diffuse = 1u;
+    }
+    return dst;
 }
 
 static inline uint32_t vsd_dtype_bytes(uint32_t dtype) {
@@ -3015,12 +3163,46 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 wr_f32(a1 + 16u, g_st.vp_minz); wr_f32(a1 + 20u, g_st.vp_maxz);
             }
             return D3D_OK;
-        case 42: *out_pop = 8u;  return D3D_OK;
-        case 43: *out_pop = 8u;  return D3D_OK;
-        case 44: *out_pop = 12u; return D3D_OK;
-        case 45: *out_pop = 12u; return D3D_OK;
-        case 46: *out_pop = 12u; return D3D_OK;
-        case 47: *out_pop = 12u; if (a2) WR32(a2, 0u); return D3D_OK;
+        case 42: /* SetMaterial(pMaterial) */
+            *out_pop = 8u;
+            if (a1) {
+                float *dst = (float *)&g_material;
+                for (uint32_t i = 0u; i < 17u; i++) dst[i] = rd_f32(a1 + i * 4u);
+            }
+            return D3D_OK;
+        case 43: /* GetMaterial(pMaterial) */
+            *out_pop = 8u;
+            if (a1) {
+                const float *src = (const float *)&g_material;
+                for (uint32_t i = 0u; i < 17u; i++) wr_f32(a1 + i * 4u, src[i]);
+            }
+            return D3D_OK;
+        case 44: /* SetLight(index, pLight) */
+            *out_pop = 12u;
+            if (a1 < D3D8_MAX_LIGHTS && a2) {
+                D3D8Light *L = &g_lights[a1];
+                L->Type = RD32(a2 + 0u);
+                float *dst = &L->Diffuse.r;
+                for (uint32_t i = 0u; i < 25u; i++) dst[i] = rd_f32(a2 + 4u + i * 4u);
+            }
+            return D3D_OK;
+        case 45: /* GetLight(index, pLight) */
+            *out_pop = 12u;
+            if (a1 < D3D8_MAX_LIGHTS && a2) {
+                const D3D8Light *L = &g_lights[a1];
+                WR32(a2 + 0u, L->Type);
+                const float *src = &L->Diffuse.r;
+                for (uint32_t i = 0u; i < 25u; i++) wr_f32(a2 + 4u + i * 4u, src[i]);
+            }
+            return D3D_OK;
+        case 46: /* LightEnable(index, bEnable) */
+            *out_pop = 12u;
+            if (a1 < D3D8_MAX_LIGHTS) g_light_en[a1] = a2 ? 1u : 0u;
+            return D3D_OK;
+        case 47: /* GetLightEnable(index, pEnable) */
+            *out_pop = 12u;
+            if (a2) WR32(a2, (a1 < D3D8_MAX_LIGHTS && g_light_en[a1]) ? 1u : 0u);
+            return D3D_OK;
         case 48: *out_pop = 12u; return D3D_OK;
         case 49: *out_pop = 12u; return D3D_OK;
         case 50: /* SetRenderState(state, val) */
@@ -3159,6 +3341,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                                   (unsigned)a1, (unsigned)nv, (unsigned)stride, (unsigned)fvf, (int)g_st.bound_tex[0]);
                     }
                     if (vptr[0].is_rhw == 0u) update_mvp();
+                    vptr = d3d8_apply_ff_lighting(vptr, nv);
                     g_backend.on_draw(a1, vptr, nv, NULL, 0u, &g_st);
                 }
             }
@@ -3259,6 +3442,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                         }
                     }
                     if (vptr[0].is_rhw == 0u) update_mvp();
+                    vptr = d3d8_apply_ff_lighting(vptr, a3);
                     g_backend.on_draw(a1, vptr, a3, draw_idx, ni, &g_st);
                 }
             }
@@ -3272,7 +3456,8 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
             if (a3 && nv > 0 && g_backend.on_draw) {
                 if (d3d8_unpack_verts(a3, a4, g_cur_fvf, nv)) {
                     if (g_vert_scratch[0].is_rhw == 0u) update_mvp();
-                    g_backend.on_draw(a1, g_vert_scratch, nv, NULL, 0u, &g_st);
+                    const D3D8Vert *lp = d3d8_apply_ff_lighting(g_vert_scratch, nv);
+                    g_backend.on_draw(a1, lp, nv, NULL, 0u, &g_st);
                 }
             }
             return D3D_OK;
@@ -3296,7 +3481,8 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                         g_idx_scratch[i] = (uint16_t)(rel < a3 ? rel : 0u);
                     }
                     if (g_vert_scratch[0].is_rhw == 0u) update_mvp();
-                    g_backend.on_draw(a1, g_vert_scratch, a3, g_idx_scratch, ni, &g_st);
+                    const D3D8Vert *lp = d3d8_apply_ff_lighting(g_vert_scratch, a3);
+                    g_backend.on_draw(a1, lp, a3, g_idx_scratch, ni, &g_st);
                 }
             }
             return D3D_OK;

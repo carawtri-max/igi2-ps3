@@ -536,9 +536,9 @@ static void rsx_init_shaders_and_ring(void) {
             } else {
                 g_fp4x = NULL;
             }
-            igi2_logf("RSX", "Shaders loaded OK (vp=%uB fp=%uB fp2x=%uB fp4x=%uB vring=8MB fp0=%08X %08X %08X %08X fp1=%08X %08X %08X %08X)",
-                      (unsigned)vp_size, (unsigned)fp_size, (unsigned)(g_fp2x ? fp2x_size : 0u),
-                      (unsigned)(g_fp4x ? fp4x_size : 0u),
+            igi2_logf("RSX", "Shaders loaded OK (vp=%uB fp=%uB fp2x=%uB(r=%d) fp4x=%uB(r=%d) vring=8MB fp0=%08X %08X %08X %08X fp1=%08X %08X %08X %08X)",
+                      (unsigned)vp_size, (unsigned)fp_size, (unsigned)(g_fp2x ? fp2x_size : 0u), g_fp2x_is_real,
+                      (unsigned)(g_fp4x ? fp4x_size : 0u), g_fp4x_is_real,
                       (unsigned)w0, (unsigned)w1, (unsigned)w2, (unsigned)w3,
                       (unsigned)w4, (unsigned)w5, (unsigned)w6, (unsigned)w7);
         }

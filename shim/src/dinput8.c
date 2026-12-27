@@ -226,7 +226,8 @@ static void mouse_btn_sync(int btn_idx) {
 void dinput8_set_mouse_button(int btn_idx, int down) {
     if (btn_idx < 0 || btn_idx >= 8) return;
     uint8_t v = down ? 0x80u : 0x00u;
-    if (down) g_mouse_btn_latch[btn_idx] = 0x80u;
+    /* v78: Clear latch on release so fast clicks never leave button stuck down */
+    g_mouse_btn_latch[btn_idx] = down ? 0x80u : 0x00u;
     if (g_mouse_btn_hw[btn_idx] != v) {
         g_mouse_btn_hw[btn_idx] = v;
         mouse_btn_sync(btn_idx);
