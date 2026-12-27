@@ -431,10 +431,16 @@ void ps3_poll_input(void) {
                 continue;
             }
             if (!g_kb_cfg_done[kp]) {
-                ioKbSetCodeType(kp, KB_CODETYPE_RAW);
-                ioKbSetReadMode(kp, KB_RMODE_PACKET);
+                s32 rc_ct = ioKbSetCodeType(kp, KB_CODETYPE_RAW);
+                s32 rc_rm = ioKbSetReadMode(kp, KB_RMODE_PACKET);
+                ioKbClearBuf(kp);
+                KbConfig kcfg;
+                memset(&kcfg, 0, sizeof(kcfg));
+                s32 rc_gc = ioKbGetConfiguration(kp, &kcfg);
                 g_kb_cfg_done[kp] = 1u;
-                igi2_logf("KB", "USB Keyboard connected on port %u (RAW+PACKET)", (unsigned)kp);
+                igi2_logf("KB_CFG", "port=%u rc_ct=%d rc_rm=%d rc_gc=%d rmode=%u ct=%u map=%u",
+                          (unsigned)kp, (int)rc_ct, (int)rc_rm, (int)rc_gc,
+                          (unsigned)kcfg.rmode, (unsigned)kcfg.codetype, (unsigned)kcfg.mapping);
             }
             KbData kd;
             memset(&kd, 0, sizeof(kd));

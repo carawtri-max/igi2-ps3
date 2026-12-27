@@ -1059,6 +1059,11 @@ static int d3d8_unpack_verts_to(D3D8Vert *dst, uint32_t guest_vptr, uint32_t str
                         *(d3d8_u32_a *)&v->py = py;
                         *(d3d8_u32_a *)&v->pz = pz;
                         *(d3d8_u32_a *)&v->rhw = k_one_f;
+                        if (has_norm) {
+                            *(d3d8_u32_a *)&v->nx = fast_le32(src + off_norm + 0u);
+                            *(d3d8_u32_a *)&v->ny = fast_le32(src + off_norm + 4u);
+                            *(d3d8_u32_a *)&v->nz = fast_le32(src + off_norm + 8u);
+                        }
                         v->diffuse = df;
                         *(d3d8_u32_a *)&v->u0 = u0;
                         *(d3d8_u32_a *)&v->v0 = v0;
@@ -1107,6 +1112,11 @@ static int d3d8_unpack_verts_to(D3D8Vert *dst, uint32_t guest_vptr, uint32_t str
                         *(d3d8_u32_a *)&v->py = py;
                         *(d3d8_u32_a *)&v->pz = pz;
                         *(d3d8_u32_a *)&v->rhw = k_one_f;
+                        if (has_norm) {
+                            *(d3d8_u32_a *)&v->nx = fast_le32(src + off_norm + 0u);
+                            *(d3d8_u32_a *)&v->ny = fast_le32(src + off_norm + 4u);
+                            *(d3d8_u32_a *)&v->nz = fast_le32(src + off_norm + 8u);
+                        }
                         v->diffuse = df;
                         *(d3d8_u32_a *)&v->u0 = u0;
                         *(d3d8_u32_a *)&v->v0 = v0;
@@ -1337,8 +1347,6 @@ static const D3D8Vert *d3d8_apply_ff_lighting(const D3D8Vert *in_verts, uint32_t
     for (uint32_t i = 0u; i < D3D8_MAX_LIGHTS; i++) {
         if (g_light_en[i] && g_lights[i].Type >= 1u && g_lights[i].Type <= 3u) en_idx[n_en++] = i;
     }
-    if (n_en == 0u) return in_verts;
-
     D3D8Vert *dst = g_vert_scratch;
     if (in_verts != g_vert_scratch) {
         if (count > g_vert_cap) {
@@ -1353,9 +1361,14 @@ static const D3D8Vert *d3d8_apply_ff_lighting(const D3D8Vert *in_verts, uint32_t
     }
 
     uint32_t amb = g_st.rs[139u];
-    float ga_r = (float)((amb >> 16) & 0xFFu) * (1.0f / 255.0f);
-    float ga_g = (float)((amb >>  8) & 0xFFu) * (1.0f / 255.0f);
-    float ga_b = (float)((amb >>  0) & 0xFFu) * (1.0f / 255.0f);
+    uint32_t ar = (amb >> 16) & 0xFFu;
+    uint32_t ag = (amb >>  8) & 0xFFu;
+    uint32_t ab = (amb >>  0) & 0xFFu;
+    /* v80: Match ps3_rsx.c 20/255 ambient floor when D3DRS_AMBIENT==0 (fixes dark_tri=60 on back-faces) */
+    if (ar == 0u && ag == 0u && ab == 0u) { ar = ag = ab = 20u; }
+    float ga_r = (float)ar * (1.0f / 255.0f);
+    float ga_g = (float)ag * (1.0f / 255.0f);
+    float ga_b = (float)ab * (1.0f / 255.0f);
     float base_r = g_material.Emissive.r + g_material.Ambient.r * ga_r;
     float base_g = g_material.Emissive.g + g_material.Ambient.g * ga_g;
     float base_b = g_material.Emissive.b + g_material.Ambient.b * ga_b;
