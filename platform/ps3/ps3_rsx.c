@@ -111,7 +111,7 @@ extern void d3d8_register_backend(const D3D8BackendOps *ops);
 #define RSX_NUM_BUFS       3
 #define RSX_WIDTH          1280u
 #define RSX_HEIGHT         720u
-#define RSX_VRING_BYTES    (8u * 1024u * 1024u)
+#define RSX_VRING_BYTES    (16u * 1024u * 1024u) /* v83: 16MB prevents mid-frame wrap flashes */
 #define RSX_DEFER_FREE_MAX 2048u
 
 typedef struct {
@@ -249,6 +249,7 @@ static uint32_t g_diag_win_frames = 0;
 static uint32_t g_diag_max_frame_ms = 0;
 static uint32_t g_diag_draws = 0;
 static uint64_t g_diag_draw_us = 0;
+static uint64_t g_diag_flip_us = 0;
 extern uint64_t g_d3d8_unp_us;
 extern uint64_t g_mem_stall_us;
 extern uint32_t g_mem_vram_in_win;
@@ -587,13 +588,17 @@ static inline void pack_ctx_init(RsxPackCtx *ctx, const D3D8StateSnapshot *st,
     ctx->use_u1_1   = ((st->tss[1][11] & 0x0Fu) == 1u) ? 1 : 0;
     ctx->tf_rgba    = argb_to_be_rgba(st->rs[D3DRS_TEXTUREFACTOR]);
     uint32_t amb    = st->rs[D3DRS_AMBIENT];
-    /* v75: True D3DRS_AMBIENT (kills 140/104 cutscene & warehouse white fog washout) */
-    uint32_t ar     = (amb >> 16) & 0xFFu;
-    uint32_t ag     = (amb >>  8) & 0xFFu;
-    uint32_t ab     =  amb        & 0xFFu;
-    if (ar == 0u && ag == 0u && ab == 0u) { ar = ag = ab = 20u; }
+    /* v81: Balanced night/warehouse dark-lift (56u amb, 52u diff_floor for non-additive 3D)
+     * Fixes Mission 1 amb=0x000E192D (14,25,45) TV black-crush without v70's 140/104 white fog! */
+    uint32_t ar     = 56u + ((((amb >> 16) & 0xFFu) * 199u + 127u) / 255u);
+    uint32_t ag     = 56u + ((((amb >>  8) & 0xFFu) * 199u + 127u) / 255u);
+    uint32_t ab     = 56u + ((( amb        & 0xFFu) * 199u + 127u) / 255u);
     ctx->amb_rgba   = (ar << 24) | (ag << 16) | (ab << 8) | 0xFFu;
-    ctx->diff_floor = 0u;
+    int is_add      = (st->rs[D3DRS_ALPHABLENDENABLE] != 0u && st->rs[D3DRS_DESTBLEND] == 2u);
+    /* v83: Exclude multiplicative lightmap pass bl=1(9,3) from diff_floor (stops shadow wash-out & flash) */
+    int is_mul      = (st->rs[D3DRS_ALPHABLENDENABLE] != 0u &&
+                       (st->rs[D3DRS_SRCBLEND] == 9u || st->rs[D3DRS_DESTBLEND] == 3u));
+    ctx->diff_floor = (!is_add && !is_mul) ? 52u : 0u;
     ctx->scale_2x   = ((want_2x && !g_fp2x_is_real) || (want_4x && !g_fp4x_is_real && g_fp2x_is_real)) ? 1 : 0;
 }
 
@@ -870,9 +875,9 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     u32 z_en = (st->rs[D3DRS_ZENABLE] != 0u) ? GCM_TRUE : GCM_FALSE;
     u32 z_wr = (st->rs[D3DRS_ZWRITEENABLE] != 0u) ? GCM_TRUE : GCM_FALSE;
     u32 z_fn = map_cmp_func(st->rs[D3DRS_ZFUNC]);
+    /* v83: Per D3D8 spec, ZENABLE=0 disables both depth test AND depth write (fixes zfix=266 warehouse Z corruption!) */
     if (!z_en && z_wr) {
-        if (verts[0].is_rhw == 1u) { z_wr = GCM_FALSE; }
-        else { z_en = GCM_TRUE; z_fn = GCM_ALWAYS; }
+        z_wr = GCM_FALSE;
         g_err_zfix++;
     }
     int need_zbias = (!verts[0].is_rhw && z_en && !z_wr &&
@@ -896,7 +901,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
     static int g_c_zbias = -1;
     if (!g_st_cache_valid || need_zbias != g_c_zbias) {
         rsxSetPolygonOffsetFillEnable(g_ctx, need_zbias ? GCM_TRUE : GCM_FALSE);
-        if (need_zbias) rsxSetPolygonOffset(g_ctx, -1.0f, -2.0f);
+        if (need_zbias) rsxSetPolygonOffset(g_ctx, -0.25f, -1.0f); /* v83: subtle bias stops wall poke-through */
         g_c_zbias = need_zbias;
     }
 
@@ -1320,6 +1325,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
 
 static void rsx_on_present(void) {
     if (!g_rsx_ready) return;
+    uint64_t flip_t0 = rsx_now_us();
     u32 wait_loops = 0;
     if (!g_first_flip) {
         while (gcmGetFlipStatus() != 0 && wait_loops < 500u) {
@@ -1332,6 +1338,7 @@ static void rsx_on_present(void) {
     s32 frc = gcmSetFlip(g_ctx, g_cur_buf);
     rsxFlushBuffer(g_ctx);
     gcmSetWaitFlip(g_ctx);
+    g_diag_flip_us += (rsx_now_us() - flip_t0);
 
     if (g_frame_count < 3u) {
         igi2_logf("RSX", "FLIP #%u: buf=%u rc=%d wait=%u",
@@ -1412,17 +1419,19 @@ static void rsx_on_present(void) {
         uint32_t fdiv    = g_diag_win_frames ? g_diag_win_frames : 1u;
 #if defined(__powerpc__) || defined(__powerpc64__) || defined(__PPU__)
         uint32_t draw_ms = (uint32_t)((g_diag_draw_us / 79800ULL) / fdiv);
+        uint32_t flip_ms = (uint32_t)((g_diag_flip_us / 79800ULL) / fdiv);
         uint32_t unp_ms  = (uint32_t)((g_d3d8_unp_us  / 79800ULL) / fdiv);
 #else
         uint32_t draw_ms = (uint32_t)((g_diag_draw_us / 1000ULL) / fdiv);
+        uint32_t flip_ms = (uint32_t)((g_diag_flip_us / 1000ULL) / fdiv);
         uint32_t unp_ms  = (uint32_t)((g_d3d8_unp_us  / 1000ULL) / fdiv);
 #endif
         uint32_t mem_ms  = (uint32_t)((g_mem_stall_us / 1000ULL) / fdiv);
         igi2_logf("PERF",
-                  "fps=%u.%u avg=%ums max=%ums draw=%ums unp=%ums mem=%ums(v=%u,h=%u) draws/f=%u tris/f=%u tex=%u(sk=%u) | GLITCH dark_tri=%u nan=%u zero_mvp=%u bad_tex=%u neg_w=%u zfix=%u blank_f=%u draw_swing=%u z_fight=%u",
+                  "fps=%u.%u avg=%ums max=%ums draw=%ums flip=%ums unp=%ums mem=%ums(v=%u,h=%u) draws/f=%u tris/f=%u tex=%u(sk=%u) | GLITCH dark_tri=%u nan=%u zero_mvp=%u bad_tex=%u neg_w=%u zfix=%u blank_f=%u draw_swing=%u z_fight=%u",
                   (unsigned)(fps_x10 / 10u), (unsigned)(fps_x10 % 10u),
                   (unsigned)avg_ms, (unsigned)g_diag_max_frame_ms, (unsigned)draw_ms,
-                  (unsigned)unp_ms, (unsigned)mem_ms,
+                  (unsigned)flip_ms, (unsigned)unp_ms, (unsigned)mem_ms,
                   (unsigned)g_mem_vram_in_win, (unsigned)g_mem_hdd_in_win,
                   (unsigned)dpf, (unsigned)tpf, (unsigned)g_diag_tex_uploads, (unsigned)g_diag_tex_skipped,
                   (unsigned)g_err_dark_tri, (unsigned)g_err_nan_vert,
@@ -1435,6 +1444,7 @@ static void rsx_on_present(void) {
         g_diag_max_frame_ms = 0;
         g_diag_draws = 0;
         g_diag_draw_us = 0;
+        g_diag_flip_us = 0;
         g_d3d8_unp_us = 0;
         g_mem_stall_us = 0;
         g_mem_vram_in_win = 0;

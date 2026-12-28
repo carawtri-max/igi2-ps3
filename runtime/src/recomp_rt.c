@@ -21,7 +21,7 @@ static int log_tag_urgent(const char *tag) {
     return (tag[0] == 'I' && tag[1] == 'C') || /* ICALL_* */
            (tag[0] == 'E' && tag[1] == 'S') || /* ESP_* */
            (tag[0] == 'U' && tag[1] == 'N') || /* UNIMP_* */
-           (tag[0] == 'M' && tag[1] == 'S') || /* MSGBOX / MSS (v73: MEM buffered) */
+           (tag[0] == 'M' && tag[1] == 'S' && tag[2] == 'G') || /* v83: MSGBOX only (MSS buffered) */
            (tag[0] == 'N' && tag[1] == 'O') || /* NORETURN */
            (tag[0] == 'B' && tag[1] == 'O') || /* BOOT */
            (tag[0] == 'P' && tag[1] == 'R'); /* PROF (v74: PERF buffered) */
@@ -181,7 +181,7 @@ typedef struct ProfFrame {
 
 /* v58: Disable runtime profiler in release builds for zero branch overhead on hot loops */
 #ifndef IGI2_ENABLE_PROF
-#define IGI2_ENABLE_PROF 0
+#define IGI2_ENABLE_PROF 0 /* v83: release speed (zero per-call branch & HDD flush overhead) */
 #endif
 
 #if IGI2_ENABLE_PROF
@@ -1729,15 +1729,15 @@ static void hle_005AB030(Ctx *c) {
 
         for (int32_t i = 0; i < count; i++) {
             uint32_t item = rt_fast_rd32(ptr_arr + (uint32_t)i * 4u);
+            /* v83: Hoist 50% foliage/billboard thinning BEFORE guest reads & sort_z math */
+            if (i & 1) continue;
+
             float rad = rt_fast_rdf32(item + 0x2Cu);
             float px  = rt_fast_rdf32(item + 0x00u) - fx * rad;
             float py  = rt_fast_rdf32(item + 0x04u) - fy * rad;
             float pz  = rt_fast_rdf32(item + 0x08u);
 
             float sort_z = (pz * fz + py * fy + px * fx) + base_dot;
-
-            /* v60 Option B: Unit-independent 50% foliage/billboard thinning */
-            if (i & 1) continue;
 
             uint32_t sort_ent = ebx_list + 8u + edx_cnt * 12u;
             edx_cnt++;

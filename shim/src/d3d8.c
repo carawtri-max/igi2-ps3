@@ -287,6 +287,8 @@ static D3D8Material g_material = { {1.0f,1.0f,1.0f,1.0f}, {1.0f,1.0f,1.0f,1.0f},
 static D3D8Light    g_lights[D3D8_MAX_LIGHTS];
 static uint8_t      g_light_en[D3D8_MAX_LIGHTS];
 static int      g_mvp_dirty    = 1;
+static int      g_vp_dirty     = 1;
+static float    g_mat_vp[16];
 static uint32_t g_cur_fvf      = 0;
 #define D3D8_MAX_VS 64u
 typedef struct {
@@ -490,9 +492,12 @@ static void mat4_mul(float out[16], const float a[16], const float b[16]) {
 
 static void update_mvp(void) {
     if (!g_mvp_dirty) return;
-    float wv[16];
-    mat4_mul(wv, g_st.mat_world, g_st.mat_view);
-    mat4_mul(g_st.mat_mvp, wv, g_st.mat_proj);
+    /* v83: Cache V*P so world-only SetTransform does 1 mat4_mul instead of 2 */
+    if (g_vp_dirty) {
+        mat4_mul(g_mat_vp, g_st.mat_view, g_st.mat_proj);
+        g_vp_dirty = 0;
+    }
+    mat4_mul(g_st.mat_mvp, g_st.mat_world, g_mat_vp);
     g_mvp_dirty = 0;
 }
 
@@ -503,7 +508,9 @@ static void d3d8_reset_states(void) {
     mat4_identity(g_st.mat_view);
     mat4_identity(g_st.mat_proj);
     mat4_identity(g_st.mat_mvp);
+    mat4_identity(g_mat_vp);
     g_mvp_dirty = 0;
+    g_vp_dirty = 0;
 
     g_st.backbuf_w = 1280;
     g_st.backbuf_h = 720;
@@ -1347,6 +1354,9 @@ static const D3D8Vert *d3d8_apply_ff_lighting(const D3D8Vert *in_verts, uint32_t
     for (uint32_t i = 0u; i < D3D8_MAX_LIGHTS; i++) {
         if (g_light_en[i] && g_lights[i].Type >= 1u && g_lights[i].Type <= 3u) en_idx[n_en++] = i;
     }
+    /* v81: Fast bailout when 0 lights enabled (ps3_rsx.c applies amb_rgba on GPU at 0ms CPU!) */
+    if (n_en == 0u) return in_verts;
+
     D3D8Vert *dst = g_vert_scratch;
     if (in_verts != g_vert_scratch) {
         if (count > g_vert_cap) {
@@ -1364,8 +1374,10 @@ static const D3D8Vert *d3d8_apply_ff_lighting(const D3D8Vert *in_verts, uint32_t
     uint32_t ar = (amb >> 16) & 0xFFu;
     uint32_t ag = (amb >>  8) & 0xFFu;
     uint32_t ab = (amb >>  0) & 0xFFu;
-    /* v80: Match ps3_rsx.c 20/255 ambient floor when D3DRS_AMBIENT==0 (fixes dark_tri=60 on back-faces) */
-    if (ar == 0u && ag == 0u && ab == 0u) { ar = ag = ab = 20u; }
+    /* v83: Match ps3_rsx.c 56u ambient floor uniformly (stops brightness popping when n_en toggles 0<->1) */
+    ar = 56u + ((ar * 199u + 127u) / 255u);
+    ag = 56u + ((ag * 199u + 127u) / 255u);
+    ab = 56u + ((ab * 199u + 127u) / 255u);
     float ga_r = (float)ar * (1.0f / 255.0f);
     float ga_g = (float)ag * (1.0f / 255.0f);
     float ga_b = (float)ab * (1.0f / 255.0f);
@@ -1404,7 +1416,7 @@ static const D3D8Vert *d3d8_apply_ff_lighting(const D3D8Vert *in_verts, uint32_t
         float ny = v->nx * m[1] + v->ny * m[5] + v->nz * m[9];
         float nz = v->nx * m[2] + v->ny * m[6] + v->nz * m[10];
         float nlen2 = nx * nx + ny * ny + nz * nz;
-        if (nlen2 > 1e-12f) {
+        if (nlen2 > 1e-12f && (nlen2 < 0.98f || nlen2 > 1.02f)) {
             float ninv = 1.0f / sqrtf(nlen2);
             nx *= ninv; ny *= ninv; nz *= ninv;
         }
@@ -2418,9 +2430,10 @@ static int d3d8_unpack_verts_decl(const D3D8VSDecl *d, uint32_t vbase, uint32_t 
 }
 
 /* ---- Lookup Helpers (O(1) tagged fast-path + fallback) ---- */
+static inline uint32_t d3d8_fast_rd32(uint32_t addr);
 static int32_t find_vb(uint32_t obj) {
-    if (obj >= 0x00400000u && RD32(obj + 8u) == D3D8_OBJ_MAGIC) {
-        int32_t id = (int32_t)RD32(obj + 4u);
+    if (obj >= 0x00400000u && d3d8_fast_rd32(obj + 8u) == D3D8_OBJ_MAGIC) {
+        int32_t id = (int32_t)d3d8_fast_rd32(obj + 4u);
         if (id >= 0 && id < D3D8_MAX_VBS && g_vbs[id].used && g_vbs[id].guest_obj == obj) return id;
     }
     for (int32_t i = 0; i < D3D8_MAX_VBS; i++)
@@ -2746,6 +2759,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 } else {
                     for (int i = 0; i < 16; i++) dst[i] = rd_f32(mptr + (uint32_t)i * 4u);
                 }
+                if (st_id != D3DTS_WORLD) g_vp_dirty = 1;
                 g_mvp_dirty = 1;
             }
         }
@@ -3145,6 +3159,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 else if (a1 == D3DTS_PROJECTION) dst = g_st.mat_proj;
                 if (dst) {
                     for (int i = 0; i < 16; i++) dst[i] = rd_f32(a2 + (uint32_t)i * 4u);
+                    if (a1 != D3DTS_WORLD) g_vp_dirty = 1;
                     g_mvp_dirty = 1;
                 }
             }
@@ -3166,7 +3181,7 @@ static uint32_t dispatch_device(uint32_t slot, uint32_t esp, uint32_t *out_pop) 
                 if (a1 == D3DTS_WORLD)           dst = g_st.mat_world;
                 else if (a1 == D3DTS_VIEW)       dst = g_st.mat_view;
                 else if (a1 == D3DTS_PROJECTION) dst = g_st.mat_proj;
-                if (dst) { mat4_mul(dst, m, dst); g_mvp_dirty = 1; }
+                if (dst) { mat4_mul(dst, m, dst); if (a1 != D3DTS_WORLD) g_vp_dirty = 1; g_mvp_dirty = 1; }
             }
             return D3D_OK;
         case 40: /* SetViewport */

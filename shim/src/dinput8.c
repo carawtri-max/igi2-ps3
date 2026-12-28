@@ -179,6 +179,16 @@ uint16_t dinput8_get_vk_state(uint32_t vk) {
         case 0x26u: down = g_keys_eff[0xC8] != 0u; break; /* VK_UP */
         case 0x27u: down = g_keys_eff[0xCD] != 0u; break; /* VK_RIGHT */
         case 0x28u: down = g_keys_eff[0xD0] != 0u; break; /* VK_DOWN */
+        case 0x30u: down = g_keys_eff[0x0B] != 0u; break; /* v83: '0' -> DIK_0 */
+        case 0x31u: down = g_keys_eff[0x02] != 0u; break; /* v83: '1' -> DIK_1 */
+        case 0x32u: down = g_keys_eff[0x03] != 0u; break; /* v83: '2' -> DIK_2 */
+        case 0x33u: down = g_keys_eff[0x04] != 0u; break; /* v83: '3' -> DIK_3 */
+        case 0x34u: down = g_keys_eff[0x05] != 0u; break; /* v83: '4' -> DIK_4 */
+        case 0x35u: down = g_keys_eff[0x06] != 0u; break; /* v83: '5' -> DIK_5 */
+        case 0x36u: down = g_keys_eff[0x07] != 0u; break; /* v83: '6' -> DIK_6 */
+        case 0x37u: down = g_keys_eff[0x08] != 0u; break; /* v83: '7' -> DIK_7 */
+        case 0x38u: down = g_keys_eff[0x09] != 0u; break; /* v83: '8' -> DIK_8 */
+        case 0x39u: down = g_keys_eff[0x0A] != 0u; break; /* v83: '9' -> DIK_9 */
         case 0xA0u: down = g_keys_eff[0x2A] != 0u; break; /* VK_LSHIFT */
         case 0xA1u: down = g_keys_eff[0x36] != 0u; break; /* VK_RSHIFT */
         case 0xA2u: down = g_keys_eff[0x1D] != 0u; break; /* VK_LCONTROL */
