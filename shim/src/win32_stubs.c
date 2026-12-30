@@ -60,7 +60,7 @@ extern uint64_t ps3_get_qpc(void);
  * 7-9 catch-up ticks (~100-125ms). Menus/intros/loading (draws < 40) stay 100% real-time. */
 static uint64_t g_vclk_real_last = 0u;
 static uint64_t g_vclk_virt_ns   = 0u;
-static uint64_t g_vclk_budget_ns = 50000000ULL; /* v65: 68ms cap = 1.0x real-time at 15+ FPS, zero slow-motion */
+static uint64_t g_vclk_budget_ns = 90000000ULL; /* v85: 90ms cap = 1.0x real-time down to 11.1 FPS (eliminates slow-mo jump/walk at 11.5 FPS) */
 static int      g_vclk_clamp_on  = 0;
 
 void win32_on_present(uint32_t frame_draws) {
@@ -80,10 +80,10 @@ void win32_on_present(uint32_t frame_draws) {
     }
     if (frame_draws >= 40u) {
         g_vclk_clamp_on  = 1;
-        g_vclk_budget_ns = 50000000ULL; /* v65: 68 ms max virtual advance per 3D frame (1.0x real-time, zero slow-mo) */
+        g_vclk_budget_ns = 90000000ULL; /* v85: 90 ms max virtual advance per 3D frame (1.0x real-time at 11.1+ FPS, zero slow-mo) */
     } else {
         g_vclk_clamp_on  = 0;
-        g_vclk_budget_ns = 50000000ULL;
+        g_vclk_budget_ns = 90000000ULL;
     }
 }
 
