@@ -561,9 +561,12 @@ typedef struct {
 
 static inline uint32_t rgba_lift_floor(uint32_t rgba, uint32_t fl) {
     uint32_t inv = 255u - fl;
-    uint32_t r = fl + ((((rgba >> 24) & 0xFFu) * inv + 127u) / 255u);
-    uint32_t g = fl + ((((rgba >> 16) & 0xFFu) * inv + 127u) / 255u);
-    uint32_t b = fl + ((((rgba >>  8) & 0xFFu) * inv + 127u) / 255u);
+    uint32_t tr = ((rgba >> 24) & 0xFFu) * inv + 128u;
+    uint32_t tg = ((rgba >> 16) & 0xFFu) * inv + 128u;
+    uint32_t tb = ((rgba >>  8) & 0xFFu) * inv + 128u;
+    uint32_t r = fl + ((tr + (tr >> 8)) >> 8);
+    uint32_t g = fl + ((tg + (tg >> 8)) >> 8);
+    uint32_t b = fl + ((tb + (tb >> 8)) >> 8);
     return (r << 24) | (g << 16) | (b << 8) | (rgba & 0xFFu);
 }
 
@@ -700,11 +703,23 @@ static void rsx_on_init(uint32_t width, uint32_t height) {
     rsx_bind_render_target(g_cur_buf);
     gcmResetFlipStatus();
     g_rsx_ready = 1;
-    igi2_logf("RSX", "Initialized 1280x720 TripleBuf RSX backend");
+    igi2_logf("RSX", "Initialized 1280x720 TripleBuf RSX backend (v84 Turbo)");
+}
+
+/* v84: Defer gcmSetWaitFlip + RT bind until first clear/draw of next frame so PPU
+ * game sim, input, and D3D8 vertex unpack overlap the pending VSync flip in parallel. */
+static int g_need_wait_flip = 0;
+static inline void rsx_ensure_frame_ready(void) {
+    if (__builtin_expect(g_need_wait_flip, 0)) {
+        gcmSetWaitFlip(g_ctx);
+        rsx_bind_render_target(g_cur_buf);
+        g_need_wait_flip = 0;
+    }
 }
 
 static void rsx_on_clear(uint32_t flags, uint32_t argb, float z, uint32_t stencil) {
     if (!g_rsx_ready) return;
+    rsx_ensure_frame_ready();
     u32 mask = 0;
     if (flags & 1u) {
         rsxSetClearColor(g_ctx, argb);
@@ -868,6 +883,7 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
                         const uint16_t *indices, uint32_t num_indices,
                         const D3D8StateSnapshot *st) {
     if (!g_rsx_ready || !verts || num_verts == 0u || !st) return;
+    rsx_ensure_frame_ready();
     uint64_t draw_t0 = rsx_now_us();
     /* Skip mirrored planar water reflection pass (uses ClipPlane + CW culling without stencil mask) */
     if (!verts[0].is_rhw && st->rs[152u] != 0u && st->rs[D3DRS_CULLMODE] == 2u) return;
@@ -1326,10 +1342,15 @@ static void rsx_on_draw(uint32_t prim_type, const D3D8Vert *verts, uint32_t num_
 static void rsx_on_present(void) {
     if (!g_rsx_ready) return;
     uint64_t flip_t0 = rsx_now_us();
+    if (g_need_wait_flip) {
+        gcmSetWaitFlip(g_ctx);
+        rsx_bind_render_target(g_cur_buf);
+        g_need_wait_flip = 0;
+    }
     u32 wait_loops = 0;
     if (!g_first_flip) {
-        while (gcmGetFlipStatus() != 0 && wait_loops < 500u) {
-            usleep(200);
+        while (gcmGetFlipStatus() != 0 && wait_loops < 1000u) {
+            usleep(100);
             wait_loops++;
         }
     }
@@ -1337,7 +1358,7 @@ static void rsx_on_present(void) {
     gcmResetFlipStatus();
     s32 frc = gcmSetFlip(g_ctx, g_cur_buf);
     rsxFlushBuffer(g_ctx);
-    gcmSetWaitFlip(g_ctx);
+    g_need_wait_flip = 1;
     g_diag_flip_us += (rsx_now_us() - flip_t0);
 
     if (g_frame_count < 3u) {
@@ -1366,7 +1387,7 @@ static void rsx_on_present(void) {
                       (unsigned)g_frame_count);
         }
     }
-    if (g_f_draws_3d > 0u && (g_f_logged_3d_sample || (g_frame_count % 60u) == 0u)) {
+    if (g_f_draws_3d > 0u && (g_f_logged_3d_sample || (g_frame_count % 600u) == 0u)) {
         igi2_logf("DIAG_3D_SUM", "f=%u draws_3d=%u draws_2d=%u st1=%u notex=%u tris=%u nan=%u neg_w=%u oob_idx=%u",
                   (unsigned)g_frame_count, (unsigned)g_f_draws_3d, (unsigned)g_f_draws_2d,
                   (unsigned)g_f_st1_draws, (unsigned)g_f_notex_draws,
@@ -1394,7 +1415,6 @@ static void rsx_on_present(void) {
     g_frame_draws = 0u;
 
     g_cur_buf = (u8)((g_cur_buf + 1u) % RSX_NUM_BUFS);
-    rsx_bind_render_target(g_cur_buf);
     g_vring_cursor = 0;
     g_frame_count++;
     rsx_pump_deferred_frees();

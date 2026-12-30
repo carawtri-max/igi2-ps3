@@ -56,6 +56,7 @@ static void mss_log(const char *msg) {
 #ifdef __lv2ppu__
 #include <sys/mutex.h>
 static sys_mutex_t g_mss_mtx = 0;
+static sys_mutex_t g_mss_io_mtx = 0;
 static volatile int g_mss_mtx_ready = 0;
 static volatile int g_mss_mtx_init_lock = 0;
 static void mss_mtx_init(void) {
@@ -66,6 +67,7 @@ static void mss_mtx_init(void) {
         attr.attr_protocol = SYS_MUTEX_PROTOCOL_FIFO;
         attr.attr_recursive = SYS_MUTEX_ATTR_NOT_RECURSIVE;
         if (sysMutexCreate(&g_mss_mtx, &attr) == 0) {
+            (void)sysMutexCreate(&g_mss_io_mtx, &attr);
             __sync_synchronize();
             g_mss_mtx_ready = 1;
         }
@@ -79,15 +81,39 @@ static inline void mss_lock(void) {
 static inline void mss_unlock(void) {
     if (g_mss_mtx_ready) sysMutexUnlock(g_mss_mtx);
 }
+static inline void mss_io_lock(void) {
+    if (!g_mss_mtx_ready) mss_mtx_init();
+    if (g_mss_mtx_ready && g_mss_io_mtx) sysMutexLock(g_mss_io_mtx, 0);
+}
+static inline void mss_io_unlock(void) {
+    if (g_mss_mtx_ready && g_mss_io_mtx) sysMutexUnlock(g_mss_io_mtx);
+}
 #else
 static volatile int g_mss_spin = 0;
+static volatile int g_mss_io_spin = 0;
 static inline void mss_lock(void) {
     while (__sync_lock_test_and_set(&g_mss_spin, 1)) {}
 }
 static inline void mss_unlock(void) {
     __sync_lock_release(&g_mss_spin);
 }
+static inline void mss_io_lock(void) {
+    while (__sync_lock_test_and_set(&g_mss_io_spin, 1)) {}
+}
+static inline void mss_io_unlock(void) {
+    __sync_lock_release(&g_mss_io_spin);
+}
 #endif
+static inline void mss_safe_fclose_locked(FILE **p_fp) {
+    FILE *old = *p_fp;
+    if (!old) return;
+    *p_fp = NULL;
+    mss_unlock();
+    mss_io_lock();
+    fclose(old);
+    mss_io_unlock();
+    mss_lock();
+}
 
 /* Miles Sound System (mss32.dll) status & format constants */
 #define MSS_SMP_FREE       1u
@@ -211,8 +237,7 @@ static void voice_free_host_pcm(MssVoice *v) {
         v->mp3_st = NULL;
     }
     if (v->disk_fp) {
-        fclose(v->disk_fp);
-        v->disk_fp = NULL;
+        mss_safe_fclose_locked(&v->disk_fp);
     }
 }
 
@@ -384,8 +409,20 @@ static int mp3_decode_next_frame(MssMp3State *st, FILE *fp, uint32_t file_base, 
             if (want > rem) want = rem;
             uint32_t got = 0u;
             if (fp) {
-                fseek(fp, (long)(file_base + st->src_pos), SEEK_SET);
-                got = (uint32_t)fread(st->in_buf + st->in_valid, 1, want, fp);
+                long seek_pos = (long)(file_base + st->src_pos);
+                uint8_t io_tmp[MSS_MP3_INBUF];
+                if (want > sizeof(io_tmp)) want = (uint32_t)sizeof(io_tmp);
+                mss_unlock();
+                mss_io_lock();
+                fseek(fp, seek_pos, SEEK_SET);
+                got = (uint32_t)fread(io_tmp, 1, want, fp);
+                mss_io_unlock();
+                mss_lock();
+                if (got > 0u && st->in_valid + got <= MSS_MP3_INBUF) {
+                    memcpy(st->in_buf + st->in_valid, io_tmp, got);
+                } else {
+                    got = 0u;
+                }
             } else if (guest_va) {
                 for (uint32_t k = 0u; k < want; k++) {
                     st->in_buf[st->in_valid + k] = guest_mem_audio_rd8(guest_va + st->src_pos + k);
@@ -933,8 +970,17 @@ static int stream_read_sample(MssStream *s, uint32_t byte_off, uint32_t stride, 
     if (byte_off + stride > s->data_size) return 0;
     uint32_t abs_off = s->data_offset + byte_off;
     if (abs_off < s->buf_file_off || (abs_off + stride) > (s->buf_file_off + s->buf_valid)) {
-        fseek(s->fp, (long)abs_off, SEEK_SET);
-        size_t got = fread(s->buf, 1, sizeof(s->buf), s->fp);
+        FILE *fp = s->fp;
+        if (!fp) return 0;
+        uint8_t io_tmp[sizeof(s->buf)];
+        mss_unlock();
+        mss_io_lock();
+        fseek(fp, (long)abs_off, SEEK_SET);
+        size_t got = fread(io_tmp, 1, sizeof(io_tmp), fp);
+        mss_io_unlock();
+        mss_lock();
+        if (!s->used || s->fp != fp) return 0;
+        memcpy(s->buf, io_tmp, got);
         s->buf_file_off = abs_off;
         s->buf_valid    = (uint32_t)got;
         if (s->buf_valid < stride) return 0;
@@ -1152,6 +1198,8 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
             out_lr[f * 2u + 1] += sr * mss_music_gain(s->vol_r);
             s->pos_frames += step;
         }
+        mss_unlock();
+        mss_lock();
     }
 
     static uint32_t s_live_ticks = 0u;
@@ -1231,8 +1279,8 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
             voice_free_host_pcm(&g_v3d[i]);
         }
         for (int i = 0; i < MSS_MAX_STREAMS; i++) {
+            if (g_streams[i].fp) mss_safe_fclose_locked(&g_streams[i].fp);
             stream_free_mp3(&g_streams[i]);
-            if (g_streams[i].fp) fclose(g_streams[i].fp);
         }
         memset(g_v2d, 0, sizeof(g_v2d));
         memset(g_v3d, 0, sizeof(g_v3d));
@@ -1260,8 +1308,8 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
             voice_free_host_pcm(&g_v3d[i]);
         }
         for (int i = 0; i < MSS_MAX_STREAMS; i++) {
+            if (g_streams[i].fp) mss_safe_fclose_locked(&g_streams[i].fp);
             stream_free_mp3(&g_streams[i]);
-            if (g_streams[i].fp) { fclose(g_streams[i].fp); g_streams[i].fp = NULL; }
         }
         mss_unlock();
         for (int i = 0; i < n_unpin; i++) guest_mem_unpin_range(unpin_va[i], unpin_len[i]);
@@ -1839,12 +1887,15 @@ int mss32_dispatch(const char *name, uint32_t *io_esp, uint32_t *out_eax) {
                       (unsigned)g_streams[slot].channels, (unsigned)g_streams[slot].data_size);
         }
     } else if (!strcmp(name, "_AIL_close_stream@4")) {
-        FILE *old_fp = NULL;
         mss_lock();
         MssStream *s = get_stream(a[0]);
-        if (s) { s->status = MSS_SMP_STOPPED; stream_free_mp3(s); old_fp = s->fp; s->fp = NULL; s->used = 0; }
+        if (s) {
+            s->status = MSS_SMP_STOPPED;
+            if (s->fp) mss_safe_fclose_locked(&s->fp);
+            stream_free_mp3(s);
+            s->used = 0;
+        }
         mss_unlock();
-        if (old_fp) fclose(old_fp);
     } else if (!strcmp(name, "_AIL_start_stream@4")) {
         mss_lock();
         MssStream *s = get_stream(a[0]);

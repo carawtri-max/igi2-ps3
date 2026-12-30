@@ -1,0 +1,126 @@
+name: CI Matrix (CMake + Premake + Conan + Audit)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: igi2-ci-matrix-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cmake-x86:
+    name: cmake / ${{ matrix.compiler }} / ${{ matrix.build_type }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+        build_type: [Debug, Release]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (${{ matrix.compiler }} ${{ matrix.build_type }})
+        run: |
+          WERROR="ON"
+          if [ "${{ matrix.compiler }}" = "clang" ]; then
+            WERROR="OFF"
+          fi
+          cmake -S . -B build-cmake \
+            -DCMAKE_C_COMPILER=${{ matrix.compiler }} \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DIGI2_HOST_CHECK=ON \
+            -DIGI2_WERROR=$WERROR
+
+      - name: Build igi2_core_host
+        run: cmake --build build-cmake -j$(nproc)
+
+  premake-x86:
+    name: premake / x86_64 / ${{ matrix.config }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [debug_x86_64, release_x86_64]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Premake5
+        run: |
+          curl -fsSL "https://github.com/premake/premake-core/releases/download/v5.0.0-beta2/premake-5.0.0-beta2-linux.tar.gz" -o premake5.tar.gz
+          tar -xzf premake5.tar.gz
+          chmod +x premake5
+
+      - name: Generate Makefiles & Build (${{ matrix.config }})
+        run: |
+          ./premake5 gmake2
+          make -C build-premake config=${{ matrix.config }} -j$(nproc)
+
+  conan-cmake:
+    name: conan + cmake / x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Conan 2
+        run: python3 -m pip install --quiet conan
+
+      - name: Configure with Conan + CMake
+        run: |
+          conan profile detect --force
+          conan install . --build=missing -s build_type=Release
+          cmake -S . -B build/Release \
+            -DCMAKE_TOOLCHAIN_FILE=build/Release/generators/conan_toolchain.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DIGI2_HOST_CHECK=ON \
+            -DIGI2_WERROR=ON
+
+      - name: Build igi2_core_host
+        run: cmake --build build/Release -j$(nproc)
+
+  ps3-audit:
+    name: ps3 / shaders + HLE + config audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate JSON, YAML, Shaders & HLE Symbols
+        run: |
+          python3 - << 'PY'
+          import json, os, re, sys
+
+          # 1. Validate CMakePresets.json
+          json.load(open("CMakePresets.json"))
+          print("[AUDIT] CMakePresets.json valid")
+
+          # 2. Validate required PS3 shader & core files
+          for path in [
+              "shaders/igi2_vp.vcg",
+              "shaders/igi2_fp.fcg",
+              "platform/ps3/ps3_rsx.c",
+              "platform/ps3/ps3_input_audio.c",
+              "runtime/src/recomp_rt.c",
+              "runtime/src/guest_mem.c",
+              "shim/src/d3d8.c",
+              "shim/src/dinput8.c",
+              "shim/src/mss32.c",
+              "shim/src/win32_stubs.c",
+          ]:
+              assert os.path.isfile(path), f"Missing required file: {path}"
+          print("[AUDIT] All required PS3 source and shader files present")
+
+          # 3. Cross-check HLE trampoline list in build-ps3.yml vs recomp_rt.c
+          wf = open(".github/workflows/build-ps3.yml").read()
+          rt = open("runtime/src/recomp_rt.c").read()
+          m = re.search(r"f\|w\)_0\*\(([0-9A-Fa-f|]+)\)", wf)
+          assert m, "HLE regex not found in build-ps3.yml"
+          addrs = m.group(1).split("|")
+          missing = [a for a in addrs if f"00{a.upper()}" not in rt and f"00{a.lower()}" not in rt]
+          assert not missing, f"HLE addresses in build-ps3.yml missing from recomp_rt.c: {missing}"
+          print(f"[AUDIT] All {len(addrs)} HLE trampoline addresses verified in recomp_rt.c")
+          PY

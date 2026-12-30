@@ -2441,8 +2441,8 @@ static int32_t find_vb(uint32_t obj) {
     return -1;
 }
 static int32_t find_ib(uint32_t obj) {
-    if (obj >= 0x00400000u && RD32(obj + 8u) == D3D8_OBJ_MAGIC) {
-        int32_t id = (int32_t)RD32(obj + 4u);
+    if (obj >= 0x00400000u && d3d8_fast_rd32(obj + 8u) == D3D8_OBJ_MAGIC) {
+        int32_t id = (int32_t)d3d8_fast_rd32(obj + 4u);
         if (id >= 0 && id < D3D8_MAX_IBS && g_ibs[id].used && g_ibs[id].guest_obj == obj) return id;
     }
     for (int32_t i = 0; i < D3D8_MAX_IBS; i++)
@@ -2450,8 +2450,8 @@ static int32_t find_ib(uint32_t obj) {
     return -1;
 }
 static int32_t find_tex(uint32_t obj) {
-    if (obj >= 0x00400000u && RD32(obj + 8u) == D3D8_OBJ_MAGIC) {
-        int32_t id = (int32_t)RD32(obj + 4u);
+    if (obj >= 0x00400000u && d3d8_fast_rd32(obj + 8u) == D3D8_OBJ_MAGIC) {
+        int32_t id = (int32_t)d3d8_fast_rd32(obj + 4u);
         if (id >= 0 && id < D3D8_MAX_TEXTURES && g_texs[id].used && g_texs[id].guest_obj == obj) return id;
     }
     for (int32_t i = 0; i < D3D8_MAX_TEXTURES; i++)
@@ -2459,8 +2459,8 @@ static int32_t find_tex(uint32_t obj) {
     return -1;
 }
 static int32_t find_surf(uint32_t obj) {
-    if (obj >= 0x00400000u && RD32(obj + 8u) == D3D8_OBJ_MAGIC) {
-        int32_t id = (int32_t)RD32(obj + 4u);
+    if (obj >= 0x00400000u && d3d8_fast_rd32(obj + 8u) == D3D8_OBJ_MAGIC) {
+        int32_t id = (int32_t)d3d8_fast_rd32(obj + 4u);
         if (id >= 0 && id < D3D8_MAX_SURFACES && g_surfs[id].used && g_surfs[id].guest_obj == obj) return id;
     }
     for (int32_t i = 0; i < D3D8_MAX_SURFACES; i++)

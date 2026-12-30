@@ -5,6 +5,10 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+concurrency:
+  group: igi2-ps3-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -939,7 +943,7 @@ jobs:
             -DCMAKE_C_COMPILER="$PS3DEV/ppu/bin/ppu-gcc" \
             -DCMAKE_SYSTEM_NAME=Generic \
             -DPREBUILT_RECOMP_LIB="$PWD/recomp_cache/libigi2_recomp.a"
-          cmake --build build -j4
+          cmake --build build -j$(nproc)
           "$PS3DEV/ppu/bin/ppu-size" build/igi2.elf
           python3 - << 'PYHLE'
           import os, re, struct, subprocess, sys

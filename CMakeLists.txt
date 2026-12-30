@@ -4,8 +4,34 @@ project(igi2_ps3 C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
+option(IGI2_HOST_CHECK "Build portable runtime/shim core library on host x86/x64 for CI verification" OFF)
+option(IGI2_WERROR "Treat compiler warnings as errors in host check build" ON)
+
 set(PREBUILT_RECOMP_LIB "" CACHE FILEPATH "Path to prebuilt libigi2_recomp.a")
 
+if(IGI2_HOST_CHECK OR NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
+    # Host x86/x64 static library target (reVC/re3-style CMake + Conan + Premake CI check)
+    add_library(igi2_core_host STATIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/recomp_rt.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/guest_mem.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shim/src/d3d8.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shim/src/dinput8.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shim/src/mss32.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shim/src/win32_stubs.c"
+    )
+    target_include_directories(igi2_core_host PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include"
+    )
+    target_compile_options(igi2_core_host PRIVATE
+        -Wall
+        -Wextra
+        $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+        $<$<BOOL:${IGI2_WERROR}>:-Werror>
+    )
+    return()
+endif()
+
+# Native PS3 Cell PPU build (ppu-gcc + PSL1GHT)
 file(GLOB RUNTIME_SRCS  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/*.c")
 file(GLOB SHIM_SRCS     "${CMAKE_CURRENT_SOURCE_DIR}/shim/src/*.c")
 file(GLOB PLATFORM_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/platform/ps3/*.c")

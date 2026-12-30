@@ -1,0 +1,42 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "ps3-release",
+      "displayName": "PS3 Cell PPU Release",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_SYSTEM_NAME": "Generic",
+        "CMAKE_C_COMPILER": "/opt/ps3dk-src/stage/ps3dev/ppu/bin/ppu-gcc",
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "x86-linux-gcc",
+      "displayName": "Host x86_64 Linux (GCC)",
+      "binaryDir": "${sourceDir}/build-x86-gcc",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "gcc",
+        "CMAKE_BUILD_TYPE": "Release",
+        "IGI2_HOST_CHECK": "ON",
+        "IGI2_WERROR": "ON"
+      }
+    },
+    {
+      "name": "x86-linux-clang",
+      "displayName": "Host x86_64 Linux (Clang)",
+      "binaryDir": "${sourceDir}/build-x86-clang",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_BUILD_TYPE": "Release",
+        "IGI2_HOST_CHECK": "ON",
+        "IGI2_WERROR": "OFF"
+      }
+    }
+  ]
+}
