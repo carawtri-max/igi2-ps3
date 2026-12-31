@@ -383,8 +383,8 @@ void ps3_poll_input(void) {
             int usb_kbm_present = (g_kb_cfg_done[0] || g_kb_cfg_done[1] || g_kb_cfg_done[2] || g_kb_cfg_done[3] ||
                                    g_mouse_conn_port[0] || g_mouse_conn_port[1] || g_mouse_conn_port[2] || g_mouse_conn_port[3]);
             if (usb_recent) s_ds3_btn_takeover = 0;
-            /* v86: Only explicit non-R2 DS3 button wakes R2 fire when USB KBM is connected */
-            if (btns != 0u) s_ds3_btn_takeover = 1;
+            /* v87: Any DS3 button, stick move, or fresh armed R2 press wakes DS3 cleanly */
+            if (!usb_recent && (btns != 0u || sticks_moved)) s_ds3_btn_takeover = 1;
 
             if (!pd->BTN_R2) {
                 if (s_ds3_r2_rel_ms == 0u) s_ds3_r2_rel_ms = now_ms ? now_ms : 1u;
@@ -393,7 +393,8 @@ void ps3_poll_input(void) {
                 s_ds3_r2_rel_ms = 0u;
                 if (usb_recent) {
                     s_ds3_r2_armed = 0;
-                } else if (s_ds3_r2_armed && (!usb_kbm_present || s_ds3_btn_takeover)) {
+                } else if (s_ds3_r2_armed) {
+                    s_ds3_btn_takeover = 1;
                     btns |= (1u << 7);
                 }
             }

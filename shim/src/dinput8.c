@@ -192,6 +192,15 @@ uint16_t dinput8_get_vk_state(uint32_t vk) {
         case 0x37u: down = g_keys_eff[0x08] != 0u; break; /* v83: '7' -> DIK_7 */
         case 0x38u: down = g_keys_eff[0x09] != 0u; break; /* v83: '8' -> DIK_8 */
         case 0x39u: down = g_keys_eff[0x0A] != 0u; break; /* v83: '9' -> DIK_9 */
+        case 0x41u: down = g_keys_eff[0x1E] != 0u; break; /* 'A' */
+        case 0x43u: down = g_keys_eff[0x2E] != 0u; break; /* 'C' */
+        case 0x44u: down = g_keys_eff[0x20] != 0u; break; /* 'D' */
+        case 0x45u: down = g_keys_eff[0x12] != 0u; break; /* 'E' */
+        case 0x47u: down = g_keys_eff[0x22] != 0u; break; /* 'G' */
+        case 0x4Du: down = g_keys_eff[0x32] != 0u; break; /* 'M' */
+        case 0x52u: down = g_keys_eff[0x13] != 0u; break; /* 'R' */
+        case 0x53u: down = g_keys_eff[0x1F] != 0u; break; /* 'S' */
+        case 0x57u: down = g_keys_eff[0x11] != 0u; break; /* 'W' */
         case 0xA0u: down = g_keys_eff[0x2A] != 0u; break; /* VK_LSHIFT */
         case 0xA1u: down = g_keys_eff[0x36] != 0u; break; /* VK_RSHIFT */
         case 0xA2u: down = g_keys_eff[0x1D] != 0u; break; /* VK_LCONTROL */
@@ -266,7 +275,9 @@ void dinput8_update_ds3(float lx, float ly, float rx, float ry, uint32_t buttons
     ds3_sync_key(DIK_D,      lx >  dead);
     ds3_sync_key(DIK_SPACE,  (buttons & DS3_CROSS)    != 0u);
     ds3_sync_key(DIK_C,      (buttons & DS3_CIRCLE)   != 0u);
+    /* v87: Square -> both DIK_E (WASD Action) & DIK_RSHIFT (Default IGI2 PC Open Gate/Use) */
     ds3_sync_key(DIK_E,      (buttons & DS3_SQUARE)   != 0u);
+    ds3_sync_key(DIK_RSHIFT, (buttons & DS3_SQUARE)   != 0u);
     ds3_sync_key(DIK_R,      (buttons & DS3_TRIANGLE) != 0u);
     ds3_sync_key(DIK_LSHIFT, (buttons & DS3_L3)       != 0u);
     ds3_sync_key(DIK_G,      (buttons & DS3_R1)       != 0u);
