@@ -703,7 +703,7 @@ static void rsx_on_init(uint32_t width, uint32_t height) {
     rsx_bind_render_target(g_cur_buf);
     gcmResetFlipStatus();
     g_rsx_ready = 1;
-    igi2_logf("RSX", "Initialized 1280x720 TripleBuf RSX backend (v88 EngineFireDesyncFix + RadixSort-HLE + DS3-SQ)");
+    igi2_logf("RSX", "Initialized 1280x720 TripleBuf RSX backend (v89 KDTree-5BA0A0-HLE + RadixSort-HLE + FireFix)");
 }
 
 /* v84: Defer gcmSetWaitFlip + RT bind until first clear/draw of next frame so PPU

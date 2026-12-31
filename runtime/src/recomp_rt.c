@@ -1098,6 +1098,7 @@ static void hle_0055FB50(Ctx *c);
 static void hle_0057D700(Ctx *c);
 static void hle_005E3390(Ctx *c);
 static void hle_005E31F0(Ctx *c);
+static void hle_005BA0A0(Ctx *c);
 
 /* v84: 1024 sets x 2 ways = 16KB exact (same L1D footprint, kills direct-mapped conflict misses!) */
 #define ICALL_CACHE_SETS 1024u
@@ -1175,6 +1176,7 @@ static inline int rt_try_hle_dispatch(Ctx *c, uint32_t target) {
         case 0x0057D700u: hle_0057D700(c); break;
         case 0x005E3390u: hle_005E3390(c); break;
         case 0x005E31F0u: hle_005E31F0(c); break;
+        case 0x005BA0A0u: hle_005BA0A0(c); break;
         default:
             if (psp >= 0) prof_pop(psp);
             return 0;
@@ -8915,7 +8917,254 @@ uint64_t igi2_hle_fast_005E31F0(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax
     return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
 }
 
-__attribute__((used)) void * const g_igi2_hle_trampolines[80] = {
+
+/* v89: Native C HLE for 0x005BA0A0 (2D KD-Tree Object/Prop Query Traversal)
+ * Real PS3 v86 [PROF] #4 showed 0x005BA0A0 eating 15.9ms self/frame (35 calls/f)! */
+typedef struct KDFrame5BA0A0 {
+    uint32_t node;
+    float    b[4];
+    int32_t  depth;
+} KDFrame5BA0A0;
+
+static inline uint32_t f32_to_u32_5ba(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u;
+}
+
+static inline int aabb_hit_5ba(float b0, float b1, float b2, float b3, double pad,
+                               float qx1, float qy1, float qx2, float qy2) {
+    return ((double)qx2 > (double)b1 - pad) &&
+           ((double)qx1 < (double)b0 + pad) &&
+           ((double)qy2 > (double)b3 - pad) &&
+           ((double)qy1 < (double)b2 + pad);
+}
+
+static void hle_005BA0A0(Ctx *c) {
+    uint32_t orig_esp  = c->r[4];
+    uint32_t saved_ebx = c->r[3];
+    uint32_t saved_ebp = c->r[5];
+    uint32_t saved_esi = c->r[6];
+    uint32_t saved_edi = c->r[7];
+
+    uint32_t ebx       = c->r[1]; /* ecx = root_node */
+    uint32_t obj       = rt_fast_rd32(orig_esp + 0x04u);
+    int32_t  depth     = (int32_t)rt_fast_rd32(orig_esp + 0x08u);
+    float    b[4];
+    b[1] = hle_rd_f32(orig_esp + 0x0Cu); /* [ebp+0x10] min_x */
+    b[3] = hle_rd_f32(orig_esp + 0x10u); /* [ebp+0x14] min_y */
+    b[0] = hle_rd_f32(orig_esp + 0x14u); /* [ebp+0x18] max_x */
+    b[2] = hle_rd_f32(orig_esp + 0x18u); /* [ebp+0x1C] max_y */
+    uint32_t query_ptr = rt_fast_rd32(orig_esp + 0x1Cu);
+
+    static uint32_t g_hle_5BA0A0_hits = 0u;
+    if (g_hle_5BA0A0_hits == 0u) {
+        igi2_logf("HLE", "0x005BA0A0 native C KD-tree traversal HLE active! (v89)");
+    }
+    g_hle_5BA0A0_hits++;
+
+    if (!ebx) {
+        c->r[3] = saved_ebx;
+        c->r[5] = saved_ebp;
+        c->r[6] = saved_esi;
+        c->r[7] = saved_edi;
+        c->r[4] = orig_esp + 4u;
+        return;
+    }
+
+    uint32_t q_inner  = rt_fast_rd32(query_ptr);
+    uint32_t q_pos_va = rt_fast_rd32(q_inner);
+    int32_t  q_cnt    = (int32_t)rt_fast_rd32(q_inner + 0x08u);
+    uint32_t q_items  = rt_fast_rd32(q_inner + 0x24u);
+
+    double ox_base = hle_rd_f64(obj + 0x290u);
+    double oy_base = hle_rd_f64(obj + 0x298u);
+    double oz_base = hle_rd_f64(obj + 0x2A0u);
+    float  ref_x   = (float)(hle_rd_f64(q_pos_va + 0x00u) - ox_base);
+    float  ref_y   = (float)(hle_rd_f64(q_pos_va + 0x08u) - oy_base);
+
+    float  qx1 = hle_rd_f32(query_ptr + 0x04u);
+    float  qy1 = hle_rd_f32(query_ptr + 0x08u);
+    float  qx2 = hle_rd_f32(query_ptr + 0x0Cu);
+    float  qy2 = hle_rd_f32(query_ptr + 0x10u);
+    double pad = (double)hle_rd_f32(obj + 0x5E8u) * hle_rd_f64(0x006A6B48u);
+
+    /* Allocate compact guest frame for local_query (0x28B) + up to 32 items (32 * 0x78 = 0xF00B) */
+    uint32_t item_bytes = (q_cnt > 0 && q_cnt <= 32) ? ((uint32_t)q_cnt * 0x78u) : 0u;
+    uint32_t frame_sz   = (0x100u + item_bytes + 15u) & ~15u;
+    uint32_t frame_va   = (orig_esp - frame_sz) & ~7u;
+    uint32_t lq_va      = frame_va + 0x40u;
+    uint32_t lq_items   = frame_va + 0x80u;
+    uint32_t call_sp    = frame_va + 0x10u;
+    int      lq_inited  = 0;
+
+    KDFrame5BA0A0 stk[256];
+    int32_t sp = 0;
+    int32_t hit_count = 0;
+    float d0 = 0.0f, d1 = 0.0f;
+
+enter_node:
+    {
+        uint32_t nd = rt_fast_rd32(ebx);
+        d0 = hle_rd_f32(nd + 0x00u) - ref_x;
+        d1 = hle_rd_f32(nd + 0x04u) - ref_y;
+        uint32_t axis = (uint32_t)depth & 1u;
+        float da = axis ? d1 : d0;
+        uint32_t side = (f32_to_u32_5ba(da) >> 31) & 1u;
+        uint32_t b_idx = side + (axis << 1);
+        float saved_b = b[b_idx];
+        uint32_t child = rt_fast_rd32(ebx + 0x10u + (side << 2));
+        b[b_idx] = hle_rd_f32(nd + (axis << 2));
+
+        while (child != 0u) {
+            if (!aabb_hit_5ba(b[0], b[1], b[2], b[3], pad, qx1, qy1, qx2, qy2)) {
+                break;
+            }
+            if (sp < 256) {
+                stk[sp].node     = ebx;
+                stk[sp].b[0]     = b[0];
+                stk[sp].b[1]     = b[1];
+                stk[sp].b[2]     = b[2];
+                stk[sp].b[3]     = b[3];
+                stk[sp].b[b_idx] = saved_b;
+                stk[sp].depth    = depth;
+                sp++;
+            }
+            depth++;
+            ebx = child;
+
+            nd = rt_fast_rd32(ebx);
+            d0 = hle_rd_f32(nd + 0x00u) - ref_x;
+            d1 = hle_rd_f32(nd + 0x04u) - ref_y;
+            axis = (uint32_t)depth & 1u;
+            da = axis ? d1 : d0;
+            side = (f32_to_u32_5ba(da) >> 31) & 1u;
+            b_idx = side + (axis << 1);
+            saved_b = b[b_idx];
+            b[b_idx] = hle_rd_f32(nd + (axis << 2));
+            child = rt_fast_rd32(ebx + 0x10u + (side << 2));
+        }
+        b[b_idx] = saved_b;
+    }
+
+visit_node:
+    {
+        uint32_t nd = rt_fast_rd32(ebx);
+        float px = hle_rd_f32(nd + 0x00u);
+        float py = hle_rd_f32(nd + 0x04u);
+        if (aabb_hit_5ba(px, px, py, py, pad, qx1, qy1, qx2, qy2)) {
+            if (!lq_inited) {
+                for (uint32_t k = 0; k < 10u; k++) {
+                    rt_fast_wr32(lq_va + k * 4u, rt_fast_rd32(q_inner + k * 4u));
+                }
+                rt_fast_wr32(lq_va + 0x1Cu, 0x20u);
+                rt_fast_wr32(lq_va + 0x24u, lq_items);
+                uint32_t n_dw = item_bytes >> 2;
+                for (uint32_t k = 0; k < n_dw; k++) {
+                    rt_fast_wr32(lq_items + k * 4u, rt_fast_rd32(q_items + k * 4u));
+                }
+                lq_inited = 1;
+            }
+            float pz = hle_rd_f32(nd + 0x08u);
+            hle_wr_f64(obj + 0x168u, (double)px + ox_base);
+            hle_wr_f64(obj + 0x170u, (double)py + oy_base);
+            hle_wr_f64(obj + 0x178u, (double)pz + oz_base);
+            for (uint32_t k = 0; k < 10u; k++) {
+                rt_fast_wr32(obj + 0x1BCu + k * 4u, rt_fast_rd32(nd + 0x0Cu + k * 4u));
+            }
+            rt_fast_wr32(obj + 0x234u, rt_fast_rd32(nd + 0x34u));
+            rt_fast_wr32(obj + 0x238u, rt_fast_rd32(nd + 0x38u));
+            rt_fast_wr32(obj + 0x23Cu, rt_fast_rd32(nd + 0x3Cu));
+
+            uint32_t type_id = (uint32_t)rt_fast_rd16(obj + 0x164u);
+            uint32_t fn = rt_fast_rd32(0x0839BD98u + (type_id << 2));
+            if (fn) {
+                rt_fast_wr32(call_sp + 0x00u, 0x005BA3F9u);
+                rt_fast_wr32(call_sp + 0x04u, obj + 0x140u);
+                rt_fast_wr32(call_sp + 0x08u, lq_va);
+                c->r[4] = call_sp;
+                hle_call_guest(c, fn);
+            }
+
+            q_inner = rt_fast_rd32(query_ptr);
+            q_cnt   = (int32_t)rt_fast_rd32(q_inner + 0x08u);
+            q_items = rt_fast_rd32(q_inner + 0x24u);
+            uint32_t cur_lq_items = rt_fast_rd32(lq_va + 0x24u);
+            for (int32_t i = 0; i < q_cnt; i++) {
+                uint32_t off = (uint32_t)i * 0x78u;
+                uint32_t it  = cur_lq_items + off;
+                if (rt_fast_rd32(it + 0x5Cu) != 0u && rt_fast_rd32(it) == (obj + 0x140u)) {
+                    uint32_t nd2 = rt_fast_rd32(ebx);
+                    hle_wr_f32(it + 0x20u, hle_rd_f32(it + 0x20u) + hle_rd_f32(nd2 + 0x00u));
+                    hle_wr_f32(it + 0x24u, hle_rd_f32(it + 0x24u) + hle_rd_f32(nd2 + 0x04u));
+                    hle_wr_f32(it + 0x28u, hle_rd_f32(it + 0x28u) + hle_rd_f32(nd2 + 0x08u));
+                    rt_fast_wr32(it, obj);
+                    uint32_t dst = q_items + off;
+                    for (uint32_t k = 0; k < 30u; k++) {
+                        rt_fast_wr32(dst + k * 4u, rt_fast_rd32(it + k * 4u));
+                    }
+                    hit_count++;
+                }
+            }
+            if (hit_count == q_cnt) {
+                goto done_5ba;
+            }
+            /* Refresh pad/q bounds in case callback updated them */
+            pad = (double)hle_rd_f32(obj + 0x5E8u) * hle_rd_f64(0x006A6B48u);
+        }
+
+        nd = rt_fast_rd32(ebx);
+        uint32_t axis = (uint32_t)depth & 1u;
+        float da = axis ? d1 : d0;
+        uint32_t other_side = (~(f32_to_u32_5ba(da) >> 31)) & 1u;
+        uint32_t other_child = rt_fast_rd32(ebx + 0x10u + (other_side << 2));
+        b[other_side + (axis << 1)] = hle_rd_f32(nd + (axis << 2));
+        if (other_child != 0u && aabb_hit_5ba(b[0], b[1], b[2], b[3], pad, qx1, qy1, qx2, qy2)) {
+            ebx = other_child;
+            depth++;
+            goto enter_node;
+        }
+
+        if (sp == 0) {
+            goto done_5ba;
+        }
+        sp--;
+        ebx   = stk[sp].node;
+        b[0]  = stk[sp].b[0];
+        b[1]  = stk[sp].b[1];
+        b[2]  = stk[sp].b[2];
+        b[3]  = stk[sp].b[3];
+        depth = stk[sp].depth;
+        nd    = rt_fast_rd32(ebx);
+        d0    = hle_rd_f32(nd + 0x00u) - ref_x;
+        d1    = hle_rd_f32(nd + 0x04u) - ref_y;
+        goto visit_node;
+    }
+
+done_5ba:
+    c->r[3] = saved_ebx;
+    c->r[5] = saved_ebp;
+    c->r[6] = saved_esi;
+    c->r[7] = saved_edi;
+    c->r[4] = orig_esp + 4u;
+}
+
+__attribute__((used, noinline))
+void igi2_hle_fn_005BA0A0(Ctx *c) {
+    int psp = g_prof_active ? prof_push(0x005BA0A0u, NULL) : -1;
+    hle_005BA0A0(c);
+    if (psp >= 0) prof_pop(psp);
+}
+__attribute__((used, noinline))
+uint64_t igi2_hle_fast_005BA0A0(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax) {
+    c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax;
+    int psp = g_prof_active ? prof_push(0x005BA0A0u, NULL) : -1;
+    hle_005BA0A0(c);
+    if (psp >= 0) prof_pop(psp);
+    return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+}
+
+__attribute__((used)) void * const g_igi2_hle_trampolines[82] = {
     (void *)(uintptr_t)igi2_hle_fn_00579490,
     (void *)(uintptr_t)igi2_hle_fast_00579490,
     (void *)(uintptr_t)igi2_hle_fn_0057A660,
@@ -8995,7 +9244,9 @@ __attribute__((used)) void * const g_igi2_hle_trampolines[80] = {
     (void *)(uintptr_t)igi2_hle_fn_005E3390,
     (void *)(uintptr_t)igi2_hle_fast_005E3390,
     (void *)(uintptr_t)igi2_hle_fn_005E31F0,
-    (void *)(uintptr_t)igi2_hle_fast_005E31F0
+    (void *)(uintptr_t)igi2_hle_fast_005E31F0,
+    (void *)(uintptr_t)igi2_hle_fn_005BA0A0,
+    (void *)(uintptr_t)igi2_hle_fast_005BA0A0
 };
 
 
