@@ -181,7 +181,7 @@ typedef struct ProfFrame {
 
 /* v58: Disable runtime profiler in release builds for zero branch overhead on hot loops */
 #ifndef IGI2_ENABLE_PROF
-#define IGI2_ENABLE_PROF 0 /* v83: release speed (zero per-call branch & HDD flush overhead) */
+#define IGI2_ENABLE_PROF 1 /* v85-prof: capture exact top-20 CPU hotspots eating 77ms/f */
 #endif
 
 #if IGI2_ENABLE_PROF
@@ -395,8 +395,8 @@ static void prof_on_present(void) {
         return;
     }
 
-    if (g_prof_reports < 5u && g_present_count > 120u &&
-        dt_ms >= 70u && dt_ms < 2000u &&
+    if (g_prof_reports < 5u && g_present_count > 300u &&
+        dt_ms >= 45u && dt_ms < 2000u &&
         (g_present_count - g_last_prof_present) >= 40u) {
         memset(g_prof_tab, 0, sizeof(g_prof_tab));
         g_prof_sp = 0;
