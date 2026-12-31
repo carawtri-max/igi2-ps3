@@ -220,9 +220,32 @@ void dinput8_on_present(void) {
     g_ms_frame_dy = 0;
     g_ms_frame_dz = 0;
     g_ms_frame_calls = 0u;
-    /* v86: Clear orphan click latch if button is no longer physically held */
+    /* v88: Kill IGI 2 engine mouse down_count[i] (0x00708988) desync causing permanent blind firing */
+    static uint8_t s_btn_up_frames[8] = { 0 };
+    static uint32_t s_fix_log = 0u;
+    int ms_ready = (g_inited && RD8(0x084B7230u) != 0u);
     for (int i = 0; i < 8; i++) {
-        if (!g_mouse_btn_eff[i]) g_mouse_btn_latch[i] = 0u;
+        if (!g_mouse_btn_eff[i]) {
+            g_mouse_btn_latch[i] = 0u;
+            if (s_btn_up_frames[i] < 255u) s_btn_up_frames[i]++;
+            if (ms_ready && s_btn_up_frames[i] >= 2u) {
+                uint32_t dc = RD32(0x00708988u + (uint32_t)i * 4u);
+                uint32_t bm = RD32(0x084B723Cu);
+                if (dc != 0u || (bm & (1u << i)) != 0u) {
+                    WR32(0x00708988u + (uint32_t)i * 4u, 0u);
+                    WR32(0x007089C4u + (uint32_t)i * 4u, 0u);
+                    WR8(0x007089B0u + (uint32_t)i, 0u);
+                    WR8(0x007089B8u + (uint32_t)i, 0u);
+                    WR32(0x084B723Cu, bm & ~(1u << i));
+                    if (s_fix_log < 12u) {
+                        s_fix_log++;
+                        igi2_logf("DI8_FIX", "Cleared stuck mouse btn%d (dc=%u bm=0x%X)", i, (unsigned)dc, (unsigned)bm);
+                    }
+                }
+            }
+        } else {
+            s_btn_up_frames[i] = 0u;
+        }
     }
 }
 
@@ -275,9 +298,21 @@ void dinput8_update_ds3(float lx, float ly, float rx, float ry, uint32_t buttons
     ds3_sync_key(DIK_D,      lx >  dead);
     ds3_sync_key(DIK_SPACE,  (buttons & DS3_CROSS)    != 0u);
     ds3_sync_key(DIK_C,      (buttons & DS3_CIRCLE)   != 0u);
-    /* v87: Square -> both DIK_E (WASD Action) & DIK_RSHIFT (Default IGI2 PC Open Gate/Use) */
-    ds3_sync_key(DIK_E,      (buttons & DS3_SQUARE)   != 0u);
-    ds3_sync_key(DIK_RSHIFT, (buttons & DS3_SQUARE)   != 0u);
+    /* v88: Square -> both DIK_E & DIK_RSHIFT (Activate) + diag log */
+    {
+        static uint8_t s_sq_prev = 0u;
+        static uint32_t s_sq_log = 0u;
+        uint8_t sq = (buttons & DS3_SQUARE) ? 1u : 0u;
+        if (sq != s_sq_prev) {
+            s_sq_prev = sq;
+            if (s_sq_log < 12u) {
+                s_sq_log++;
+                igi2_logf("DS3_SQ", "Square=%u (DIK_E+RSHIFT) ts=%u", (unsigned)sq, (unsigned)win32_peek_vclk_ms());
+            }
+        }
+        ds3_sync_key(DIK_E,      sq != 0u);
+        ds3_sync_key(DIK_RSHIFT, sq != 0u);
+    }
     ds3_sync_key(DIK_R,      (buttons & DS3_TRIANGLE) != 0u);
     ds3_sync_key(DIK_LSHIFT, (buttons & DS3_L3)       != 0u);
     ds3_sync_key(DIK_G,      (buttons & DS3_R1)       != 0u);
