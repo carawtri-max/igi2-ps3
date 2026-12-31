@@ -76,7 +76,7 @@ enum {
 #define DS3_RIGHT       (1u << 15)
 
 /* Buffered input ring */
-#define DI8_RING_CAP    128
+#define DI8_RING_CAP    512
 
 typedef struct {
     uint32_t dwOfs;
@@ -119,10 +119,13 @@ static uint32_t  g_ms_head = 0, g_ms_tail = 0;
 
 static uint32_t g_last_ts = 0u;
 static void ring_push(DI8Event *ring, uint32_t *head, uint32_t *tail, uint32_t ofs, uint32_t data) {
+    /* v86: Reserve 16 slots in g_ms_ring so fast mouse sweeps never evict LMB UP/DOWN events */
+    uint32_t used = (*head + DI8_RING_CAP - *tail) % DI8_RING_CAP;
+    if (ring == g_ms_ring && ofs < 12u && used >= (DI8_RING_CAP - 16u)) return;
     uint32_t next = (*head + 1u) % DI8_RING_CAP;
     if (next == *tail) *tail = (*tail + 1u) % DI8_RING_CAP;
     uint32_t ts = win32_peek_vclk_ms();
-    if ((int32_t)(ts - g_last_ts) <= 0) ts = g_last_ts + 1u;
+    if (ts < g_last_ts) ts = g_last_ts;
     g_last_ts = ts;
     ring[*head].dwOfs       = ofs;
     ring[*head].dwData      = data;
@@ -208,6 +211,10 @@ void dinput8_on_present(void) {
     g_ms_frame_dy = 0;
     g_ms_frame_dz = 0;
     g_ms_frame_calls = 0u;
+    /* v86: Clear orphan click latch if button is no longer physically held */
+    for (int i = 0; i < 8; i++) {
+        if (!g_mouse_btn_eff[i]) g_mouse_btn_latch[i] = 0u;
+    }
 }
 
 void dinput8_add_mouse_delta(int32_t dx, int32_t dy, int32_t dz) {
@@ -236,10 +243,9 @@ static void mouse_btn_sync(int btn_idx) {
 void dinput8_set_mouse_button(int btn_idx, int down) {
     if (btn_idx < 0 || btn_idx >= 8) return;
     uint8_t v = down ? 0x80u : 0x00u;
-    /* v78: Clear latch on release so fast clicks never leave button stuck down */
-    g_mouse_btn_latch[btn_idx] = down ? 0x80u : 0x00u;
     if (g_mouse_btn_hw[btn_idx] != v) {
         g_mouse_btn_hw[btn_idx] = v;
+        g_mouse_btn_latch[btn_idx] = v; /* v86: edge-only latch, cleared on release */
         mouse_btn_sync(btn_idx);
     }
 }
@@ -408,7 +414,7 @@ static uint32_t dispatch_dev(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
         case 5:  *out_pop = 12u; return DI_OK;
         case 6:  *out_pop = 12u; return DI_OK;
         case 7:  *out_pop = 4u;  if (id >= 0) g_devs[id].acquired = 1; return DI_OK;
-        case 8:  *out_pop = 4u;  if (id >= 0) g_devs[id].acquired = 0; return DI_OK;
+        case 8:  *out_pop = 4u;  if (id >= 0) { g_devs[id].acquired = 0; if (g_devs[id].kind == DI8_DEV_MOUSE) memset(g_mouse_btn_latch, 0, sizeof(g_mouse_btn_latch)); } return DI_OK;
         case 9: { /* GetDeviceState(cbData, lpvData) */
             *out_pop = 12u;
             if (id < 0 || !a2) return DIERR_INVALID;
@@ -469,7 +475,7 @@ static uint32_t dispatch_dev(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
             uint32_t *tail = is_ms ? &g_ms_tail : &g_kb_tail;
             uint32_t cur = *tail;
             while (cur != *head && count < max_out) {
-                if (!(a4 & DIGDD_PEEK) && a2 && is_ms &&
+                if (!(a4 & DIGDD_PEEK) && is_ms &&
                     ring[cur].dwOfs >= 12u && ring[cur].dwOfs < 20u && (ring[cur].dwData & 0x80u)) {
                     g_mouse_btn_latch[ring[cur].dwOfs - 12u] = 0u;
                 }

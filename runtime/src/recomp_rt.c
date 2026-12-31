@@ -1193,6 +1193,9 @@ uint64_t rt_call_indirect_ic(Ctx *c, uint32_t target, uint32_t esp, uint32_t ecx
         if (__builtin_expect(!g_prof_active && (target & 0xFFF00000u) == 0x7F100000u, 1)) {
             c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax;
             d3d8_com_dispatch(target, &c->r[4], &c->r[0]);
+            if (__builtin_expect((target & 0xFFF0FFFCu) == 0x7F10203Cu, 0)) {
+                prof_on_present();
+            }
             return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
         }
         /* v84: 2-way set-associative g_icall_cache BEFORE HLE switch */
@@ -2505,7 +2508,7 @@ static void hle_005BC940(Ctx *c) {
             hle_wr_f32(csp + 28u, f_hi);
             c->r[0] = rt_fast_rd32(obj + 0x280u); /* eax */
             c->r[4] = csp;
-            hle_call_guest(c, 0x005BB910u);
+            hle_005BB910(c);
         }
 
         r_idx = rt_fast_rd32(0x08624EA0u);
@@ -5541,7 +5544,7 @@ static void hle_005CD2D0(Ctx *c) {
         rt_fast_wr32(call_sp + 0u, 0x005CD2EBu);
         rt_fast_wr32(call_sp + 4u, ebp);
         c->r[4] = call_sp;
-        hle_call_guest(c, 0x0057D700u);
+        hle_0057D700(c);
     }
 
     uint32_t flag = (arg1 != 0u && rt_fast_rd32(arg1) != 0u) ? 1u : 0u;
@@ -5622,7 +5625,7 @@ static void hle_004F6280(Ctx *c) {
     rt_fast_wr32(sp + 0u, 0x004F62BCu);
     rt_fast_wr32(sp + 4u, edx);
     c->r[4] = sp;
-    hle_call_guest(c, 0x004EEF00u);
+    hle_004EEF00(c);
 
     if (g_hle_4F6280_hits == 0u)
         igi2_logf("HLE", "0x004F6280 native C actor input copy+dispatch active! (v36)");
@@ -6650,7 +6653,7 @@ static void hle_00564B30(Ctx *c) {
         c->r[1] = obj;
         c->r[5] = obj;
         c->r[4] = call_sp;
-        hle_call_guest(c, 0x00580AA0u);
+        hle_00580AA0(c);
         if (c->r[0] != 0u) {
             goto done_564b30;
         }
@@ -6810,7 +6813,7 @@ static void hle_00564B30(Ctx *c) {
         rt_fast_wr32(call_sp + 0x0Cu, obj);
         rt_fast_wr32(call_sp + 0x10u, (uint32_t)lod_idx);
         c->r[4] = call_sp;
-        hle_call_guest(c, 0x0055FB50u);
+        hle_0055FB50(c);
         vb_handle = c->r[0];
     }
 
@@ -8138,7 +8141,7 @@ static inline const float *hle_55fb50_get_bone(uint32_t bid, uint32_t bind_orig,
  * Outdoor actors <= 32 KB reuse previous frame's skinned VB via memcpy every 2nd frame;
  * high-poly first-person weapon/hands (> 32 KB) and indoor scenes stay 100% full-rate. */
 /* v84: 8 slots x 32 KB = 256 KB (fits inside Cell PPU 512 KB L2 cache, frees 768 KB LV2 RAM) */
-#define SKIN_CACHE_SLOTS 8u
+#define SKIN_CACHE_SLOTS 16u /* v86: 8 sets x 2 ways (stops enemy skin cache thrashing) */
 #define SKIN_CACHE_MAX_B 32768u
 typedef struct {
     uint32_t mesh_ptr;
@@ -8201,12 +8204,23 @@ static void hle_0055FB50(Ctx *c) {
         uint32_t cur_frame = g_present_frame_count; /* v73: always-on counter (fixes indoor pose freeze!) */
         uint8_t *cache_dst = (cur_frame != 0u && byte_len <= SKIN_CACHE_MAX_B)
                              ? hle_try_page_ptr(out_vb, byte_len) : NULL;
-        uint32_t slot_idx  = ((mesh_ptr >> 4) ^ (skel_ptr >> 4)) & (SKIN_CACHE_SLOTS - 1u);
-        SkinCacheSlot *sc  = &g_skin_slots[slot_idx];
+        uint32_t set_base  = (((mesh_ptr >> 4) ^ (skel_ptr >> 4)) & 7u) * 2u;
+        uint32_t slot_idx  = set_base;
+        SkinCacheSlot *s0  = &g_skin_slots[set_base];
+        SkinCacheSlot *s1  = &g_skin_slots[set_base + 1u];
+        SkinCacheSlot *sc  = s0;
+        if (s1->mesh_ptr == mesh_ptr && s1->skel_ptr == skel_ptr &&
+            s1->use_rigid == use_rigid && s1->nverts == nverts) {
+            slot_idx = set_base + 1u;
+            sc = s1;
+        } else if (!(s0->mesh_ptr == mesh_ptr && s0->skel_ptr == skel_ptr &&
+                     s0->use_rigid == use_rigid && s0->nverts == nverts)) {
+            if (s1->frame < s0->frame) { slot_idx = set_base + 1u; sc = s1; }
+        }
         if (cache_dst != NULL &&
             sc->mesh_ptr == mesh_ptr && sc->skel_ptr == skel_ptr &&
             sc->use_rigid == use_rigid && sc->nverts == nverts &&
-            (cur_frame - sc->frame) == 1u) {
+            (cur_frame - sc->frame) >= 1u && (cur_frame - sc->frame) <= 2u) {
             memcpy(cache_dst, g_skin_buf[slot_idx], byte_len);
             used_fast = 2u;
             if (g_skin_cache_hits == 0u) {
