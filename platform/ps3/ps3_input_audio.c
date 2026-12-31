@@ -322,7 +322,7 @@ void ps3_poll_input(void) {
     static float    s_ds3_base_lx = 0.0f, s_ds3_base_ly = 0.0f, s_ds3_base_rx = 0.0f, s_ds3_base_ry = 0.0f;
     static uint32_t s_usb_last_ms      = 0u;
     /* v86: Restore 1.5s USB cooldown so resting DS3 R2 never phantom-fires during USB KBM play */
-    int usb_recent = (s_usb_last_ms != 0u && (now_ms - s_usb_last_ms) < 1500u);
+    int usb_recent = (s_usb_last_ms != 0u && (now_ms - s_usb_last_ms) < 3000u);
 
     padInfo pinfo;
     if (poll_pad && ioPadGetInfo(&pinfo) == 0 && pinfo.status[0]) {
@@ -393,8 +393,8 @@ void ps3_poll_input(void) {
                 s_ds3_r2_rel_ms = 0u;
                 if (usb_recent) {
                     s_ds3_r2_armed = 0;
-                } else if (s_ds3_r2_armed) {
-                    s_ds3_btn_takeover = 1;
+                } else if (s_ds3_r2_armed && (!usb_kbm_present || s_ds3_btn_takeover)) {
+                    /* v90: Never let resting DS3 R2 alone wake DS3 when USB KBM is connected */
                     btns |= (1u << 7);
                 }
             }

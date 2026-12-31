@@ -228,7 +228,7 @@ void dinput8_on_present(void) {
         if (!g_mouse_btn_eff[i]) {
             g_mouse_btn_latch[i] = 0u;
             if (s_btn_up_frames[i] < 255u) s_btn_up_frames[i]++;
-            if (ms_ready && s_btn_up_frames[i] >= 2u) {
+            if (ms_ready && s_btn_up_frames[i] >= 1u) {
                 uint32_t dc = RD32(0x00708988u + (uint32_t)i * 4u);
                 uint32_t bm = RD32(0x084B723Cu);
                 if (dc != 0u || (bm & (1u << i)) != 0u) {
@@ -500,9 +500,21 @@ static uint32_t dispatch_dev(uint32_t slot, uint32_t esp, uint32_t *out_pop) {
                     WR32(a2 + 4u, (uint32_t)g_ms_frame_dy);
                     WR32(a2 + 8u, (uint32_t)g_ms_frame_dz);
                     uint32_t nb = (a1 >= 20u) ? 8u : 4u;
+                    int ms_eng_ready = (g_inited && RD8(0x084B7230u) != 0u);
                     for (uint32_t i = 0; i < nb; i++) {
-                        WR8(a2 + 12u + i, g_mouse_btn_eff[i] | g_mouse_btn_latch[i]);
+                        uint8_t bv = g_mouse_btn_eff[i] | g_mouse_btn_latch[i];
+                        WR8(a2 + 12u + i, bv);
                         g_mouse_btn_latch[i] = 0u;
+                        /* v90: Zero engine down_count/bitmask immediately if physical+engine btn are both UP */
+                        if (ms_eng_ready && bv == 0u && RD8(0x007089B8u + i) == 0u && RD8(0x007089B0u + i) == 0u) {
+                            uint32_t dc = RD32(0x00708988u + i * 4u);
+                            uint32_t bm = RD32(0x084B723Cu);
+                            if (dc != 0u || (bm & (1u << i)) != 0u) {
+                                WR32(0x00708988u + i * 4u, 0u);
+                                WR32(0x007089C4u + i * 4u, 0u);
+                                WR32(0x084B723Cu, bm & ~(1u << i));
+                            }
+                        }
                     }
                 }
             } else {
