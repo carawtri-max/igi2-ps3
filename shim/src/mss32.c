@@ -1237,9 +1237,12 @@ void mss32_mix_block(float *out_lr, uint32_t frames) {
     s_live_ticks++;
     if (s_live_ticks >= 375u) { /* ~2s at 48kHz / 256 samples */
         if (s_mus_active || s_live_streams > 0) {
-            igi2_logf("MSS_LIVE", "playing va=0x%08X len=%u mp3=%d vol=%.2f mus_peak=%.4f mix_peak=%.4f strm=%d",
+            extern volatile uint32_t g_last_hle_va;
+            extern volatile uint32_t g_last_icall_va;
+            igi2_logf("MSS_LIVE", "playing va=0x%08X len=%u mp3=%d vol=%.2f mus_peak=%.4f mix_peak=%.4f strm=%d hle=0x%08X ic=0x%08X",
                       (unsigned)s_mus_va, (unsigned)s_mus_len, s_mus_mp3,
-                      (double)s_mus_vol, (double)s_live_mus_peak, (double)s_live_peak, s_live_streams);
+                      (double)s_mus_vol, (double)s_live_mus_peak, (double)s_live_peak, s_live_streams,
+                      (unsigned)g_last_hle_va, (unsigned)g_last_icall_va);
         }
         s_live_ticks = 0u;
         s_live_peak = 0.0f;

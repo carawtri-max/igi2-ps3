@@ -24,8 +24,12 @@ static int log_tag_urgent(const char *tag) {
            (tag[0] == 'M' && tag[1] == 'S' && tag[2] == 'G') || /* v83: MSGBOX only (MSS buffered) */
            (tag[0] == 'N' && tag[1] == 'O') || /* NORETURN */
            (tag[0] == 'B' && tag[1] == 'O') || /* BOOT */
+           (tag[0] == 'H' && tag[1] == 'L') || /* v92: HLE one-time init flush */
            (tag[0] == 'P' && tag[1] == 'R'); /* PROF (v74: PERF buffered) */
 }
+
+volatile uint32_t g_last_hle_va   = 0u;
+volatile uint32_t g_last_icall_va = 0u;
 
 void igi2_logf(const char *tag, const char *fmt, ...) {
     if (!g_log_fp) {
@@ -1179,10 +1183,10 @@ static inline int rt_try_hle_dispatch(Ctx *c, uint32_t target) {
         case 0x0057D700u: hle_0057D700(c); break;
         case 0x005E3390u: hle_005E3390(c); break;
         case 0x005E31F0u: hle_005E31F0(c); break;
-        case 0x005BA0A0u: hle_005BA0A0(c); break;
-        case 0x005BA5A0u: hle_005BA5A0(c); break;
-        case 0x00581BA0u: hle_00581BA0(c); break;
-        case 0x00550610u: hle_00550610(c); break;
+        case 0x005BA0A0u: g_last_hle_va = 0x005BA0A0u; hle_005BA0A0(c); break;
+        case 0x005BA5A0u: g_last_hle_va = 0x005BA5A0u; hle_005BA5A0(c); break;
+        case 0x00581BA0u: g_last_hle_va = 0x00581BA0u; hle_00581BA0(c); break;
+        case 0x00550610u: g_last_hle_va = 0x00550610u; hle_00550610(c); break;
         default:
             if (psp >= 0) prof_pop(psp);
             return 0;
@@ -2156,6 +2160,10 @@ static void hle_005BAD60(Ctx *c) {
     }
     g_hle_5BAD60_hits++;
 
+    c->r[3] = saved_ebx;
+    c->r[5] = saved_ebp;
+    c->r[3] = saved_ebx;
+    c->r[5] = saved_ebp;
     c->r[3] = saved_ebx;
     c->r[5] = saved_ebp;
     c->r[6] = saved_esi;
@@ -8995,8 +9003,10 @@ static void hle_005BA0A0(Ctx *c) {
     float  qy2 = hle_rd_f32(query_ptr + 0x10u);
     double pad = (double)hle_rd_f32(obj + 0x5E8u) * hle_rd_f64(0x006A6B48u);
 
-    /* Allocate compact guest frame for local_query (0x28B) + up to 32 items (32 * 0x78 = 0xF00B) */
-    uint32_t item_bytes = (q_cnt > 0 && q_cnt <= 32) ? ((uint32_t)q_cnt * 0x78u) : 0u;
+    /* v92: Support up to 256 items (matches x86 0x7884 stack frame) */
+    g_last_hle_va = 0x005BA0A0u;
+    uint32_t clamped_cnt = (q_cnt > 0) ? ((q_cnt <= 256) ? (uint32_t)q_cnt : 256u) : 0u;
+    uint32_t item_bytes = clamped_cnt * 0x78u;
     uint32_t frame_sz   = (0x100u + item_bytes + 15u) & ~15u;
     uint32_t frame_va   = (orig_esp - frame_sz) & ~7u;
     uint32_t lq_va      = frame_va + 0x40u;
@@ -9007,9 +9017,11 @@ static void hle_005BA0A0(Ctx *c) {
     KDFrame5BA0A0 stk[256];
     int32_t sp = 0;
     int32_t hit_count = 0;
+    uint32_t max_iter = 65536u;
     float d0 = 0.0f, d1 = 0.0f;
 
 enter_node:
+    if (max_iter-- == 0u) goto done_5ba;
     {
         uint32_t nd = rt_fast_rd32(ebx);
         d0 = hle_rd_f32(nd + 0x00u) - ref_x;
@@ -9054,6 +9066,7 @@ enter_node:
     }
 
 visit_node:
+    if (max_iter-- == 0u) goto done_5ba;
     {
         uint32_t nd = rt_fast_rd32(ebx);
         float px = hle_rd_f32(nd + 0x00u);
@@ -9245,20 +9258,25 @@ static void hle_005BA5A0(Ctx *c) {
 
     uint32_t p0_va = rt_fast_rd32(query + 0x00u);
     uint32_t p1_va = rt_fast_rd32(query + 0x04u);
-    float qx0 = (float)(hle_rd_f64(p0_va + 0x00u) - ox_base);
-    float qz0 = (float)(hle_rd_f64(p0_va + 0x08u) - oy_base);
+    g_last_hle_va = 0x005BA5A0u;
+    float orig_qx0 = (float)(hle_rd_f64(p0_va + 0x00u) - ox_base);
+    float orig_qz0 = (float)(hle_rd_f64(p0_va + 0x08u) - oy_base);
+    float qx0 = orig_qx0;
+    float qz0 = orig_qz0;
     float qx1 = (float)(hle_rd_f64(p1_va + 0x00u) - ox_base);
     float qz1 = (float)(hle_rd_f64(p1_va + 0x08u) - oy_base);
     float pad = hle_rd_f32(obj + 0x5E8u) * hle_rd_f32(0x006A6CB0u);
 
     KDFrame5BA0A0 stk[256];
     int32_t sp = 0;
+    uint32_t max_iter = 65536u;
     uint32_t call_sp = (orig_esp - 0x40u) & ~7u;
 
 enter_node_5ba5:;
+    if (max_iter-- == 0u) goto done_5ba5;
     uint32_t nd = rt_fast_rd32(ebx);
-    float d0 = hle_rd_f32(nd + 0x00u) - qx0;
-    float d1 = hle_rd_f32(nd + 0x04u) - qz0;
+    float d0 = hle_rd_f32(nd + 0x00u) - orig_qx0;
+    float d1 = hle_rd_f32(nd + 0x04u) - orig_qz0;
 
     for (;;) {
         uint32_t axis = (uint32_t)depth & 1u;
@@ -9283,8 +9301,8 @@ enter_node_5ba5:;
             ebx = child;
             depth++;
             nd = rt_fast_rd32(ebx);
-            d0 = hle_rd_f32(nd + 0x00u) - qx0;
-            d1 = hle_rd_f32(nd + 0x04u) - qz0;
+            d0 = hle_rd_f32(nd + 0x00u) - orig_qx0;
+            d1 = hle_rd_f32(nd + 0x04u) - orig_qz0;
             continue;
         }
         b[bidx] = saved_b;
@@ -9293,6 +9311,7 @@ enter_node_5ba5:;
 
 visit_node_5ba5:;
     for (;;) {
+        if (max_iter-- == 0u) goto done_5ba5;
         nd = rt_fast_rd32(ebx);
         float px = hle_rd_f32(nd + 0x00u);
         float py = hle_rd_f32(nd + 0x04u);
@@ -9359,8 +9378,8 @@ visit_node_5ba5:;
         b[3]  = stk[sp].b[3];
         depth = stk[sp].depth;
         nd    = rt_fast_rd32(ebx);
-        d0    = hle_rd_f32(nd + 0x00u) - qx0;
-        d1    = hle_rd_f32(nd + 0x04u) - qz0;
+        d0    = hle_rd_f32(nd + 0x00u) - orig_qx0;
+        d1    = hle_rd_f32(nd + 0x04u) - orig_qz0;
         goto visit_node_5ba5;
     }
 
@@ -9395,7 +9414,10 @@ static void hle_00581BA0(Ctx *c) {
         igi2_logf("HLE", "0x00581BA0 native C scene-graph visitor HLE active! (v90)");
     }
 
+    g_last_hle_va = 0x00581BA0u;
     uint32_t orig_esp  = c->r[4];
+    uint32_t saved_ebx = c->r[3];
+    uint32_t saved_ebp = c->r[5];
     uint32_t saved_esi = c->r[6];
     uint32_t saved_edi = c->r[7];
     uint32_t edi       = rt_fast_rd32(orig_esp + 0x04u);
@@ -9433,7 +9455,8 @@ static void hle_00581BA0(Ctx *c) {
         uint32_t cur = rt_fast_rd32(sub + 0x08u);
         if (cur != 0u && rt_fast_rd32(cur) != 0u) {
             uint32_t st_idx = rt_fast_rd32(0x0849C7C0u);
-            for (;;) {
+            uint32_t guard1 = 32768u;
+            for (; guard1-- > 0u;) {
                 uint32_t nxt = rt_fast_rd32(cur);
                 uint32_t push_val = (nxt != 0u && rt_fast_rd32(nxt) != 0u) ? nxt : 0u;
                 uint32_t pass_base = rt_fast_rd32(0x006B0850u) * 0x1FFu;
@@ -9460,7 +9483,8 @@ static void hle_00581BA0(Ctx *c) {
     uint32_t cur2 = rt_fast_rd32(edi + 0x08u);
     if (cur2 != 0u && rt_fast_rd32(cur2) != 0u) {
         uint32_t st_idx = rt_fast_rd32(0x0849C7C0u);
-        for (;;) {
+        uint32_t guard2 = 32768u;
+        for (; guard2-- > 0u;) {
             uint32_t nxt = rt_fast_rd32(cur2);
             uint32_t push_val = (nxt != 0u && rt_fast_rd32(nxt) != 0u) ? nxt : 0u;
             uint32_t pass_base = rt_fast_rd32(0x006B0850u) * 0x1FFu;
@@ -9483,6 +9507,8 @@ static void hle_00581BA0(Ctx *c) {
         }
     }
 
+    c->r[3] = saved_ebx;
+    c->r[5] = saved_ebp;
     c->r[6] = saved_esi;
     c->r[7] = saved_edi;
     c->r[4] = orig_esp + 4u;
@@ -9512,8 +9538,12 @@ static void hle_00550610(Ctx *c) {
         igi2_logf("HLE", "0x00550610 native C world render-pass HLE active! (v91)");
     }
 
+    g_last_hle_va = 0x00550610u;
     uint32_t orig_esp  = c->r[4];
+    uint32_t saved_ebx = c->r[3];
+    uint32_t saved_ebp = c->r[5];
     uint32_t saved_esi = c->r[6];
+    uint32_t saved_edi = c->r[7];
 
     if (rt_fast_rd8(0x0834DD21u) != 0u) {
         c->r[4] = orig_esp + 4u;
@@ -9526,7 +9556,8 @@ static void hle_00550610(Ctx *c) {
 
     if (cur != 0u && rt_fast_rd32(cur) != 0u) {
         uint32_t st_idx = rt_fast_rd32(0x0849C7C0u);
-        for (;;) {
+        uint32_t guard2 = 32768u;
+        for (; guard2-- > 0u;) {
             uint32_t nxt = rt_fast_rd32(cur);
             uint32_t push_val = (nxt != 0u && rt_fast_rd32(nxt) != 0u) ? nxt : 0u;
             rt_fast_wr32(0x0849C7E0u + (st_idx << 2), push_val);
@@ -9553,7 +9584,10 @@ static void hle_00550610(Ctx *c) {
     c->r[6] = saved_esi;
     c->r[4] = call_sp;
     hle_call_guest(c, 0x005A9280u);
+    c->r[3] = saved_ebx;
+    c->r[5] = saved_ebp;
     c->r[6] = saved_esi;
+    c->r[7] = saved_edi;
     c->r[4] = orig_esp + 4u;
 }
 
@@ -9665,6 +9699,7 @@ __attribute__((used)) void * const g_igi2_hle_trampolines[88] = {
 
 
 void rt_icall(Ctx *c, uint32_t target) {
+    g_last_icall_va = target;
     if (__builtin_expect(g_seen_begin_scene && target < IAT_THUNK_BASE && target != 0x00659914u, 1)) {
         const GuestFunc *gf = icall_cache_get(target);
         if (__builtin_expect(!gf, 0)) {
