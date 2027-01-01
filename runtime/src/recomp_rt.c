@@ -1185,8 +1185,7 @@ static inline int rt_try_hle_dispatch(Ctx *c, uint32_t target) {
         case 0x005E31F0u: hle_005E31F0(c); break;
         case 0x005BA0A0u: g_last_hle_va = 0x005BA0A0u; hle_005BA0A0(c); break;
         case 0x005BA5A0u: g_last_hle_va = 0x005BA5A0u; hle_005BA5A0(c); break;
-        case 0x00581BA0u: g_last_hle_va = 0x00581BA0u; hle_00581BA0(c); break;
-        case 0x00550610u: g_last_hle_va = 0x00550610u; hle_00550610(c); break;
+        /* v93: 0x00581BA0 & 0x00550610 disabled (caused Mission 1 spawn freeze in v91/v92) */
         default:
             if (psp >= 0) prof_pop(psp);
             return 0;
@@ -1635,6 +1634,7 @@ static inline void rt_fast_memcpy_guest(uint32_t dst_va, uint32_t src_va, uint32
 }
 
 static inline void hle_call_guest(Ctx *c, uint32_t target) {
+    g_last_icall_va = target;
     if (__builtin_expect(target < IAT_THUNK_BASE && target != 0x00659914u, 1)) {
         const GuestFunc *gf = icall_cache_get(target);
         if (__builtin_expect(!gf, 0)) {
