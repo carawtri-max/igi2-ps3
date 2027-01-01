@@ -1101,6 +1101,7 @@ static void hle_005E31F0(Ctx *c);
 static void hle_005BA0A0(Ctx *c);
 static void hle_005BA5A0(Ctx *c);
 static void hle_00581BA0(Ctx *c);
+static void hle_00550610(Ctx *c);
 
 /* v84: 1024 sets x 2 ways = 16KB exact (same L1D footprint, kills direct-mapped conflict misses!) */
 #define ICALL_CACHE_SETS 1024u
@@ -1181,6 +1182,7 @@ static inline int rt_try_hle_dispatch(Ctx *c, uint32_t target) {
         case 0x005BA0A0u: hle_005BA0A0(c); break;
         case 0x005BA5A0u: hle_005BA5A0(c); break;
         case 0x00581BA0u: hle_00581BA0(c); break;
+        case 0x00550610u: hle_00550610(c); break;
         default:
             if (psp >= 0) prof_pop(psp);
             return 0;
@@ -9501,7 +9503,76 @@ uint64_t igi2_hle_fast_00581BA0(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax
     return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
 }
 
-__attribute__((used)) void * const g_igi2_hle_trampolines[86] = {
+
+/* ---- v91: 0x00550610 Native C World Render Pass Dispatcher HLE (-7.6 ms/f self) ---- */
+static void hle_00550610(Ctx *c) {
+    static int s_logged_5506 = 0;
+    if (!s_logged_5506) {
+        s_logged_5506 = 1;
+        igi2_logf("HLE", "0x00550610 native C world render-pass HLE active! (v91)");
+    }
+
+    uint32_t orig_esp  = c->r[4];
+    uint32_t saved_esi = c->r[6];
+
+    if (rt_fast_rd8(0x0834DD21u) != 0u) {
+        c->r[4] = orig_esp + 4u;
+        return;
+    }
+
+    uint32_t obj = rt_fast_rd32(orig_esp + 0x04u);
+    uint32_t cur = rt_fast_rd32(obj + 0x08u);
+    uint32_t call_sp = (orig_esp - 0x20u) & ~7u;
+
+    if (cur != 0u && rt_fast_rd32(cur) != 0u) {
+        uint32_t st_idx = rt_fast_rd32(0x0849C7C0u);
+        for (;;) {
+            uint32_t nxt = rt_fast_rd32(cur);
+            uint32_t push_val = (nxt != 0u && rt_fast_rd32(nxt) != 0u) ? nxt : 0u;
+            rt_fast_wr32(0x0849C7E0u + (st_idx << 2), push_val);
+            uint32_t fn = rt_fast_rd32(0x083975BCu + ((uint32_t)rt_fast_rd16(cur + 0x24u) << 2));
+            st_idx++;
+            rt_fast_wr32(0x0849C7C0u, st_idx);
+            if (fn != 0u) {
+                rt_fast_wr32(call_sp + 0x00u, 0x00550662u);
+                rt_fast_wr32(call_sp + 0x04u, cur);
+                c->r[4] = call_sp;
+                hle_call_guest(c, fn);
+                st_idx = rt_fast_rd32(0x0849C7C0u);
+            }
+            cur = rt_fast_rd32(0x0849C7DCu + (st_idx << 2));
+            st_idx--;
+            rt_fast_wr32(0x0849C7C0u, st_idx);
+            if (cur == 0u) break;
+        }
+    }
+
+    /* Tail-jump 0x0055067E: jmp 0x005A9280(obj) */
+    rt_fast_wr32(call_sp + 0x00u, 0x00550683u);
+    rt_fast_wr32(call_sp + 0x04u, obj);
+    c->r[6] = saved_esi;
+    c->r[4] = call_sp;
+    hle_call_guest(c, 0x005A9280u);
+    c->r[6] = saved_esi;
+    c->r[4] = orig_esp + 4u;
+}
+
+__attribute__((used, noinline))
+void igi2_hle_fn_00550610(Ctx *c) {
+    int psp = g_prof_active ? prof_push(0x00550610u, NULL) : -1;
+    hle_00550610(c);
+    if (psp >= 0) prof_pop(psp);
+}
+__attribute__((used, noinline))
+uint64_t igi2_hle_fast_00550610(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax) {
+    c->r[4] = esp; c->r[1] = ecx; c->r[0] = eax;
+    int psp = g_prof_active ? prof_push(0x00550610u, NULL) : -1;
+    hle_00550610(c);
+    if (psp >= 0) prof_pop(psp);
+    return ((uint64_t)c->r[4] << 32) | (uint64_t)c->r[0];
+}
+
+__attribute__((used)) void * const g_igi2_hle_trampolines[88] = {
     (void *)(uintptr_t)igi2_hle_fn_00579490,
     (void *)(uintptr_t)igi2_hle_fast_00579490,
     (void *)(uintptr_t)igi2_hle_fn_0057A660,
@@ -9587,7 +9658,9 @@ __attribute__((used)) void * const g_igi2_hle_trampolines[86] = {
     (void *)(uintptr_t)igi2_hle_fn_005BA5A0,
     (void *)(uintptr_t)igi2_hle_fast_005BA5A0,
     (void *)(uintptr_t)igi2_hle_fn_00581BA0,
-    (void *)(uintptr_t)igi2_hle_fast_00581BA0
+    (void *)(uintptr_t)igi2_hle_fast_00581BA0,
+    (void *)(uintptr_t)igi2_hle_fn_00550610,
+    (void *)(uintptr_t)igi2_hle_fast_00550610
 };
 
 
